@@ -1,13 +1,11 @@
 package wallet
 
 import (
-	"fmt"
 	"net"
 	"net/url"
 	"strconv"
 	"strings"
 
-	"decred.org/dcrdex/dex"
 	"gioui.org/font"
 	"gioui.org/layout"
 	"gioui.org/widget"
@@ -434,7 +432,7 @@ func (pg *SettingsPage) subSectionSwitch(title string, option *cryptomaterial.Sw
 }
 
 func (pg *SettingsPage) changeSpendingPasswordModal() {
-	var currentPassword, dexPass string
+	var currentPassword, startupPassword string
 	// New wallet password modal.
 	newSpendingPasswordModal := modal.NewCreatePasswordModal(pg.Load).
 		Title(values.String(values.StrChangeSpendingPass)).
@@ -442,26 +440,11 @@ func (pg *SettingsPage) changeSpendingPasswordModal() {
 		PasswordHint(values.String(values.StrNewSpendingPassword)).
 		ConfirmPasswordHint(values.String(values.StrConfirmNewSpendingPassword)).
 		SetPositiveButtonCallback(func(_, newPassword string, m *modal.CreatePasswordModal) bool {
-			err := pg.wallet.ChangePrivatePassphraseForWallet(currentPassword,
-				newPassword, sharedW.PassphraseTypePass)
+			err := pg.AssetsManager.ChangeSpendingPassphrase(pg.wallet.GetWalletID(), currentPassword,
+				newPassword, startupPassword, sharedW.PassphraseTypePass)
 			if err != nil {
 				m.SetError(err.Error())
 				return false
-			}
-
-			if dexPass != "" { // update wallet password in dex
-				assetID, _ := dex.BipSymbolID(pg.wallet.GetAssetType().ToStringLower())
-				err := pg.AssetsManager.DexClient().SetWalletPassword([]byte(dexPass), assetID, []byte(newPassword))
-				if err != nil {
-					m.SetError(fmt.Errorf("failed to update your dex wallet password, try again: %v", err).Error())
-
-					// Undo password change.
-					if err = pg.wallet.ChangePrivatePassphraseForWallet(newPassword, currentPassword, sharedW.PassphraseTypePass); err != nil {
-						log.Errorf("Failed to undo wallet passphrase change: %v", err)
-					}
-
-					return false
-				}
 			}
 
 			info := modal.NewSuccessModal(pg.Load, values.StringF(values.StrSpendingPasswordUpdated),
@@ -470,24 +453,24 @@ func (pg *SettingsPage) changeSpendingPasswordModal() {
 			return true
 		})
 
-	// DEX password modal.
-	dexPasswordModal := modal.NewCreatePasswordModal(pg.Load).
+	// The trading wallet's change also updates the password the DEX keeps
+	// for it, under the startup password.
+	startupPasswordModal := modal.NewCreatePasswordModal(pg.Load).
 		EnableName(false).
 		EnableConfirmPassword(false).
-		Title(values.String(values.StrDexPassword)).
-		PasswordHint(values.String(values.StrDexPassword)).
+		Title(values.String(values.StrStartupPassword)).
+		PasswordHint(values.String(values.StrStartupPassword)).
+		SetDescription(values.String(values.StrTradingSpendingPassReason)).
 		SetPositiveButtonCallback(func(_, password string, pm *modal.CreatePasswordModal) bool {
-			err := pg.AssetsManager.DexClient().Login([]byte(password))
-			if err != nil {
+			if err := pg.AssetsManager.VerifyStartupPassphrase(password); err != nil {
 				pm.SetError(err.Error())
 				return false
 			}
-
-			dexPass = password
+			startupPassword = password
 			pg.ParentWindow().ShowModal(newSpendingPasswordModal)
 			return true
-		}).SetCancelable(false)
-	dexPasswordModal.SetPasswordTitleVisibility(false)
+		})
+	startupPasswordModal.SetPasswordTitleVisibility(false)
 
 	// Current wallet password modal.
 	currentSpendingPasswordModal := modal.NewCreatePasswordModal(pg.Load).
@@ -504,25 +487,10 @@ func (pg *SettingsPage) changeSpendingPasswordModal() {
 			pg.wallet.LockWallet()
 
 			currentPassword = password
-			if pg.AssetsManager.DEXCInitialized() {
-				// Check if this wallet is used by the dex client.
-				assetType := pg.wallet.GetAssetType()
-				assetID, ok := dex.BipSymbolID(assetType.ToStringLower())
-				if ok {
-					walletID, err := pg.AssetsManager.DexClient().WalletIDForAsset(assetID)
-					if err != nil {
-						log.Errorf("AssetsManager.DexClient.WalletIDForAsset error: %w", err)
-					}
-					if walletID != nil && uint32(pg.wallet.GetWalletID()) == *walletID {
-						// We need to update the password in dex, and we need
-						// the dex password to do so.
-						dexPasswordModal = dexPasswordModal.SetDescription(values.StringF(values.StrUpdateDEXWalletPasswordReason, assetType.ToFull(), pg.wallet.GetWalletName()))
-						pg.ParentWindow().ShowModal(dexPasswordModal)
-						return true
-					}
-				}
+			if pg.AssetsManager.TradingWalletID() == pg.wallet.GetWalletID() {
+				pg.ParentWindow().ShowModal(startupPasswordModal)
+				return true
 			}
-
 			pg.ParentWindow().ShowModal(newSpendingPasswordModal)
 			return true
 		})
@@ -551,9 +519,9 @@ func (pg *SettingsPage) deleteWalletModal() {
 
 			if pg.wallet.IsWatchingOnlyWallet() {
 				// no password is required for watching only wallets.
-				err := pg.AssetsManager.DeleteWallet(pg.wallet.GetWalletID(), "")
+				err := pg.AssetsManager.DeleteWallet(pg.wallet.GetWalletID(), "", "")
 				if err != nil {
-					m.SetError(err.Error())
+					m.SetError(tradingResetText(err)) // a turn-on under way: the wait line
 				} else {
 					walletDeleted()
 				}
@@ -565,9 +533,18 @@ func (pg *SettingsPage) deleteWalletModal() {
 				EnableConfirmPassword(false).
 				Title(values.String(values.StrConfirmToRemove)).
 				SetPositiveButtonCallback(func(_, password string, pm *modal.CreatePasswordModal) bool {
-					err := pg.AssetsManager.DeleteWallet(pg.wallet.GetWalletID(), password)
+					if pg.AssetsManager.TradingWalletID() == pg.wallet.GetWalletID() {
+						if err := pg.wallet.UnlockWallet(password); err != nil {
+							pm.SetError(err.Error())
+							return false
+						}
+						pg.wallet.LockWallet()
+						pg.ParentWindow().ShowModal(pg.deleteTradingWalletModal(password, walletDeleted))
+						return true
+					}
+					err := pg.AssetsManager.DeleteWallet(pg.wallet.GetWalletID(), password, "")
 					if err != nil {
-						pm.SetError(err.Error())
+						pm.SetError(tradingResetText(err)) // a turn-on under way: the wait line
 						return false
 					}
 
@@ -581,6 +558,45 @@ func (pg *SettingsPage) deleteWalletModal() {
 	textModal.Title(values.String(values.StrRemoveWallet)).
 		SetPositiveButtonText(values.String(values.StrRemove))
 	pg.ParentWindow().ShowModal(textModal)
+}
+
+// deleteTradingWalletModal asks the startup password for the trading wallet's
+// delete, which first resets the trading data: a refusal names its
+// blockers, else a confirm names what it deletes.
+func (pg *SettingsPage) deleteTradingWalletModal(password string, walletDeleted func()) *modal.CreatePasswordModal {
+	startupModal := modal.NewCreatePasswordModal(pg.Load).
+		EnableName(false).
+		EnableConfirmPassword(false).
+		Title(values.String(values.StrStartupPassword)).
+		PasswordHint(values.String(values.StrStartupPassword)).
+		SetDescription(values.String(values.StrTradingDeleteReason)).
+		SetPositiveButtonCallback(func(_, startup string, pm *modal.CreatePasswordModal) bool {
+			dust, err := pg.AssetsManager.CheckTradingReset(startup)
+			if err != nil {
+				pm.SetError(tradingResetText(err))
+				return false
+			}
+			confirm := modal.NewCustomModal(pg.Load).
+				Title(values.String(values.StrRemoveWallet)).
+				Body(tradingResetConfirmText(dust)).
+				SetNegativeButtonText(values.String(values.StrCancel)).
+				SetPositiveButtonText(values.String(values.StrRemove)).
+				PositiveButtonStyle(pg.Load.Theme.Color.Surface, pg.Load.Theme.Color.Danger).
+				SetPositiveButtonCallback(func(_ bool, im *modal.InfoModal) bool {
+					if err := pg.AssetsManager.DeleteWallet(pg.wallet.GetWalletID(), password, startup); err != nil {
+						im.Dismiss()
+						pg.ParentWindow().ShowModal(modal.NewErrorModal(pg.Load, tradingResetText(err), modal.DefaultClickFunc()))
+						return true
+					}
+					im.Dismiss()
+					walletDeleted()
+					return true
+				})
+			pg.ParentWindow().ShowModal(confirm)
+			return true
+		})
+	startupModal.SetPasswordTitleVisibility(false)
+	return startupModal
 }
 
 func (pg *SettingsPage) renameWalletModal() {

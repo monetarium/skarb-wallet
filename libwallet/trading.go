@@ -29,6 +29,7 @@ import (
 // vardexHosts is the VARDEX server of each network. Core takes its TLS
 // certificate from its CertStore. A network with none has no trading.
 var vardexHosts = map[utils.NetworkType]string{
+	utils.Testnet:    "vardex.testnet.monetarium.online:7232",
 	utils.Simulation: "127.0.0.1:17273", // monetarium-dex's simnet harness
 }
 
@@ -82,8 +83,8 @@ func (mgr *AssetsManager) TradingWalletID() int {
 // account and a native wallet for each other coin the VARDEX server lists.
 // The refusals that need no DEX client come first, so a refused turn-on
 // leaves no DEX data. A VARDEX server out of reach is found only after core
-// has started, so it leaves the trading account and an uninitialized DEX
-// database behind; a later turn-on reuses both.
+// has started; the refusal then removes the DEX data core made, and leaves
+// the trading account, which a later turn-on reuses.
 //
 // Trading counts as on once the VAR wallet exists. A turn-on cut short
 // before that, with the DEX client already initialized from this wallet's
@@ -143,10 +144,18 @@ func (mgr *AssetsManager) TurnOnTrading(walletID int, spendingPass, startupPass 
 	// could bind another wallet's account at the next turn-on.
 	defer func() {
 		if err != nil && mgr.TradingWalletID() == -1 {
+			// Uninitialized, core holds no seed, account or bond: its data
+			// goes, so a later start or startup password change finds none.
+			fresh := !c.IsInitialized()
 			mgr.stopCore(false)
-			// Core may have unlocked the account and does not lock it as it
-			// stops; an account already locked returns an error, ignored.
+			// Core locks its wallets as it stops; this covers a lock that
+			// failed there. An account already locked returns an error, ignored.
 			_ = dcrw.LockAccount(context.Background(), acct)
+			if fresh {
+				if derr := mgr.deleteTradingData(); derr != nil {
+					log.Errorf("Removing the DEX data of a turn-on that failed: %v", derr)
+				}
+			}
 		}
 	}()
 	// Needs no credentials, so a server out of reach leaves core as it was.
@@ -186,6 +195,10 @@ func (mgr *AssetsManager) TurnOnTrading(walletID int, spendingPass, startupPass 
 		if err != nil {
 			return fmt.Errorf("creating the DEX's VAR wallet: %w", err)
 		}
+	} else if err := c.SetWalletPassword(appPW, mon.BipID, []byte(spendingPass)); err != nil {
+		// A turn-on cut short after the VAR wallet: the spending passphrase
+		// may have changed since, and core would unlock with the old one.
+		return fmt.Errorf("updating the DEX's VAR wallet password: %w", err)
 	}
 	if err := mgr.params.DB.Set(appConfigBucketName, tradingWalletKey, walletID); err != nil {
 		return fmt.Errorf("marking trading on: %w", err)
@@ -250,19 +263,30 @@ func (mgr *AssetsManager) StartTrading(startupPass string, stage func(string)) (
 	if err := loginReporting(c, appPW, stage); err != nil {
 		return fmt.Errorf("logging in to the DEX client: %w", err)
 	}
-	// Login unlocks only the wallets its active orders need and, with a
-	// target tier set, the bond asset's; a refund needs its own unlocked.
+	if err := openDEXWallets(c, appPW); err != nil {
+		return err
+	}
+	if x, xerr := c.Exchange(vardexHosts[mgr.NetType()]); xerr == nil {
+		if werr := createNativeWallets(c, appPW, x.Assets); werr != nil {
+			log.Errorf("Finishing the DEX's wallets: %v", werr)
+		}
+	}
+	return nil
+}
+
+// openDEXWallets unlocks core's wallets after a login. Login unlocks only the
+// wallets its active orders need and, with a target tier set, the bond
+// asset's; a refund needs its own unlocked.
+func openDEXWallets(c *core.Core, appPW []byte) error {
 	for _, assetID := range append([]uint32{mon.BipID}, nativeWallets...) {
 		if c.WalletState(assetID) == nil {
 			continue
 		}
 		if err := c.OpenWallet(assetID, appPW); err != nil {
+			if assetID == mon.BipID && errors.Is(err, werrors.Passphrase) {
+				err = fmt.Errorf("%w: %w", ErrTradingPasswordMismatch, err)
+			}
 			return fmt.Errorf("unlocking the DEX's %s wallet: %w", dex.BipIDSymbol(assetID), err)
-		}
-	}
-	if x, xerr := c.Exchange(vardexHosts[mgr.NetType()]); xerr == nil {
-		if werr := createNativeWallets(c, appPW, x.Assets); werr != nil {
-			log.Errorf("Finishing the DEX's wallets: %v", werr)
 		}
 	}
 	return nil
@@ -324,6 +348,133 @@ func tradingAccount(w *dcr.Asset, spendingPass string) (uint32, error) {
 		return 0, err
 	}
 	return uint32(acct), dcrw.LockAccount(ctx, uint32(acct))
+}
+
+// ChangeSpendingPassphrase changes a wallet's spending passphrase. A wallet
+// with a trading account also gets the new one as that account's own
+// passphrase, trading on or off; the trading wallet also gets it as the
+// password the DEX client stores for its VAR wallet, which needs the startup
+// passphrase. If a step fails, the steps before it are undone, so the wallet
+// is as it was.
+func (mgr *AssetsManager) ChangeSpendingPassphrase(walletID int, oldPass, newPass, startupPass string, passType int32) (err error) {
+	asset := mgr.WalletWithID(walletID)
+	if asset == nil {
+		return errors.New(utils.ErrNotExist)
+	}
+	w, ok := asset.(*dcr.Asset)
+	if !ok {
+		return asset.ChangePrivatePassphraseForWallet(oldPass, newPass, passType)
+	}
+	mgr.passChange.Lock()
+	defer mgr.passChange.Unlock()
+	mgr.dex.turnOn.Lock()
+	defer mgr.dex.turnOn.Unlock()
+	tradingID, on, err := mgr.tradingWallet()
+	if err != nil {
+		return err
+	}
+	acct := w.ReadInt32ConfigValueForKey(tradingAccountKey, -1)
+	dexToo := on && tradingID == walletID
+	if dexToo && acct < 0 {
+		return ErrTradingWalletUnusable
+	}
+
+	oldType := w.GetPrivatePassphraseType()
+	if err := w.ChangePrivatePassphraseForWallet(oldPass, newPass, passType); err != nil {
+		return err
+	}
+	// The undos run in reverse: the account goes back before the wallet.
+	undo := []func() error{func() error { return w.ChangePrivatePassphraseForWallet(newPass, oldPass, oldType) }}
+	defer func() {
+		for i := len(undo) - 1; i >= 0 && err != nil; i-- {
+			if uerr := undo[i](); uerr != nil {
+				log.Errorf("Restoring wallet %d after a failed spending passphrase change: %v", walletID, uerr)
+			}
+		}
+	}()
+	if acct >= 0 {
+		rekeyed, err := setAccountPassphrase(w, uint32(acct), oldPass, newPass)
+		if err != nil {
+			return err
+		}
+		if rekeyed {
+			undo = append(undo, func() error {
+				_, err := setAccountPassphrase(w, uint32(acct), newPass, oldPass)
+				return err
+			})
+		}
+	}
+	if !dexToo {
+		return nil
+	}
+	return mgr.setDEXWalletPassword(w, uint32(acct), startupPass, newPass)
+}
+
+// setAccountPassphrase sets the trading account's own passphrase from old to
+// new, leaving the account locked or unlocked as it was. An account with no
+// passphrase of its own yet is left as it is: turning trading on sets it.
+func setAccountPassphrase(w *dcr.Asset, acct uint32, oldPass, newPass string) (set bool, err error) {
+	ctx, _ := w.ShutdownContextWithCancel()
+	dcrw := w.Internal().DCR
+	if has, err := dcrw.AccountHasPassphrase(ctx, acct); err != nil || !has {
+		return false, err
+	}
+	unlocked, err := dcrw.AccountUnlocked(ctx, acct)
+	if err != nil {
+		return false, err
+	}
+	if !unlocked {
+		if err := dcrw.UnlockAccount(ctx, acct, []byte(oldPass)); err != nil {
+			return false, err
+		}
+		defer dcrw.LockAccount(ctx, acct)
+	}
+	if err := dcrw.SetAccountPassphrase(ctx, acct, []byte(newPass)); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// setDEXWalletPassword sets the password the DEX client stores for its VAR
+// wallet, starting the client for it if it is not running. Core also unlocks
+// with a decrypted copy it keeps, before each swap, redeem and refund: with
+// the account locked, OpenWallet decrypts and keeps the new one. Once the
+// stored password is set the change is complete, so a failed refresh of the
+// copy is logged, not returned.
+func (mgr *AssetsManager) setDEXWalletPassword(w *dcr.Asset, acct uint32, startupPass, pass string) error {
+	ctx, _ := w.ShutdownContextWithCancel()
+	dcrw := w.Internal().DCR
+	appPW := []byte(startupPass)
+	mon.SetHostWallet(dcrw, hostSyncer{dcrw}, acct)
+	mgr.dex.mu.Lock()
+	running := mgr.dex.core != nil
+	mgr.dex.mu.Unlock()
+	ran, err := mgr.withDEX(func(c *core.Core) error {
+		if err := c.SetWalletPassword(appPW, mon.BipID, []byte(pass)); err != nil {
+			return fmt.Errorf("updating the DEX's VAR wallet password: %w", err)
+		}
+		// Core locks the account again itself if it found it locked.
+		unlocked, err := dcrw.AccountUnlocked(ctx, acct)
+		if err == nil && unlocked {
+			err = dcrw.LockAccount(ctx, acct)
+		}
+		if err == nil {
+			err = c.OpenWallet(mon.BipID, appPW)
+		}
+		if err != nil {
+			log.Errorf("Refreshing the DEX's copy of its VAR wallet password: %v", err)
+		}
+		return nil
+	})
+	if !running {
+		// A client started for this locks its wallets as it stops; this
+		// covers a lock that failed there.
+		_ = dcrw.LockAccount(ctx, acct)
+	}
+	if err == nil && !ran {
+		err = ErrTradingWalletUnusable
+	}
+	return err
 }
 
 // nextFreeAccount creates the trading account under the first name of
