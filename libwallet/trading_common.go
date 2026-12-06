@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"time"
 
 	"github.com/monetarium/skarb-wallet/libwallet/utils"
 )
@@ -23,6 +24,11 @@ var (
 	ErrTradingNotRunning         = errors.New(utils.ErrTradingNotRunning)
 	ErrTradingNoBondReserve      = errors.New(utils.ErrTradingNoBondReserve)
 	ErrTradingNoServer           = errors.New(utils.ErrTradingNoServer)
+
+	// ErrTradingPasswordMismatch: the VAR wallet password the DEX stores did
+	// not unlock the trading account, as after a crash during a spending
+	// passphrase change; another change repairs it.
+	ErrTradingPasswordMismatch = errors.New("the DEX's VAR wallet password did not unlock the trading account")
 )
 
 // The stages of the DEX login at start, for StartTrading's stage callback.
@@ -48,4 +54,47 @@ type TradingSendOverError struct {
 
 func (e *TradingSendOverError) Error() string {
 	return fmt.Sprintf("%s:%d", utils.ErrTradingSendOver, e.Available)
+}
+
+// TradingCoin is an amount of one coin core holds.
+type TradingCoin struct {
+	Symbol string // upper case: VAR, BTC, LTC
+	Atoms  uint64
+	// Unread: core has not opened the wallet, so its balance is not known.
+	Unread bool
+}
+
+// TradingBond is a bond not refunded yet.
+type TradingBond struct {
+	Symbol      string
+	Atoms       uint64
+	RefundAfter time.Time // its lock time: core refunds it at its first check after
+}
+
+// TradingResetBlockedError refuses a reset of the trading data, or the delete
+// of the trading wallet, naming each blocker.
+type TradingResetBlockedError struct {
+	Match  bool // a match core still swaps, redeems or refunds
+	Booked bool // an order booked or placed, with no match active
+	Bonds  []TradingBond
+	// ServerUnreached: core lists no bond assets for the server, so it does not
+	// refund a bond: it has not reached the server since it started. With the
+	// account enabled, disabling it is a way out for the bonds too.
+	ServerUnreached bool
+	// Renewal: an enabled account has bond renewal on, so core may post a
+	// bond while the reset runs, or core holds a BTC or LTC reserve for
+	// renewal, which it does not send: turning renewal off is the way out,
+	// with or without a bond held.
+	Renewal bool
+	// Disabled: no enabled account holds a bond, so core refunds the bonds
+	// held without the server. It names nothing without Bonds.
+	Disabled bool
+	Balances []TradingCoin // BTC and LTC balances core can send out
+	// NotOpened: coins of core's active orders whose wallet core did not
+	// open, or holds but did not connect.
+	NotOpened []string
+}
+
+func (e *TradingResetBlockedError) Error() string {
+	return fmt.Sprintf("trading data in use: match %v, booked %v, %d bonds, renewal %v, disabled %v, server unreached %v, %d balances, not opened %v", e.Match, e.Booked, len(e.Bonds), e.Renewal, e.Disabled, e.ServerUnreached, len(e.Balances), e.NotOpened)
 }

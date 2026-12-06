@@ -5,11 +5,21 @@ package libwallet
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
+	"time"
 
+	"decred.org/dcrdex/client/asset/btc"
+	"decred.org/dcrdex/client/asset/mon"
 	"decred.org/dcrdex/client/core"
+	"decred.org/dcrdex/client/db"
+	"decred.org/dcrdex/client/db/bolt"
+	dbtest "decred.org/dcrdex/client/db/test"
+	"decred.org/dcrdex/dex"
+	"github.com/monetarium/monetarium-wallet/wallet"
 
 	"github.com/monetarium/skarb-wallet/libwallet/assets/dcr"
 	sharedW "github.com/monetarium/skarb-wallet/libwallet/assets/wallet"
@@ -49,15 +59,15 @@ func TestTurnOnRefusedBeforeCore(t *testing.T) {
 		}
 	}
 
-	// No VARDEX server on testnet (nor on mainnet).
-	mgr, w := newMgr(utils.Testnet)
+	// No VARDEX server on mainnet yet.
+	mgr, w := newMgr(utils.Mainnet)
 	if err := mgr.SetStartupPassphrase(startup, sharedW.PassphraseTypePass); err != nil {
 		t.Fatal(err)
 	}
 	if mgr.TradingAvailable() {
-		t.Error("trading available on testnet")
+		t.Error("trading available on mainnet")
 	}
-	refused(mgr, "testnet", w.GetWalletID(), spend, startup, ErrTradingNotAvailable)
+	refused(mgr, "mainnet", w.GetWalletID(), spend, startup, ErrTradingNotAvailable)
 
 	mgr, w = newMgr(utils.Simulation)
 	if !mgr.TradingAvailable() {
@@ -89,6 +99,100 @@ func TestTurnOnRefusedBeforeCore(t *testing.T) {
 		t.Fatal(err)
 	}
 	refused(mgr, "watch-only", wo.GetWalletID(), spend, startup, ErrWatchOnly)
+}
+
+// TestTurnOnServerOutOfReach: a turn-on refused because the VARDEX server is
+// out of reach removes the DEX data it made while core was uninitialized, so
+// no start or startup password change starts core for it, and keeps the data
+// of a turn-on cut short after core was initialized, which a turn-on resumes.
+func TestTurnOnServerOutOfReach(t *testing.T) {
+	const spend, startup = "spending pass", "startup pass"
+	host := vardexHosts[utils.Simulation]
+	vardexHosts[utils.Simulation] = "127.0.0.1:1" // nothing listens there
+	t.Cleanup(func() { vardexHosts[utils.Simulation] = host })
+	dir := t.TempDir()
+	mgr, err := NewAssetsManager(dir, filepath.Join(dir, "logs"), utils.Simulation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(mgr.Shutdown)
+	if err := mgr.SetStartupPassphrase(startup, sharedW.PassphraseTypePass); err != nil {
+		t.Fatal(err)
+	}
+	a, err := mgr.CreateNewDCRWallet("w", spend, sharedW.PassphraseTypePass, sharedW.WordSeed33)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outOfReach := func(what string, wantData bool) {
+		t.Helper()
+		if err := mgr.TurnOnTrading(a.GetWalletID(), spend, startup); err == nil {
+			t.Fatalf("%s: turn-on passed with the server out of reach", what)
+		}
+		if mgr.TradingWalletID() != -1 || mgr.dex.core != nil {
+			t.Errorf("%s: trading on or core running after the refusal", what)
+		}
+		if _, err := os.Stat(mgr.dexDir()); (err == nil) != wantData {
+			t.Errorf("%s: DEX data there %v, want %v", what, err == nil, wantData)
+		}
+	}
+	outOfReach("core uninitialized", false)
+
+	// A turn-on cut short after core was initialized from this wallet's seed.
+	seed, err := mgr.DEXAppSeed(a.GetWalletID(), spend)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := mgr.startDEX()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.InitializeClient([]byte(startup), &seed); err != nil {
+		t.Fatal(err)
+	}
+	mgr.stopCore(false)
+	outOfReach("turn-on cut short", true)
+}
+
+// TestVARDEXHosts checks that the testnet and simnet VARDEX servers have
+// their self-signed TLS certificates in core's CertStore: core trusts only
+// the system's CAs and that certificate, so it refuses a server without one.
+func TestVARDEXHosts(t *testing.T) {
+	for _, net := range []utils.NetworkType{utils.Testnet, utils.Simulation} {
+		host := vardexHosts[net]
+		if host == "" {
+			t.Errorf("%s: no VARDEX server", net)
+		} else if core.CertStore[dexNets[net]][host] == nil {
+			t.Errorf("%s: no certificate for %s in core's CertStore", net, host)
+		}
+	}
+}
+
+// TestVARDEXTestnet reads the testnet VARDEX server's config over the
+// network, so it runs only with SKARB_VARDEX_TESTNET=1.
+func TestVARDEXTestnet(t *testing.T) {
+	if os.Getenv("SKARB_VARDEX_TESTNET") != "1" {
+		t.Skip("set SKARB_VARDEX_TESTNET=1 to reach the testnet VARDEX server")
+	}
+	dir := t.TempDir()
+	mgr, err := NewAssetsManager(dir, filepath.Join(dir, "logs"), utils.Testnet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(mgr.Shutdown)
+	if !mgr.TradingAvailable() {
+		t.Fatal("trading not available on testnet")
+	}
+	c, err := mgr.startDEX()
+	if err != nil {
+		t.Fatal(err)
+	}
+	xc, err := c.GetDEXConfig(vardexHosts[utils.Testnet], nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if xc.Markets["var_btc"] == nil {
+		t.Errorf("no var_btc market; markets %v", xc.Markets)
+	}
 }
 
 // TestTradingAccount checks the trading account's creation: a name another
@@ -147,6 +251,602 @@ func TestTradingAccount(t *testing.T) {
 	}
 	if _, err := tradingAccount(w, "new pass"); err == nil {
 		t.Error("account with the old passphrase accepted under the new spending passphrase")
+	}
+}
+
+// TestSpendingPassphraseChange checks the change with trading off: the
+// trading account gets the new passphrase and is left locked, one with no
+// passphrase of its own yet is left as it is, a wallet without one changes
+// alone, and a failure on the account changes the wallet back.
+func TestSpendingPassphraseChange(t *testing.T) {
+	const spend, spend2 = "spending pass", "new pass"
+	dir := t.TempDir()
+	mgr, err := NewAssetsManager(dir, filepath.Join(dir, "logs"), utils.Simulation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(mgr.Shutdown)
+	newWallet := func(name string) (*dcr.Asset, *wallet.Wallet) {
+		t.Helper()
+		a, err := mgr.CreateNewDCRWallet(name, spend, sharedW.PassphraseTypePass, sharedW.WordSeed33)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return a.(*dcr.Asset), a.(*dcr.Asset).Internal().DCR
+	}
+	ctx := context.Background()
+	change := func(w *dcr.Asset, old, new string) error {
+		return mgr.ChangeSpendingPassphrase(w.GetWalletID(), old, new, "", sharedW.PassphraseTypePass)
+	}
+	opens := func(w *dcr.Asset, pass string) bool {
+		_, err := w.DecryptSeed(pass)
+		return err == nil
+	}
+
+	w, dcrw := newWallet("trading")
+	acct, err := tradingAccount(w, spend)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := change(w, "wrong", spend2); err == nil {
+		t.Fatal("change with a wrong spending passphrase accepted")
+	}
+	if err := change(w, spend, spend2); err != nil {
+		t.Fatal(err)
+	}
+	if unlocked, _ := dcrw.AccountUnlocked(ctx, acct); unlocked {
+		t.Error("trading account left unlocked")
+	}
+	if !opens(w, spend2) || opens(w, spend) {
+		t.Error("stored mnemonic not under the new passphrase")
+	}
+	if err := dcrw.UnlockAccount(ctx, acct, []byte(spend2)); err != nil {
+		t.Errorf("trading account under the new passphrase: %v", err)
+	}
+	dcrw.LockAccount(ctx, acct)
+	if err := dcrw.UnlockAccount(ctx, acct, []byte(spend)); err == nil {
+		t.Error("trading account still opens with the old passphrase")
+	}
+
+	// The account's own passphrase out of step: the account refuses the
+	// old one, and the wallet goes back to it.
+	if err := dcrw.UnlockAccount(ctx, acct, []byte(spend2)); err != nil {
+		t.Fatal(err)
+	}
+	if err := dcrw.SetAccountPassphrase(ctx, acct, []byte("other")); err != nil {
+		t.Fatal(err)
+	}
+	dcrw.LockAccount(ctx, acct)
+	if err := change(w, spend2, "third"); err == nil {
+		t.Fatal("change accepted with the account out of step")
+	}
+	if !opens(w, spend2) || opens(w, "third") {
+		t.Error("stored mnemonic not back under the old passphrase")
+	}
+	if err := dcrw.Unlock(ctx, []byte(spend2), nil); err != nil {
+		t.Errorf("wallet not back under the old passphrase: %v", err)
+	}
+	dcrw.Lock()
+
+	// Marked, with no passphrase of its own yet: left so.
+	w2, dcrw2 := newWallet("bare")
+	bare, err := w2.CreateNewAccount("bare", spend)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w2.SetInt32ConfigValueForKey(tradingAccountKey, bare)
+	if err := change(w2, spend, spend2); err != nil {
+		t.Fatal(err)
+	}
+	if has, _ := dcrw2.AccountHasPassphrase(ctx, uint32(bare)); has {
+		t.Error("account with no passphrase of its own got one")
+	}
+
+	// No trading account.
+	w3, _ := newWallet("plain")
+	if err := change(w3, spend, spend2); err != nil || !opens(w3, spend2) {
+		t.Errorf("plain change: %v", err)
+	}
+
+	// The account unlocked on entry: left unlocked, under the new passphrase.
+	w4, dcrw4 := newWallet("unlocked")
+	acct4, err := tradingAccount(w4, spend)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dcrw4.UnlockAccount(ctx, acct4, []byte(spend)); err != nil {
+		t.Fatal(err)
+	}
+	if err := change(w4, spend, spend2); err != nil {
+		t.Fatal(err)
+	}
+	if unlocked, _ := dcrw4.AccountUnlocked(ctx, acct4); !unlocked {
+		t.Error("trading account unlocked on entry left locked")
+	}
+	dcrw4.LockAccount(ctx, acct4)
+	if err := dcrw4.UnlockAccount(ctx, acct4, []byte(spend2)); err != nil {
+		t.Errorf("trading account unlocked on entry, under the new passphrase: %v", err)
+	}
+}
+
+// TestTradingWalletPassphraseChange checks the trading wallet's change with
+// the trading account locked on entry, as the settings dialog leaves it, with
+// core running and not: the wallet, the account and core's stored password
+// move to the new passphrase; a change given a wrong startup passphrase then
+// leaves all three on it. No VARDEX server: core is set up by hand.
+func TestTradingWalletPassphraseChange(t *testing.T) {
+	for _, running := range []bool{true, false} {
+		t.Run(map[bool]string{true: "core running", false: "core not running"}[running], func(t *testing.T) {
+			const spend, spend2, spend3, startup = "spending pass", "new pass", "third pass", "startup pass"
+			dir := t.TempDir()
+			mgr, err := NewAssetsManager(dir, filepath.Join(dir, "logs"), utils.Simulation)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(mgr.Shutdown)
+			a, err := mgr.CreateNewDCRWallet("w", spend, sharedW.PassphraseTypePass, sharedW.WordSeed33)
+			if err != nil {
+				t.Fatal(err)
+			}
+			w := a.(*dcr.Asset)
+			ctx := context.Background()
+			dcrw := w.Internal().DCR
+			acct, err := tradingAccount(w, spend)
+			if err != nil {
+				t.Fatal(err)
+			}
+			mon.SetHostWallet(dcrw, hostSyncer{dcrw}, acct)
+			c, err := mgr.startDEX()
+			if err != nil {
+				t.Fatal(err)
+			}
+			appPW := []byte(startup)
+			if _, err := c.InitializeClient(appPW, nil); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.Login(appPW); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.CreateWallet(appPW, []byte(spend), &core.WalletForm{AssetID: mon.BipID, Type: mon.WalletTypeHost, Config: map[string]string{}}); err != nil {
+				t.Fatal(err)
+			}
+			if err := mgr.params.DB.Set(appConfigBucketName, tradingWalletKey, w.GetWalletID()); err != nil {
+				t.Fatal(err)
+			}
+			if !running {
+				mgr.stopCore(false)
+			}
+			// The dialog's check of the current passphrase locks every account.
+			if err := w.UnlockWallet(spend); err != nil {
+				t.Fatal(err)
+			}
+			w.LockWallet()
+
+			// on checks the wallet, the account and core's stored password
+			// open with pass and not with not.
+			on := func(when, pass, not string) {
+				t.Helper()
+				if _, err := w.DecryptSeed(pass); err != nil {
+					t.Errorf("%s: stored mnemonic under %q: %v", when, pass, err)
+				}
+				if _, err := w.DecryptSeed(not); err == nil {
+					t.Errorf("%s: stored mnemonic opens with %q", when, not)
+				}
+				if unlocked, _ := dcrw.AccountUnlocked(ctx, acct); unlocked {
+					dcrw.LockAccount(ctx, acct)
+				}
+				if err := dcrw.UnlockAccount(ctx, acct, []byte(not)); err == nil {
+					t.Errorf("%s: trading account opens with %q", when, not)
+				}
+				if err := dcrw.UnlockAccount(ctx, acct, []byte(pass)); err != nil {
+					t.Errorf("%s: trading account under %q: %v", when, pass, err)
+				}
+				dcrw.LockAccount(ctx, acct)
+				if _, err := mgr.withDEX(func(c *core.Core) error { return c.OpenWallet(mon.BipID, appPW) }); err != nil {
+					t.Errorf("%s: core unlocking the account with its stored password: %v", when, err)
+				}
+				if !running {
+					dcrw.LockAccount(ctx, acct)
+				}
+			}
+
+			if err := mgr.ChangeSpendingPassphrase(w.GetWalletID(), spend, spend2, startup, sharedW.PassphraseTypePass); err != nil {
+				t.Fatalf("change: %v", err)
+			}
+			// With core running, its refresh leaves the account unlocked, as
+			// while trading runs; else the account is locked again.
+			if unlocked, _ := dcrw.AccountUnlocked(ctx, acct); unlocked != running {
+				t.Errorf("trading account unlocked %v after the change, want %v", unlocked, running)
+			}
+			on("after the change", spend2, spend)
+
+			// Another wallet with a trading account: its change leaves the
+			// DEX's password and wallet alone.
+			a2, err := mgr.CreateNewDCRWallet("other", spend, sharedW.PassphraseTypePass, sharedW.WordSeed33)
+			if err != nil {
+				t.Fatal(err)
+			}
+			w2 := a2.(*dcr.Asset)
+			if _, err := tradingAccount(w2, spend); err != nil {
+				t.Fatal(err)
+			}
+			if err := mgr.ChangeSpendingPassphrase(w2.GetWalletID(), spend, spend3, startup, sharedW.PassphraseTypePass); err != nil {
+				t.Fatalf("other wallet's change: %v", err)
+			}
+			on("after another wallet's change", spend2, spend3)
+
+			// The trading wallet's account mark gone: refused, nothing changed.
+			w.DeleteUserConfigValueForKey(tradingAccountKey)
+			if err := mgr.ChangeSpendingPassphrase(w.GetWalletID(), spend2, spend3, startup, sharedW.PassphraseTypePass); !errors.Is(err, ErrTradingWalletUnusable) {
+				t.Errorf("change with no account mark: %v, want %v", err, ErrTradingWalletUnusable)
+			}
+			w.SetInt32ConfigValueForKey(tradingAccountKey, int32(acct))
+			on("after the refused change with no mark", spend2, spend3)
+			if err := mgr.ChangeSpendingPassphrase(w.GetWalletID(), spend2, spend3, "wrong startup pass", sharedW.PassphraseTypePin); err == nil {
+				t.Fatal("change with a wrong startup passphrase accepted")
+			}
+			on("after the refused change", spend2, spend3)
+			if got := w.GetPrivatePassphraseType(); got != sharedW.PassphraseTypePass {
+				t.Errorf("passphrase type after the refused change: %d", got)
+			}
+		})
+	}
+}
+
+// TestStartTradingPasswordMismatch checks a start after a crash in a spending
+// passphrase change, with the wallet and the trading account on the new
+// passphrase and the DEX's stored password on the old: it fails as a mismatch,
+// a wrong startup passphrase does not, and another change repairs it.
+func TestStartTradingPasswordMismatch(t *testing.T) {
+	const spend, spend2, spend3, startup = "spending pass", "new pass", "third pass", "startup pass"
+	dir := t.TempDir()
+	mgr, err := NewAssetsManager(dir, filepath.Join(dir, "logs"), utils.Simulation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(mgr.Shutdown)
+	a, err := mgr.CreateNewDCRWallet("w", spend, sharedW.PassphraseTypePass, sharedW.WordSeed33)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := a.(*dcr.Asset)
+	dcrw := w.Internal().DCR
+	acct, err := tradingAccount(w, spend)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mon.SetHostWallet(dcrw, hostSyncer{dcrw}, acct)
+	c, err := mgr.startDEX()
+	if err != nil {
+		t.Fatal(err)
+	}
+	appPW := []byte(startup)
+	if _, err := c.InitializeClient(appPW, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Login(appPW); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.CreateWallet(appPW, []byte(spend), &core.WalletForm{AssetID: mon.BipID, Type: mon.WalletTypeHost, Config: map[string]string{}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.params.DB.Set(appConfigBucketName, tradingWalletKey, w.GetWalletID()); err != nil {
+		t.Fatal(err)
+	}
+	// Another VAR unlock failure is not a mismatch: the VAR wallet disabled.
+	if err := c.ToggleWalletStatus(mon.BipID, true); err != nil {
+		t.Fatal(err)
+	}
+	mgr.stopCore(false)
+	if err := mgr.StartTrading(startup, nil); err == nil || errors.Is(err, ErrTradingPasswordMismatch) {
+		t.Errorf("start with the VAR wallet disabled: %v, want another error", err)
+	}
+	if c, err = mgr.startDEX(); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.ToggleWalletStatus(mon.BipID, false); err != nil {
+		t.Fatal(err)
+	}
+	mgr.stopCore(false)
+	dcrw.LockAccount(context.Background(), acct)
+
+	// The crash: the wallet and the account changed, the DEX's step not run.
+	if err := w.ChangePrivatePassphraseForWallet(spend, spend2, sharedW.PassphraseTypePass); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := setAccountPassphrase(w, acct, spend, spend2); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := mgr.StartTrading("wrong startup pass", nil); err == nil || errors.Is(err, ErrTradingPasswordMismatch) {
+		t.Errorf("start with a wrong startup passphrase: %v, want another error", err)
+	}
+	if err := mgr.StartTrading(startup, nil); !errors.Is(err, ErrTradingPasswordMismatch) {
+		t.Fatalf("start after the crash: %v, want %v", err, ErrTradingPasswordMismatch)
+	}
+	if err := mgr.ChangeSpendingPassphrase(w.GetWalletID(), spend2, spend3, startup, sharedW.PassphraseTypePass); err != nil {
+		t.Fatalf("repairing change: %v", err)
+	}
+	if err := mgr.StartTrading(startup, nil); err != nil {
+		t.Fatalf("start after the repairing change: %v", err)
+	}
+}
+
+// TestResetTrading checks the reset of the trading data in each state core's
+// data can be in, without a VARDEX server, and the trading wallet's delete
+// through it.
+func TestResetTrading(t *testing.T) {
+	const spend, startup = "spending pass", "startup pass"
+	dir := t.TempDir()
+	mgr, err := NewAssetsManager(dir, filepath.Join(dir, "logs"), utils.Simulation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(mgr.Shutdown)
+	a, err := mgr.CreateNewDCRWallet("w", spend, sharedW.PassphraseTypePass, sharedW.WordSeed33)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := a.(*dcr.Asset)
+	dcrw := w.Internal().DCR
+	appPW := []byte(startup)
+	data := func(what string, want bool) {
+		t.Helper()
+		if _, err := os.Stat(mgr.dexDir()); (err == nil) != want {
+			t.Errorf("%s: DEX data there %v, want %v", what, err == nil, want)
+		}
+	}
+	inUse := func(what string, want bool) {
+		t.Helper()
+		if got, err := mgr.TradingDataInUse(); err != nil || got != want {
+			t.Errorf("%s: trading data in use %v (%v), want %v", what, got, err, want)
+		}
+	}
+
+	// No DEX data.
+	if dust, err := mgr.CheckTradingReset("any"); err != nil || dust != nil {
+		t.Errorf("check with no DEX data: %v, %v", dust, err)
+	}
+	data("check with no DEX data", false)
+	mgr.dex.turnOn.Lock()
+	inUse("during a turn-on", true)
+	mgr.dex.turnOn.Unlock()
+	if err := mgr.ResetTrading("any"); err != nil {
+		t.Errorf("reset with no DEX folder: %v", err)
+	}
+	// A folder with no database in it, such as BTC and LTC wallets left
+	// behind, goes with the reset.
+	if err := os.MkdirAll(filepath.Join(mgr.dexDir(), "assetdb"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.ResetTrading("any"); err != nil {
+		t.Errorf("reset with no DEX data: %v", err)
+	}
+	if _, err := os.Stat(mgr.dexDir()); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("reset with no DEX database left its folder: %v", err)
+	}
+	inUse("no DEX data", false)
+
+	// A database without credentials, as a VARDEX server out of reach at
+	// turn-on leaves: deleted with no login.
+	if _, err := mgr.startDEX(); err != nil {
+		t.Fatal(err)
+	}
+	mgr.stopCore(false)
+	inUse("no credentials", false)
+	if _, err := mgr.CheckTradingReset("wrong"); err != nil {
+		t.Errorf("check of a database without credentials: %v", err)
+	}
+	data("check of a database without credentials", true)
+	if err := mgr.ResetTrading("wrong"); err != nil {
+		t.Errorf("reset of a database without credentials: %v", err)
+	}
+	data("reset of a database without credentials", false)
+
+	// A turn-on cut short after core was initialized.
+	acct, err := tradingAccount(w, spend)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mon.SetHostWallet(dcrw, hostSyncer{dcrw}, acct)
+	c, err := mgr.startDEX()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.InitializeClient(appPW, nil); err != nil {
+		t.Fatal(err)
+	}
+	mgr.stopCore(false)
+	inUse("turn-on cut short", true)
+	if _, err := mgr.CheckTradingReset("wrong"); err == nil {
+		t.Error("check with a wrong startup passphrase passed")
+	}
+	if _, err := mgr.CheckTradingReset(startup); err != nil {
+		t.Errorf("check of a turn-on cut short: %v", err)
+	}
+	if mgr.dex.core != nil {
+		t.Error("the checks left the core they started running")
+	}
+	if err := mgr.ResetTrading("wrong"); err == nil {
+		t.Error("reset with a wrong startup passphrase passed")
+	}
+	if mgr.dex.core != nil {
+		t.Error("a failed reset left the core it started running")
+	}
+	data("reset with a wrong startup passphrase", true)
+	mgr.dex.turnOn.Lock()
+	if err := mgr.ResetTrading(startup); !errors.Is(err, ErrTradingTurningOn) {
+		t.Errorf("reset during a turn-on: %v, want %v", err, ErrTradingTurningOn)
+	}
+	// The wallet a turn-on is setting up is not marked yet: its delete
+	// waits too.
+	if err := mgr.DeleteWallet(w.GetWalletID(), spend, ""); !errors.Is(err, ErrTradingTurningOn) || mgr.WalletWithID(w.GetWalletID()) == nil {
+		t.Errorf("delete during a turn-on: %v, want %v", err, ErrTradingTurningOn)
+	}
+	mgr.dex.turnOn.Unlock()
+	data("reset during a turn-on", true)
+	if err := mgr.ResetTrading(startup); err != nil {
+		t.Errorf("reset of a turn-on cut short: %v", err)
+	}
+	data("reset of a turn-on cut short", false)
+	inUse("after the reset", false)
+	if got := w.ReadInt32ConfigValueForKey(tradingAccountKey, -1); got != int32(acct) {
+		t.Errorf("trading account after the reset %d, want %d", got, acct)
+	}
+
+	// Trading on.
+	if c, err = mgr.startDEX(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.InitializeClient(appPW, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Login(appPW); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.CreateWallet(appPW, []byte(spend), &core.WalletForm{AssetID: mon.BipID, Type: mon.WalletTypeHost, Config: map[string]string{}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.params.DB.Set(appConfigBucketName, tradingWalletKey, w.GetWalletID()); err != nil {
+		t.Fatal(err)
+	}
+	mgr.stopCore(false)
+	// After a start that went on without trading: no login, so no bond check.
+	if err := mgr.ResetTrading(startup); !errors.Is(err, ErrTradingNotRunning) {
+		t.Errorf("reset without trading running: %v, want %v", err, ErrTradingNotRunning)
+	}
+	if err := mgr.DeleteWallet(w.GetWalletID(), spend, startup); !errors.Is(err, ErrTradingNotRunning) {
+		t.Errorf("delete without trading running: %v, want %v", err, ErrTradingNotRunning)
+	}
+	data("reset without trading running", true)
+	if err := mgr.StartTrading(startup, nil); err != nil {
+		t.Fatal(err)
+	}
+	if dust, err := mgr.CheckTradingReset(startup); err != nil || dust != nil {
+		t.Errorf("check with trading on: %v, %v", dust, err)
+	}
+	// A BTC wallet core created, its folder there, but did not open.
+	if err := os.MkdirAll(filepath.Join(mgr.dexDir(), "assetdb", "btc"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if dust, err := mgr.CheckTradingReset(startup); err != nil || len(dust) != 1 || dust[0] != (TradingCoin{Symbol: "BTC", Unread: true}) {
+		t.Errorf("check with a BTC wallet core did not open: %v, %v; want it unread", dust, err)
+	}
+	if mgr.dex.core == nil {
+		t.Error("core stopped by a check")
+	} else if st := mgr.dex.core.WalletState(mon.BipID); st == nil || !st.Open {
+		t.Error("a check logged core out: its VAR wallet is locked")
+	}
+	other, err := mgr.CreateNewDCRWallet("other", spend, sharedW.PassphraseTypePass, sharedW.WordSeed33)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.DeleteWallet(other.GetWalletID(), spend, ""); err != nil {
+		t.Errorf("delete of another wallet: %v", err)
+	}
+	data("delete of another wallet", true)
+	if err := mgr.DeleteWallet(w.GetWalletID(), "wrong", startup); err == nil {
+		t.Error("delete with a wrong spending passphrase passed")
+	}
+	// The wallet's delete takes the passphrase as typed: a trailing space
+	// the reset's check let through would reset, then fail the delete.
+	if err := mgr.DeleteWallet(w.GetWalletID(), spend+" ", startup); err == nil {
+		t.Error("delete with a trailing space passed")
+	}
+	data("delete with a trailing space", true)
+	if err := mgr.DeleteWallet(w.GetWalletID(), spend, "wrong"); err == nil {
+		t.Error("delete with a wrong startup passphrase passed")
+	}
+	if !w.IsLocked() {
+		t.Error("a refused delete left the wallet unlocked")
+	}
+	data("refused deletes", true)
+	if mgr.TradingWalletID() != w.GetWalletID() || mgr.WalletWithID(w.GetWalletID()) == nil {
+		t.Fatal("refused deletes changed the trading wallet")
+	}
+	// A bond core stored after the reset's last read, as a post under way
+	// does, is found once core has stopped: the delete is refused, and
+	// trading starts again so core can refund it.
+	late := dbtest.RandomAccountInfo()
+	late.Bonds = []*db.Bond{{AssetID: mon.BipID, CoinID: []byte{1}, Amount: 1e8, LockTime: 2e9}}
+	storeLate := func(d db.DB) error {
+		if err := d.CreateAccount(late); err != nil {
+			return err
+		}
+		return d.ToggleAccountStatus(late.Host, true)
+	}
+	withDB := func(fn func(db.DB) error) {
+		t.Helper()
+		d, err := bolt.NewDB(filepath.Join(mgr.dexDir(), "dexc.db"), dex.Disabled, bolt.Opts{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer d.(*bolt.BoltDB).Close()
+		if err := fn(d); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var blocked *TradingResetBlockedError
+	t.Cleanup(func() { resetCoreStopped = nil })
+	resetCoreStopped = func() { withDB(storeLate) }
+	err = mgr.DeleteWallet(w.GetWalletID(), spend, startup)
+	resetCoreStopped = nil
+	if !errors.As(err, &blocked) || len(blocked.Bonds) != 1 || blocked.Bonds[0] != (TradingBond{Symbol: "VAR", Atoms: 1e8, RefundAfter: time.Unix(2e9, 0)}) || !blocked.Disabled {
+		t.Fatalf("delete with a bond stored after the last read: %v, want it refused for that bond, of a disabled account", err)
+	}
+	data("delete refused for a late bond", true)
+	if mgr.WalletWithID(w.GetWalletID()) == nil || mgr.TradingWalletID() != w.GetWalletID() {
+		t.Fatal("the delete refused for a late bond left no trading wallet")
+	}
+	if mgr.dex.core == nil {
+		t.Fatal("trading not started again after the refusal for a late bond")
+	}
+	// Refunded, it no longer refuses.
+	mgr.stopCore(false)
+	withDB(func(d db.DB) error { return d.BondRefunded(late.Host, mon.BipID, []byte{1}) })
+	if err := mgr.StartTrading(startup, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// Core's database unreadable after the stop: the delete fails and keeps
+	// everything.
+	dbPath := filepath.Join(mgr.dexDir(), "dexc.db")
+	fi, err := os.Stat(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resetCoreStopped = func() {
+		if err := os.Chmod(dbPath, 0); err != nil {
+			t.Error(err)
+		}
+	}
+	err = mgr.DeleteWallet(w.GetWalletID(), spend, startup)
+	resetCoreStopped = nil
+	_ = os.Chmod(dbPath, fi.Mode()) // gone if the delete went ahead, as data says
+	data("delete with core's database unreadable", true)
+	if err == nil || errors.As(err, &blocked) {
+		t.Fatalf("delete with core's database unreadable after the stop: %v, want the read's error", err)
+	}
+	if mgr.WalletWithID(w.GetWalletID()) == nil || mgr.TradingWalletID() != w.GetWalletID() {
+		t.Fatal("the delete with core's database unreadable left no trading wallet")
+	}
+	if err := mgr.StartTrading(startup, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// What a removal stopped midway left behind goes with the next one.
+	if err := os.MkdirAll(mgr.dexDir()+".deleted-1", 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.DeleteWallet(w.GetWalletID(), spend, startup); err != nil {
+		t.Fatalf("delete of the trading wallet: %v", err)
+	}
+	data("delete of the trading wallet", false)
+	if mgr.TradingWalletID() != -1 || mgr.dex.core != nil || mgr.WalletWithID(w.GetWalletID()) != nil {
+		t.Error("trading wallet, core or wallet left after the delete")
+	}
+	if left, _ := filepath.Glob(mgr.dexDir() + ".deleted-*"); len(left) > 0 {
+		t.Errorf("deleted DEX data left at %v", left)
 	}
 }
 
@@ -294,5 +994,252 @@ func TestTicketsRefusedFromTradingAccount(t *testing.T) {
 	}
 	if err := purchase(0); errors.Is(err, ErrTradingAccountTickets) {
 		t.Error("purchase from the default account refused for trading")
+	}
+}
+
+// TestDeleteBadTradingWallet: the wallet list's delete of a trading wallet
+// that failed to load turns trading off and keeps core's data; the delete of
+// another bad wallet leaves trading on.
+func TestDeleteBadTradingWallet(t *testing.T) {
+	dir := t.TempDir()
+	mgr, err := NewAssetsManager(dir, filepath.Join(dir, "logs"), utils.Simulation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(mgr.Shutdown)
+	var ids []int
+	for _, name := range []string{"trading", "other"} {
+		a, err := mgr.CreateNewDCRWallet(name, "spending pass", sharedW.PassphraseTypePass, sharedW.WordSeed33)
+		if err != nil {
+			t.Fatal(err)
+		}
+		a.Shutdown()
+		mgr.markWalletBad(a)
+		ids = append(ids, a.GetWalletID())
+	}
+	if err := mgr.params.DB.Set(appConfigBucketName, tradingWalletKey, ids[0]); err != nil {
+		t.Fatal(err)
+	}
+	held := filepath.Join(mgr.dexDir(), "dexc.db")
+	if err := os.MkdirAll(mgr.dexDir(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(held, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := mgr.DeleteBadWallet(ids[1]); err != nil {
+		t.Fatal(err)
+	}
+	if got := mgr.TradingWalletID(); got != ids[0] {
+		t.Errorf("delete of another bad wallet: trading wallet %d, want %d", got, ids[0])
+	}
+	if err := mgr.DeleteBadWallet(ids[0]); err != nil {
+		t.Fatal(err)
+	}
+	if got := mgr.TradingWalletID(); got != -1 {
+		t.Errorf("delete of the bad trading wallet: trading wallet %d, want trading off", got)
+	}
+	if mgr.getbadWallet(ids[0]) != nil {
+		t.Error("the bad trading wallet is still listed")
+	}
+	if _, err := os.Stat(held); err != nil {
+		t.Errorf("core's data after the delete: %v, want it kept", err)
+	}
+}
+
+// TestStoredBonds reads bonds not refunded from core's database as the
+// refusal names them: a disabled account's alone, then beside an enabled one
+// with renewal on.
+func TestStoredBonds(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "dexc.db")
+	update := func(fn func(db.DB) error) {
+		t.Helper()
+		d, err := bolt.NewDB(path, dex.Disabled, bolt.Opts{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer d.(*bolt.BoltDB).Close()
+		if err := fn(d); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read := func(what string) *TradingResetBlockedError {
+		t.Helper()
+		b, err := storedBonds(path)
+		if err != nil {
+			t.Fatalf("%s: %v", what, err)
+		}
+		return b
+	}
+	update(func(db.DB) error { return nil })
+	if b := read("no account"); b != nil {
+		t.Errorf("no account: %+v, want nothing", b)
+	}
+	off := dbtest.RandomAccountInfo()
+	off.TargetTier = 1
+	off.Bonds = []*db.Bond{{AssetID: mon.BipID, CoinID: []byte{1}, Amount: 1e8, LockTime: 2e9}}
+	update(func(d db.DB) error {
+		if err := d.CreateAccount(off); err != nil {
+			return err
+		}
+		return d.ToggleAccountStatus(off.Host, true)
+	})
+	if b := read("a disabled account's bond"); b == nil || len(b.Bonds) != 1 || !b.Disabled || b.Renewal {
+		t.Errorf("a disabled account's bond, its tier 1: %+v, want the bond, disabled, no renewal", b)
+	}
+	zero := dbtest.RandomAccountInfo()
+	zero.TargetTier = 0
+	zero.Bonds = []*db.Bond{{AssetID: mon.BipID, CoinID: []byte{2}, Amount: 1e8, LockTime: 2e9}}
+	update(func(d db.DB) error { return d.CreateAccount(zero) })
+	if b := read("beside an enabled account's bond"); b == nil || len(b.Bonds) != 2 || b.Disabled || b.Renewal {
+		t.Errorf("beside an enabled account's bond, renewal off: %+v, want both bonds, not disabled, no renewal", b)
+	}
+	on := dbtest.RandomAccountInfo()
+	on.TargetTier = 1
+	update(func(d db.DB) error { return d.CreateAccount(on) })
+	if b := read("an enabled account with renewal on"); b == nil || len(b.Bonds) != 2 || !b.Renewal {
+		t.Errorf("an enabled account with renewal on and no bond: %+v, want the two bonds and renewal", b)
+	}
+	update(func(d db.DB) error {
+		if err := d.BondRefunded(off.Host, mon.BipID, []byte{1}); err != nil {
+			return err
+		}
+		return d.BondRefunded(zero.Host, mon.BipID, []byte{2})
+	})
+	if b := read("refunded bonds"); b != nil {
+		t.Errorf("refunded bonds, renewal on: %+v, want nothing", b)
+	}
+
+	// Two accounts, in both orders: hosts are fixed, as core lists accounts
+	// by host.
+	type acct struct {
+		disabled, bonded, refunded bool
+		tier                       uint64
+		coin                       uint32 // the bond's
+	}
+	pair := func(what string, a, b acct) [2]*TradingResetBlockedError {
+		t.Helper()
+		var got [2]*TradingResetBlockedError
+		for i, order := range [2][2]acct{{a, b}, {b, a}} {
+			path := filepath.Join(t.TempDir(), "dexc.db")
+			d, err := bolt.NewDB(path, dex.Disabled, bolt.Opts{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for j, x := range order {
+				ai := dbtest.RandomAccountInfo()
+				ai.Host, ai.TargetTier, ai.Bonds = fmt.Sprintf("host%d", j), x.tier, nil
+				if x.bonded {
+					ai.Bonds = []*db.Bond{{AssetID: x.coin, CoinID: []byte{byte(j)}, Amount: 1e8, LockTime: 2e9}}
+				}
+				if err := d.CreateAccount(ai); err != nil {
+					t.Fatal(err)
+				}
+				if x.disabled {
+					if err := d.ToggleAccountStatus(ai.Host, true); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if x.refunded {
+					if err := d.BondRefunded(ai.Host, x.coin, []byte{byte(j)}); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			d.(*bolt.BoltDB).Close()
+			if got[i], err = storedBonds(path); err != nil || got[i] == nil {
+				t.Fatalf("%s: %+v, %v", what, got[i], err)
+			}
+		}
+		return got
+	}
+	disabledBond := acct{disabled: true, bonded: true, coin: mon.BipID}
+	for _, b := range pair("a disabled account's bond, beside a refunded one", disabledBond, acct{bonded: true, refunded: true, coin: mon.BipID}) {
+		if len(b.Bonds) != 1 || !b.Disabled {
+			t.Errorf("a disabled account's bond, beside an enabled account's refunded bond: %+v, want one bond, disabled", b)
+		}
+	}
+	for _, b := range pair("a disabled account's bond, beside renewal on", disabledBond, acct{tier: 1}) {
+		if len(b.Bonds) != 1 || !b.Disabled || !b.Renewal {
+			t.Errorf("a disabled account's bond, beside an enabled account with renewal on and no bond: %+v, want one bond, disabled, renewal", b)
+		}
+	}
+	for _, b := range pair("a disabled account's bond, beside an enabled one's", disabledBond, acct{bonded: true, coin: btc.BipID}) {
+		if len(b.Bonds) != 2 || b.Disabled || b.Renewal {
+			t.Errorf("a disabled account's bond, beside an enabled account's: %+v, want both bonds, not disabled, no renewal", b)
+		}
+		if !slices.ContainsFunc(b.Bonds, func(x TradingBond) bool { return x.Symbol == "BTC" }) {
+			t.Errorf("an enabled account's BTC bond: %+v, want it named BTC", b.Bonds)
+		}
+	}
+}
+
+// TestBrokenNativeWallet: a BTC wallet core holds but cannot connect, its
+// database damaged, counts as one that did not open. Trading starts without
+// it, and the reset names it unread and goes ahead.
+func TestBrokenNativeWallet(t *testing.T) {
+	const spend, startup = "spending pass", "startup pass"
+	dir := t.TempDir()
+	mgr, err := NewAssetsManager(dir, filepath.Join(dir, "logs"), utils.Simulation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(mgr.Shutdown)
+	a, err := mgr.CreateNewDCRWallet("w", spend, sharedW.PassphraseTypePass, sharedW.WordSeed33)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := a.(*dcr.Asset)
+	acct, err := tradingAccount(w, spend)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dcrw := w.Internal().DCR
+	mon.SetHostWallet(dcrw, hostSyncer{dcrw}, acct)
+	c, err := mgr.startDEX()
+	if err != nil {
+		t.Fatal(err)
+	}
+	appPW := []byte(startup)
+	if _, err := c.InitializeClient(appPW, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Login(appPW); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.CreateWallet(appPW, []byte(spend), &core.WalletForm{AssetID: mon.BipID, Type: mon.WalletTypeHost, Config: map[string]string{}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := createNativeWallets(c, appPW, map[uint32]*dex.Asset{btc.BipID: {}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.params.DB.Set(appConfigBucketName, tradingWalletKey, w.GetWalletID()); err != nil {
+		t.Fatal(err)
+	}
+	mgr.stopCore(false)
+	walletDBs, _ := filepath.Glob(filepath.Join(mgr.dexDir(), "assetdb", "btc", "*", "wallet.db"))
+	if len(walletDBs) != 1 {
+		t.Fatalf("core's BTC wallet database: %v, want one", walletDBs)
+	}
+	if err := os.WriteFile(walletDBs[0], []byte("not a database"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := mgr.StartTrading(startup, nil); err != nil {
+		t.Fatalf("start with core's BTC wallet broken: %v", err)
+	}
+	if st := mgr.dex.core.WalletState(btc.BipID); st == nil || st.Running {
+		t.Fatalf("core's broken BTC wallet: %+v, want it held and not running", st)
+	}
+	dust, err := mgr.CheckTradingReset(startup)
+	if err != nil || len(dust) != 1 || dust[0] != (TradingCoin{Symbol: "BTC", Unread: true}) {
+		t.Errorf("check with core's BTC wallet broken: %v, %v; want it unread", dust, err)
+	}
+	if err := mgr.ResetTrading(startup); err != nil {
+		t.Errorf("reset with core's BTC wallet broken: %v", err)
+	}
+	if _, err := os.Stat(mgr.dexDir()); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the reset left core's data: %v", err)
 	}
 }

@@ -66,6 +66,11 @@ type AssetsManager struct {
 	// dex is the DEX client, which runs only with trading on.
 	dex dexState
 
+	// passChange is held through a spending passphrase change, which on
+	// the trading wallet spans the wallet, its trading account and the DEX
+	// client: Shutdown waits for it, so a quit does not leave them apart.
+	passChange sync.Mutex
+
 	NeedMigrate bool
 }
 
@@ -225,6 +230,8 @@ func (mgr *AssetsManager) listenForShutdown() {
 func (mgr *AssetsManager) Shutdown() {
 	log.Info("Shutting down libwallet")
 
+	mgr.passChange.Lock()
+	mgr.passChange.Unlock() //nolint:staticcheck // waits for a change in progress
 	mgr.shuttingDown <- true
 
 	// The DEX client uses the trading wallet, so it stops first.
@@ -395,13 +402,18 @@ func (mgr *AssetsManager) AllWallets() []sharedW.Asset {
 	return mgr.AllDCRWallets()
 }
 
-// DeleteWallet deletes a wallet from the assets manager.
-func (mgr *AssetsManager) DeleteWallet(walletID int, privPass string) error {
+// DeleteWallet deletes a wallet from the assets manager. The trading wallet
+// takes the startup passphrase too: its delete resets the trading data first,
+// and is refused as ResetTrading is.
+func (mgr *AssetsManager) DeleteWallet(walletID int, privPass, startupPass string) error {
 	wallet := mgr.WalletWithID(walletID)
 	if wallet == nil {
 		return nil
 	}
 
+	if err := mgr.resetForDelete(walletID, privPass, startupPass); err != nil {
+		return err
+	}
 	if err := wallet.DeleteWallet(privPass); err != nil {
 		return err
 	}
@@ -464,6 +476,9 @@ func (mgr *AssetsManager) DeleteBadWallet(walletID int) error {
 
 	log.Info("Deleting bad wallet")
 
+	if err := mgr.tradingOffForBadWallet(walletID); err != nil {
+		return err
+	}
 	if err := mgr.params.DB.DeleteStruct(wallet); err != nil {
 		return utils.TranslateError(err)
 	}
