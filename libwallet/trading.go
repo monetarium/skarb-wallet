@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 
 	"decred.org/dcrdex/client/asset/btc"
 	"decred.org/dcrdex/client/asset/ltc"
@@ -47,16 +48,63 @@ const (
 	// A reset of the trading data leaves it: the account cannot be deleted.
 	tradingAccountKey  = "dex_trading_account"
 	tradingAccountName = "Trading"
+	// tradingWalletDeletedKey, in the app config, is set when the trading
+	// wallet was deleted after it failed to load, core's data kept for the
+	// wallet's restore; the trading data's delete clears it.
+	tradingWalletDeletedKey = "dex_trading_wallet_deleted"
 )
+
+// TradingWalletDeleted is whether the trading wallet was deleted after it
+// failed to load, with core's data kept for its restore from its seed: not
+// a turn-on cut short. It takes no lock, so a turn-on running does not hold
+// it up.
+func (mgr *AssetsManager) TradingWalletDeleted() (bool, error) {
+	var deleted bool
+	err := mgr.params.DB.Get(appConfigBucketName, tradingWalletDeletedKey, &deleted)
+	if errors.Is(err, storm.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("reading the trading wallet's delete: %w", err)
+	}
+	_, on, err := mgr.tradingWallet()
+	return deleted && !on, err
+}
 
 // nativeWallets are the coins the DEX trades through DCRDEX's native SPV
 // wallets, created at turn-on for each one the VARDEX server lists.
 var nativeWallets = []uint32{btc.BipID, ltc.BipID}
 
+// maxCancelWait caps a turn-on's wait for a core's cancel.
+const maxCancelWait = 2 * time.Minute
+
+// cancelWait waits d, at most maxCancelWait, for a cancel core's login sent:
+// only a running core answers the server's request for its preimage. The
+// core stopping, as Shutdown stops it, ends the wait: quit is its done.
+func cancelWait(d time.Duration, progress func(TradingProgress), quit <-chan struct{}) {
+	if d <= 0 {
+		return
+	}
+	if d > maxCancelWait {
+		log.Warnf("Core may owe a cancel's preimage for %v more; waiting %v before stopping it", d, maxCancelWait)
+	}
+	if progress != nil {
+		progress(TradingProgress{Stage: TradingStageCancel})
+	}
+	sleep(min(d, maxCancelWait), quit)
+}
+
 // dexState is the DEX client of the manager's network: none until trading is
 // turned on, or at start with trading on.
 type dexState struct {
 	turnOn sync.Mutex // held through a turn-on
+	// resetLogout: when a reset check with trading off last logged the core it
+	// kept out. Held under turnOn.
+	resetLogout time.Time
+	// resetCancelEnd: until when that core may still owe the server a blind
+	// cancel's preimage, when its check listed an order; zero otherwise.
+	// Held under turnOn.
+	resetCancelEnd time.Time
 
 	mu     sync.Mutex
 	core   *core.Core
@@ -89,7 +137,9 @@ func (mgr *AssetsManager) TradingWalletID() int {
 // Trading counts as on once the VAR wallet exists. A turn-on cut short
 // before that, with the DEX client already initialized from this wallet's
 // seed, resumes; one initialized from another wallet's is refused.
-func (mgr *AssetsManager) TurnOnTrading(walletID int, spendingPass, startupPass string) (err error) {
+//
+// progress, if not nil, gets each stage, from another goroutine.
+func (mgr *AssetsManager) TurnOnTrading(walletID int, spendingPass, startupPass string, progress func(TradingProgress)) (err error) {
 	if !mgr.dex.turnOn.TryLock() {
 		return ErrTradingTurningOn
 	}
@@ -132,6 +182,26 @@ func (mgr *AssetsManager) TurnOnTrading(walletID int, spendingPass, startupPass 
 		return err
 	}
 
+	// A core running with trading off is a reset's, kept for its wait, and
+	// holds no VAR wallet: stopped, so the start below opens this one's. Not
+	// while it may still owe a blind cancel's preimage: the window comes from
+	// the server's epochs, so it is capped (the sample and harness markets run
+	// 6-15 s epochs).
+	mgr.dex.mu.Lock()
+	kept := mgr.dex.core != nil
+	mgr.dex.mu.Unlock()
+	if kept {
+		cancelWait(time.Until(mgr.dex.resetCancelEnd), progress, mgr.coreDone())
+		// A network switch shuts this manager down and keeps the process:
+		// the hand-over below would replace the new network's.
+		mgr.dex.mu.Lock()
+		closed := mgr.dex.closed
+		mgr.dex.mu.Unlock()
+		if closed {
+			return errors.New("shut down during the wait for a kept core's cancel")
+		}
+	}
+	mgr.stopCore(false)
 	// Before core starts: its start opens the VAR wallet it already holds.
 	dcrw := w.Internal().DCR
 	mon.SetHostWallet(dcrw, hostSyncer{dcrw}, acct)
@@ -142,11 +212,17 @@ func (mgr *AssetsManager) TurnOnTrading(walletID int, spendingPass, startupPass 
 	// Core binds a VAR wallet it holds to the wallet handed over when it
 	// started, so one left running by a turn-on that did not turn trading on
 	// could bind another wallet's account at the next turn-on.
+	var loggedIn time.Time
 	defer func() {
 		if err != nil && mgr.TradingWalletID() == -1 {
 			// Uninitialized, core holds no seed, account or bond: its data
 			// goes, so a later start or startup password change finds none.
 			fresh := !c.IsInitialized()
+			// Its login may have cancelled an order the server books and
+			// core did not load, or could not fund.
+			if !loggedIn.IsZero() {
+				cancelWait(time.Until(loggedIn.Add(2*longestEpoch(c.Exchanges()))), progress, mgr.coreDone())
+			}
 			mgr.stopCore(false)
 			// Core locks its wallets as it stops; this covers a lock that
 			// failed there. An account already locked returns an error, ignored.
@@ -174,17 +250,18 @@ func (mgr *AssetsManager) TurnOnTrading(walletID int, spendingPass, startupPass 
 		if coreSeed != seed {
 			return ErrTradingSetUp
 		}
-		if err := c.Login(appPW); err != nil {
+		if err := loginReporting(c, appPW, progress); err != nil {
 			return fmt.Errorf("logging in to the DEX client: %w", err)
 		}
 	} else {
 		if _, err := c.InitializeClient(appPW, &seed); err != nil {
 			return fmt.Errorf("initializing the DEX client: %w", err)
 		}
-		if err := c.Login(appPW); err != nil {
+		if err := loginReporting(c, appPW, progress); err != nil {
 			return fmt.Errorf("logging in to the DEX client: %w", err)
 		}
 	}
+	loggedIn = time.Now()
 
 	if c.WalletState(mon.BipID) == nil {
 		err = c.CreateWallet(appPW, []byte(spendingPass), &core.WalletForm{
@@ -202,6 +279,11 @@ func (mgr *AssetsManager) TurnOnTrading(walletID int, spendingPass, startupPass 
 	}
 	if err := mgr.params.DB.Set(appConfigBucketName, tradingWalletKey, walletID); err != nil {
 		return fmt.Errorf("marking trading on: %w", err)
+	}
+	// Trading on, the query reads not deleted either way, and the trading
+	// data's delete clears it first: a failure is only logged.
+	if err := mgr.params.DB.Delete(appConfigBucketName, tradingWalletDeletedKey); err != nil && !errors.Is(err, storm.ErrNotFound) {
+		log.Errorf("Clearing the trading wallet's delete: %v", err)
 	}
 	// From here on each step needs only the startup passphrase and skips what
 	// is done, so a start with trading on can finish a turn-on cut short.
@@ -230,16 +312,15 @@ func createNativeWallets(c *core.Core, appPW []byte, listed map[uint32]*dex.Asse
 // stops. It then creates any native wallet a turn-on cut short left out,
 // when the server's config is at hand, without failing on it.
 //
-// stage, if not nil, gets the login stage core reports, as a TradingStage*
-// value, from another goroutine.
-func (mgr *AssetsManager) StartTrading(startupPass string, stage func(string)) error {
+// progress, if not nil, gets each stage, from another goroutine.
+func (mgr *AssetsManager) StartTrading(startupPass string, progress func(TradingProgress)) error {
 	mgr.dex.turnOn.Lock()
 	defer mgr.dex.turnOn.Unlock()
-	return mgr.startTrading(startupPass, stage)
+	return mgr.startTrading(startupPass, progress)
 }
 
 // startTrading is StartTrading, its caller holding the turn-on lock.
-func (mgr *AssetsManager) startTrading(startupPass string, stage func(string)) (err error) {
+func (mgr *AssetsManager) startTrading(startupPass string, progress func(TradingProgress)) (err error) {
 	walletID, on, err := mgr.tradingWallet()
 	if err != nil || !on {
 		return err
@@ -265,7 +346,7 @@ func (mgr *AssetsManager) startTrading(startupPass string, stage func(string)) (
 		}
 	}()
 	appPW := []byte(startupPass)
-	if err := loginReporting(c, appPW, stage); err != nil {
+	if err := loginReporting(c, appPW, progress); err != nil {
 		return fmt.Errorf("logging in to the DEX client: %w", err)
 	}
 	if err := openDEXWallets(c, appPW); err != nil {
@@ -561,6 +642,16 @@ func (mgr *AssetsManager) stopCore(final bool) {
 	mgr.dex.core = nil
 }
 
+// coreDone is the running DEX client's done channel, closed when it stops:
+// Shutdown stops it, and so may a step without the turn-on lock, such as a
+// startup passphrase change's undo; a wait for a core gone is over either way.
+// With none running it is the last one's, already closed.
+func (mgr *AssetsManager) coreDone() <-chan struct{} {
+	mgr.dex.mu.Lock()
+	defer mgr.dex.mu.Unlock()
+	return mgr.dex.done
+}
+
 // hostSyncer is the sync handed to the DEX with the trading wallet. Skarb
 // starts a new SPV syncer on each sync start, which is the wallet's network
 // backend while it runs, so each call goes to the syncer running then. With
@@ -582,6 +673,14 @@ func (mgr *AssetsManager) withDEX(fn func(c *core.Core) error) (ran bool, err er
 	}
 	if _, err := os.Stat(filepath.Join(mgr.dexDir(), "dexc.db")); errors.Is(err, os.ErrNotExist) {
 		return false, nil
+	}
+	// Trading off, no wallet handed over: the last hand-over may be another
+	// wallet's, from a turn-on refused. Trading on, it is the trading
+	// wallet's, from the start: a turn-on is refused before its hand-over.
+	if _, on, err := mgr.tradingWallet(); err != nil {
+		return false, err
+	} else if !on {
+		mon.SetHostWallet(nil, nil, 0)
 	}
 	if c, err = mgr.startDEX(); err != nil {
 		return false, err
@@ -638,12 +737,12 @@ var coreLoginStages = map[string]string{
 	"Connecting to DEX servers...": TradingStageServer,
 }
 
-// loginReporting runs core's Login, passing each stage it reports to stage.
-func loginReporting(c *core.Core, appPW []byte, stage func(string)) error {
-	if stage == nil {
+// loginReporting runs core's Login, passing each stage it reports to progress.
+func loginReporting(c *core.Core, appPW []byte, progress func(TradingProgress)) error {
+	if progress == nil {
 		return c.Login(appPW)
 	}
-	stage(TradingStageLogin)
+	progress(TradingProgress{Stage: TradingStageLogin})
 	feed := c.NotificationFeed()
 	done := make(chan struct{})
 	go func() {
@@ -651,7 +750,7 @@ func loginReporting(c *core.Core, appPW []byte, stage func(string)) error {
 			select {
 			case n := <-feed.C:
 				if s, ok := coreLoginStages[n.Details()]; ok && n.Type() == core.NoteTypeLogin {
-					stage(s)
+					progress(TradingProgress{Stage: s})
 				}
 			case <-done:
 				return
