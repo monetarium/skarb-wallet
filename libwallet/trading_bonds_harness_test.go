@@ -38,7 +38,7 @@ func (h *tradingHarness) fundNative(t *testing.T, assetID uint32, amt string) {
 	}
 	nativeCtl(t, chain, "alpha", "sendtoaddress", addr, amt)
 	nativeCtl(t, chain, "mine-alpha", "1")
-	waitFor(t, "core's "+chain+" funds", time.Minute, func() bool {
+	waitFor(t, "core's "+chain+" funds", nativeCredit, func() bool {
 		bal, err := h.core.AssetBalance(assetID)
 		return err == nil && bal.Available > 0
 	})
@@ -67,10 +67,11 @@ func (h *tradingHarness) bonds(t *testing.T) []*db.Bond {
 // coin, renewal on with that coin (target tier 1): the bond cases run with
 // a VAR, a BTC and an LTC bond, side by side.
 type bondCase struct {
-	h      *tradingHarness
-	sym    string // as the refusal names it
-	amt    uint64
-	posted []string // the bonds core held once the server held this one
+	h        *tradingHarness
+	sym      string // as the refusal names it
+	amt      uint64
+	posted   []string  // the bonds core held once the server held this one
+	postedAt time.Time // when the bond was posted
 }
 
 // postBondCases starts a Skarb for each of VAR, BTC and LTC, posts each one's
@@ -82,7 +83,7 @@ func postBondCases(t *testing.T) []*bondCase {
 	for _, id := range []uint32{mon.BipID, btc.BipID, ltc.BipID} {
 		h := newTradingHarness(t)
 		h.ltcSynced(t)
-		xc, err := h.core.GetDEXConfig(host, nil)
+		xc, err := h.core.Exchange(host)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -97,6 +98,7 @@ func postBondCases(t *testing.T) []*bondCase {
 	}
 	for i, id := range []uint32{mon.BipID, btc.BipID, ltc.BipID} {
 		c, maintain := cases[i], true
+		c.postedAt = time.Now()
 		if _, err := c.h.core.PostBond(&core.PostBondForm{Addr: host, AppPass: []byte(hStartup), Asset: &id, Bond: c.amt, MaintainTier: &maintain}); err != nil {
 			t.Fatalf("%s bond: %v", c.sym, err)
 		}
@@ -306,14 +308,7 @@ func TestBondsRenewalOff(t *testing.T) {
 	// The server stopped: core keeps its config, so renewal can be turned on,
 	// and posts nothing while disconnected. VAR's account: refused for
 	// renewal alone, until the account is disabled, which renews nothing.
-	serverUp := true
-	t.Cleanup(func() {
-		if !serverUp {
-			dexServer(t, true)
-		}
-	})
 	dexServer(t, false)
-	serverUp = false
 	for _, c := range cases[:2] {
 		waitFor(t, c.sym+" core to lose the server", time.Minute, func() bool {
 			x, err := c.h.core.Exchange(host)
@@ -377,7 +372,6 @@ func TestBondsRenewalOff(t *testing.T) {
 		t.Fatalf("check with BTC renewal off and sent out: %v, %v", dust, err)
 	}
 	dexServer(t, true)
-	serverUp = true
 }
 
 // TestBondsServerGone, for a VAR, a BTC and an LTC bond: with the bond held
@@ -388,14 +382,7 @@ func TestBondsRenewalOff(t *testing.T) {
 func TestBondsServerGone(t *testing.T) {
 	host := vardexHosts[utils.Simulation]
 	cases := postBondCases(t)
-	serverUp := true
-	t.Cleanup(func() {
-		if !serverUp {
-			dexServer(t, true)
-		}
-	})
 	dexServer(t, false)
-	serverUp = false
 	for _, c := range cases {
 		c.h = c.h.restart(t)
 		b := c.h.blocked(t, c.sym+" server out of reach since the start")
@@ -421,5 +408,4 @@ func TestBondsServerGone(t *testing.T) {
 		}
 	}
 	dexServer(t, true)
-	serverUp = true
 }
