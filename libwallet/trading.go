@@ -4,9 +4,12 @@ package libwallet
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -17,12 +20,15 @@ import (
 	"decred.org/dcrdex/client/asset/ltc"
 	"decred.org/dcrdex/client/asset/mon"
 	"decred.org/dcrdex/client/core"
+	"decred.org/dcrdex/client/db"
 	"decred.org/dcrdex/dex"
+	"decred.org/dcrdex/server/account"
 	"github.com/asdine/storm"
 	"github.com/decred/slog"
 	"github.com/monetarium/monetarium-node/cointype"
 	werrors "github.com/monetarium/monetarium-wallet/errors"
 	"github.com/monetarium/monetarium-wallet/wallet"
+	"github.com/monetarium/monetarium-wallet/wallet/udb"
 
 	"github.com/monetarium/skarb-wallet/libwallet/assets/dcr"
 	sharedW "github.com/monetarium/skarb-wallet/libwallet/assets/wallet"
@@ -54,6 +60,16 @@ const (
 	// wallet was deleted after it failed to load, core's data kept for the
 	// wallet's restore; the trading data's delete clears it.
 	tradingWalletDeletedKey = "dex_trading_wallet_deleted"
+	// tradingDiscoveredKey, in the app config, is set once the VARDEX
+	// account's discovery has returned for core's data; the trading data's
+	// delete clears it. A start with trading on and it unset finishes a
+	// turn-on cut short before discovery returned.
+	tradingDiscoveredKey = "dex_trading_discovered"
+	// tradingAccountXpubKey, in the app config, holds a keptAccount from the
+	// moment trading is on; the trading data's delete clears it. A wallet
+	// restored from the same seed takes the account by it, as core's data
+	// kept through the wallet's delete uses that account's keys.
+	tradingAccountXpubKey = "dex_trading_account_xpub"
 )
 
 // TradingWalletDeleted is whether the trading wallet was deleted after it
@@ -90,9 +106,7 @@ func cancelWait(d time.Duration, progress func(TradingProgress), quit <-chan str
 	if d > maxCancelWait {
 		log.Warnf("Core may owe a cancel's preimage for %v more; waiting %v before stopping it", d, maxCancelWait)
 	}
-	if progress != nil {
-		progress(TradingProgress{Stage: TradingStageCancel})
-	}
+	progress(TradingProgress{Stage: TradingStageCancel})
 	sleep(min(d, maxCancelWait), quit)
 }
 
@@ -136,9 +150,11 @@ func (mgr *AssetsManager) TradingWalletID() int {
 // has started; the refusal then removes the DEX data core made, and leaves
 // the trading account, which a later turn-on reuses.
 //
-// Trading counts as on once the VAR wallet exists. A turn-on cut short
-// before that, with the DEX client already initialized from this wallet's
-// seed, resumes; one initialized from another wallet's is refused.
+// Trading counts as on once the VAR wallet exists. From then on core keeps a
+// connection to the VARDEX server, view-only until the wallet has an account.
+// A turn-on cut short before that, with the DEX client already initialized
+// from this wallet's seed, resumes; one initialized from another wallet's is
+// refused.
 //
 // progress, if not nil, gets each stage, from another goroutine.
 func (mgr *AssetsManager) TurnOnTrading(walletID int, spendingPass, startupPass string, progress func(TradingProgress)) (err error) {
@@ -154,6 +170,7 @@ func (mgr *AssetsManager) TurnOnTrading(walletID int, spendingPass, startupPass 
 	if closed {
 		return errors.New("shutting down")
 	}
+	progress = logStages(progress)
 	host := vardexHosts[mgr.NetType()]
 	if host == "" {
 		return ErrTradingNotAvailable
@@ -187,6 +204,9 @@ func (mgr *AssetsManager) TurnOnTrading(walletID int, spendingPass, startupPass 
 	if err != nil {
 		return err
 	}
+	if err := mgr.keptTradingAccount(w, spendingPass); err != nil {
+		return err
+	}
 	acct, err := tradingAccount(w, spendingPass)
 	if err != nil {
 		return err
@@ -212,9 +232,7 @@ func (mgr *AssetsManager) TurnOnTrading(walletID int, spendingPass, startupPass 
 		}
 		// The wait is over: core's start and the config read below come
 		// before the login reports its own stages.
-		if progress != nil {
-			progress(TradingProgress{Stage: TradingStageLogin})
-		}
+		progress(TradingProgress{Stage: TradingStageLogin})
 	}
 	mgr.stopCore(false)
 	// Before core starts: its start opens the VAR wallet it already holds.
@@ -264,15 +282,18 @@ func (mgr *AssetsManager) TurnOnTrading(walletID int, spendingPass, startupPass 
 		}
 	}
 	// Needs no credentials, so a server out of reach leaves core as it was.
-	// Core's start connected a registered account, and refuses a second
-	// connection to its server: its config is read through the account's.
-	xc, err := c.Exchange(host)
+	// Core's start connected an account or a view-only record it holds, and
+	// refuses a second connection to its server: the config is read through
+	// that one.
+	xc, err := mgr.serverConfig(c, host)
 	if err != nil {
 		xc, err = c.GetDEXConfig(host, nil)
 	}
-	if err == nil && len(xc.Assets) == 0 {
-		// The account's connection holds no config when its server was out
-		// of reach at core's start.
+	if err == nil && len(xc.Assets) == 0 && !xc.Disabled {
+		// The connection holds no config when its server was out of reach at
+		// core's start. A disabled account is never connected, and is enabled
+		// only with trading on: its turn-on goes on without the config, and a
+		// start once it is enabled creates the BTC and LTC wallets.
 		err = errors.New("no config from the server")
 	}
 	if err != nil {
@@ -302,6 +323,9 @@ func (mgr *AssetsManager) TurnOnTrading(walletID int, spendingPass, startupPass 
 		// may have changed since, and core would unlock with the old one.
 		return fmt.Errorf("updating the DEX's VAR wallet password: %w", err)
 	}
+	if err := mgr.keepTradingAccount(w, acct); err != nil {
+		return err
+	}
 	if err := mgr.params.DB.Set(appConfigBucketName, tradingWalletKey, walletID); err != nil {
 		return fmt.Errorf("marking trading on: %w", err)
 	}
@@ -312,7 +336,289 @@ func (mgr *AssetsManager) TurnOnTrading(walletID int, spendingPass, startupPass 
 	}
 	// From here on each step needs only the startup passphrase and skips what
 	// is done, so a start with trading on can finish a turn-on cut short.
-	return createNativeWallets(c, appPW, xc.Assets)
+	addViewOnly(c, host)
+	if err := createNativeWallets(c, appPW, xc.Assets); err != nil {
+		return err
+	}
+	return mgr.discover(c, appPW, progress)
+}
+
+// discover waits for core's wallets to sync, then runs the VARDEX account's
+// discovery, on every turn-on, as Skarb cannot tell whether the seed had an
+// account: a seed restored into a fresh profile finds the server's bonds only
+// so (plan step 7). Discovery needs a synced wallet for a bond's coin. An
+// account found where core held none gets renewal on, as a first bond sets
+// it: discovery leaves the target tier at 0; an account core held keeps its
+// own. Its return is stored, for a start to finish one cut short.
+func (mgr *AssetsManager) discover(c accountFinder, appPW []byte, progress func(TradingProgress)) error {
+	if err := waitSyncs(c.WalletState, progress, mgr.coreDone(), time.Second); err != nil {
+		return err
+	}
+	if progress != nil {
+		progress(TradingProgress{Stage: TradingStageRestoring})
+	}
+	host := vardexHosts[mgr.NetType()]
+	x, err := c.Exchange(host)
+	held := err == nil && !x.ViewOnly
+	var found bool
+	// Retried, as the turn-on lock refuses a reset, delete or switch only
+	// until discovery returns: with the server out of reach it waits, as
+	// does a start's, until core stops. Each try runs only once core holds
+	// the host's record, the view-only one added again if missing: discovery
+	// on a connection of its own drops a suspended account's bond it skips,
+	// which the record keeps.
+	for {
+		addViewOnly(c, host)
+		if _, err = c.Exchange(host); err == nil {
+			if x, found, err = c.DiscoverAccount(host, appPW, nil); err == nil {
+				break
+			}
+		}
+		log.Errorf("Restoring the VARDEX account, retrying in %v: %v", discoverRetry, err)
+		select {
+		case <-mgr.coreDone():
+			return fmt.Errorf("restoring the VARDEX account: %w", err)
+		case <-time.After(discoverRetry):
+		}
+	}
+	if found && !held {
+		// shortcut: a stop between the discovery and this leaves renewal
+		// off, as a later start finds the account held; the Bond screen's
+		// renewal switch turns it on. The live bonds discovery lists for the
+		// account, which a found one holds: core's database, and its expired
+		// list, can also hold the bonds of a key it skipped, whose coin is not
+		// this account's.
+		renewalOn(c, x.Auth.LiveBonds, host)
+	}
+	if err := mgr.params.DB.Set(appConfigBucketName, tradingDiscoveredKey, true); err != nil {
+		return fmt.Errorf("marking the VARDEX account restored: %w", err)
+	}
+	return nil
+}
+
+// discoverRetry is how long a failed discovery waits to try again.
+var discoverRetry = 30 * time.Second
+
+// accountFinder is core's part discover uses.
+type accountFinder interface {
+	bondRenewer
+	viewOnlyAdder
+	WalletState(assetID uint32) *core.WalletState
+	DiscoverAccount(dexAddr string, appPW []byte, certI any) (*core.Exchange, bool, error)
+}
+
+// bondRenewer is core's part renewalOn uses.
+type bondRenewer interface {
+	UpdateBondOptions(form *core.BondOptionsForm) error
+}
+
+// renewalOn sets a discovered account's target tier to 1 in the asset of its
+// bond; a failure is only logged: the bonds found are kept either way.
+func renewalOn(c bondRenewer, bonds []*db.Bond, host string) {
+	// Discovery leaves the account's bond asset 0, which is BTC's.
+	assetID, ok := bondAssetToRenew(bonds)
+	if !ok {
+		log.Warnf("The restored VARDEX account holds no bond to renew")
+		return
+	}
+	tier := uint64(1)
+	if err := c.UpdateBondOptions(&core.BondOptionsForm{Host: host, TargetTier: &tier, BondAssetID: &assetID}); err != nil {
+		log.Errorf("Turning bond renewal on for the restored VARDEX account: %v", err)
+	}
+}
+
+// bondAssetToRenew is the asset of the unrefunded bond with the latest lock
+// time.
+func bondAssetToRenew(bonds []*db.Bond) (assetID uint32, ok bool) {
+	var lockTime uint64
+	for _, b := range bonds {
+		// A prepaid bond, the server's grant, has no coin of its own. A bond
+		// core found no key of is not this account's: a server listing
+		// another's bond would pick the coin renewal posts in.
+		if !b.Refunded && b.AssetID != account.PrepaidBondID && b.KeyIndex != math.MaxUint32 && (!ok || b.LockTime > lockTime) {
+			assetID, lockTime, ok = b.AssetID, b.LockTime, true
+		}
+	}
+	return assetID, ok
+}
+
+// waitSyncs reports the sync of each wallet core holds and runs, every poll,
+// until each has synced, or quit closes: core stopped. A wallet held but not
+// running is one that did not open, not waited for: a BTC or LTC one, as the
+// VAR wallet's failure stops the turn-on.
+func waitSyncs(state func(assetID uint32) *core.WalletState, progress func(TradingProgress), quit <-chan struct{}, poll time.Duration) error {
+	for {
+		var syncs []WalletSync
+		synced := true
+		for _, id := range append([]uint32{mon.BipID}, nativeWallets...) {
+			st := state(id)
+			if st == nil || !st.Running {
+				continue
+			}
+			syncs = append(syncs, WalletSync{Symbol: coinSymbol(id), Progress: st.SyncProgress, Synced: st.Synced})
+			synced = synced && st.Synced
+		}
+		if progress != nil {
+			progress(TradingProgress{Stage: TradingStageSync, Syncs: syncs})
+		}
+		if synced {
+			return nil
+		}
+		select {
+		case <-quit:
+			return errors.New("the DEX client stopped while its wallets synced")
+		case <-time.After(poll):
+		}
+	}
+}
+
+// keptAccount names the trading account by its number and hashes of its
+// extended public key and the default account's, which every wallet of the
+// seed shares. Hashes, as the record outlives the wallet's delete: they match
+// the keys and derive no address.
+type keptAccount struct {
+	Number  uint32
+	Xpub    string
+	Default string
+}
+
+func keyHash(k fmt.Stringer) string {
+	h := sha256.Sum256([]byte(k.String()))
+	return hex.EncodeToString(h[:])
+}
+
+// keepTradingAccount stores the trading account, for keptTradingAccount.
+func (mgr *AssetsManager) keepTradingAccount(w *dcr.Asset, acct uint32) error {
+	ctx := context.Background()
+	xpub, err := w.Internal().DCR.AccountXpub(ctx, acct)
+	if err != nil {
+		return fmt.Errorf("reading the trading account's key: %w", err)
+	}
+	def, err := w.Internal().DCR.AccountXpub(ctx, 0)
+	if err != nil {
+		return fmt.Errorf("reading the default account's key: %w", err)
+	}
+	kept := keptAccount{Number: acct, Xpub: keyHash(xpub), Default: keyHash(def)}
+	if err := mgr.params.DB.Set(appConfigBucketName, tradingAccountXpubKey, kept); err != nil {
+		return fmt.Errorf("storing the trading account's key: %w", err)
+	}
+	return nil
+}
+
+// keptTradingAccount marks as w's trading account, renamed Trading, the
+// account keepTradingAccount stored, when w is a wallet of the same seed (its
+// default account's key matches): w is restored from the seed of the trading
+// wallet core's data was kept from, and core's swaps and bonds refund only to
+// that account's keys. The accounts up to it are made when the restore's
+// sync did not discover them (a sync run locked discovers none). A wallet
+// with a trading account keeps it; one of another seed gets a new one.
+func (mgr *AssetsManager) keptTradingAccount(w *dcr.Asset, spendingPass string) error {
+	if w.ReadInt32ConfigValueForKey(tradingAccountKey, -1) != -1 {
+		return nil
+	}
+	var kept keptAccount
+	if err := mgr.params.DB.Get(appConfigBucketName, tradingAccountXpubKey, &kept); errors.Is(err, storm.ErrNotFound) {
+		return nil
+	} else if err != nil {
+		return fmt.Errorf("reading the kept trading account's key: %w", err)
+	}
+	ctx, _ := w.ShutdownContextWithCancel()
+	dcrw := w.Internal().DCR
+	if def, err := dcrw.AccountXpub(ctx, 0); err != nil || keyHash(def) != kept.Default {
+		return err
+	}
+	if _, err := dcrw.AccountName(ctx, kept.Number); err != nil {
+		if err := dcrw.Unlock(ctx, []byte(spendingPass), nil); err != nil {
+			return err
+		}
+		defer dcrw.Lock()
+		accts, err := dcrw.Accounts(ctx)
+		if err != nil {
+			return err
+		}
+		var n uint32 // the last account made
+		for _, a := range accts.Accounts {
+			if a.AccountNumber < udb.ImportedAddrAccount && a.AccountNumber > n {
+				n = a.AccountNumber
+			}
+		}
+		// Named as the sync names the accounts it discovers.
+		for n < kept.Number {
+			if n, err = dcrw.NextAccount(ctx, fmt.Sprintf("account-%d", n+1)); err != nil {
+				return fmt.Errorf("making the kept trading account: %w", err)
+			}
+		}
+	}
+	if xpub, err := dcrw.AccountXpub(ctx, kept.Number); err != nil || keyHash(xpub) != kept.Xpub {
+		return fmt.Errorf("account %d is not the kept trading account (%v)", kept.Number, err)
+	}
+	if err := dcrw.RenameAccount(ctx, kept.Number, tradingAccountName); err != nil {
+		log.Warnf("Naming the restored trading account %d: %v", kept.Number, err)
+	}
+	w.SetInt32ConfigValueForKey(tradingAccountKey, int32(kept.Number))
+	return nil
+}
+
+// serverConfig is core's Exchange for host. Core's start connects a stored
+// view-only record in the background, so this waits up to 30 seconds for that
+// one's config: it comes within a few seconds from a server in reach, and
+// nothing tells a server out of reach from a slow one. An account's connection
+// has its config by the end of core's start, or a server out of reach.
+func (mgr *AssetsManager) serverConfig(c *core.Core, host string) (*core.Exchange, error) {
+	quit := mgr.coreDone()
+	for tries := 0; ; tries++ {
+		x, err := c.Exchange(host)
+		if err != nil || !x.ViewOnly || x.Disabled || len(x.Assets) > 0 || tries == 120 {
+			return x, err
+		}
+		sleep(250*time.Millisecond, quit)
+		select {
+		case <-quit:
+			return x, nil
+		default:
+		}
+	}
+}
+
+// addViewOnly adds a view-only connection to the VARDEX server when core
+// holds none, so Markets has pairs and prices before a first bond. Core keeps
+// it through restarts, and a bond or a discovered account makes it the
+// account's. Core stores nothing when the server is out of reach, so a
+// failure is only logged: the next start, and each discovery try, tries
+// again.
+func addViewOnly(c viewOnlyAdder, host string) {
+	if _, err := c.Exchange(host); err == nil {
+		return
+	}
+	// No password, with which core would look for an account itself.
+	if err := c.AddDEX(nil, host, nil); err != nil {
+		log.Errorf("Adding the view-only connection to the VARDEX server: %v", err)
+	}
+}
+
+// viewOnlyAdder is core's part addViewOnly uses.
+type viewOnlyAdder interface {
+	Exchange(host string) (*core.Exchange, error)
+	AddDEX(appPW []byte, dexAddr string, certI any) error
+}
+
+// logStages logs each stage of a turn-on or a start as it begins, once for a
+// stage reported again and again, and passes every report on to progress, if
+// not nil. Reports come from more than one goroutine.
+func logStages(progress func(TradingProgress)) func(TradingProgress) {
+	var mu sync.Mutex
+	var last string
+	return func(p TradingProgress) {
+		mu.Lock()
+		if p.Stage != last {
+			last = p.Stage
+			log.Infof("Trading progress: %s", p.Stage)
+		}
+		mu.Unlock()
+		if progress != nil {
+			progress(p)
+		}
+	}
 }
 
 // createNativeWallets creates core's native wallet for each coin of
@@ -334,16 +640,42 @@ func createNativeWallets(c *core.Core, appPW []byte, listed map[uint32]*dex.Asse
 // same startup passphrase. With trading off it does nothing. With trading on
 // it hands core the trading wallet, starts core, logs in and unlocks each
 // wallet core holds; the wallet pages wait for it, and on an error core
-// stops. It then creates any native wallet a turn-on cut short left out,
-// without failing on it: from core's account connection, or else from the
-// server's config read without an account, which waits on the server (up to
-// core's response timeout when the server does not answer).
+// stops. It then adds the view-only connection to the VARDEX server if core
+// holds no connection, and creates any native wallet a turn-on cut short left
+// out, failing on neither. Adding the connection waits on a server that does
+// not answer: up to a minute for the handshake and another for its config. The
+// wallets wait up to 30 seconds for a stored connection's config.
 //
 // progress, if not nil, gets each stage, from another goroutine.
 func (mgr *AssetsManager) StartTrading(startupPass string, progress func(TradingProgress)) error {
 	mgr.dex.turnOn.Lock()
-	defer mgr.dex.turnOn.Unlock()
-	return mgr.startTrading(startupPass, progress)
+	if err := mgr.startTrading(startupPass, progress); err != nil {
+		mgr.dex.turnOn.Unlock()
+		return err
+	}
+	mgr.dex.mu.Lock()
+	c := mgr.dex.core
+	mgr.dex.mu.Unlock()
+	var discovered bool
+	if err := mgr.params.DB.Get(appConfigBucketName, tradingDiscoveredKey, &discovered); err != nil && !errors.Is(err, storm.ErrNotFound) {
+		log.Errorf("Reading whether the VARDEX account was restored: %v", err)
+		discovered = true
+	}
+	if c == nil || discovered {
+		mgr.dex.turnOn.Unlock()
+		return nil
+	}
+	// A turn-on cut short before discovery returned: discovery waits for the
+	// wallets' syncs, and the wallet pages, which start the VAR wallet's,
+	// wait for this call. Until it returns, the turn-on lock refuses a
+	// reset, delete or switch.
+	go func() {
+		defer mgr.dex.turnOn.Unlock()
+		if err := mgr.discover(c, []byte(startupPass), nil); err != nil {
+			log.Errorf("Finishing the VARDEX account's restore: %v", err)
+		}
+	}()
+	return nil
 }
 
 // startTrading is StartTrading, its caller holding the turn-on lock.
@@ -352,6 +684,7 @@ func (mgr *AssetsManager) startTrading(startupPass string, progress func(Trading
 	if err != nil || !on {
 		return err
 	}
+	progress = logStages(progress)
 	w, ok := mgr.WalletWithID(walletID).(*dcr.Asset)
 	acct := int32(-1)
 	if ok && w.WalletOpened() {
@@ -379,25 +712,15 @@ func (mgr *AssetsManager) startTrading(startupPass string, progress func(Trading
 	if err := openDEXWallets(c, appPW); err != nil {
 		return err
 	}
-	// Nothing to finish: no server contact, as an account that was never
-	// registered would need a connection for it.
-	if !slices.ContainsFunc(nativeWallets, func(id uint32) bool { return c.WalletState(id) == nil }) {
-		return nil
-	}
 	host := vardexHosts[mgr.NetType()]
-	x, xerr := c.Exchange(host)
-	if xerr != nil {
-		// No turn-on registers the account, so core may hold no connection
-		// to the server: the config needs none.
-		x, xerr = c.GetDEXConfig(host, nil)
+	addViewOnly(c, host)
+	if !slices.ContainsFunc(nativeWallets, func(id uint32) bool { return c.WalletState(id) == nil }) {
+		return nil // nothing to finish
 	}
-	if xerr != nil {
-		log.Errorf("Reading the VARDEX server's config to finish the DEX's wallets: %v", xerr)
-	} else if len(x.Assets) == 0 {
-		// A registered account's connection made with the server out of
-		// reach holds no config, and no other read is tried: a later start
+	if x, err := mgr.serverConfig(c, host); err != nil || len(x.Assets) == 0 {
+		// The server is out of reach, or the account disabled: a later start
 		// finishes them.
-		log.Warnf("No VARDEX server config in core's account connection to finish the DEX's wallets")
+		log.Warnf("No VARDEX server config to finish the DEX's wallets")
 	} else if werr := finishNativeWallets(c, appPW, mgr.dexDir(), x.Assets); werr != nil {
 		log.Errorf("Finishing the DEX's wallets: %v", werr)
 	}
@@ -534,10 +857,12 @@ func (mgr *AssetsManager) ChangeSpendingPassphrase(walletID int, oldPass, newPas
 	if !ok {
 		return asset.ChangePrivatePassphraseForWallet(oldPass, newPass, passType)
 	}
-	mgr.passChange.Lock()
-	defer mgr.passChange.Unlock()
+	// The turn-on first: one waits for the syncs until core stops, and
+	// Shutdown stops core only once no change holds passChange.
 	mgr.dex.turnOn.Lock()
 	defer mgr.dex.turnOn.Unlock()
+	mgr.passChange.Lock()
+	defer mgr.passChange.Unlock()
 	tradingID, on, err := mgr.tradingWallet()
 	if err != nil {
 		return err
@@ -835,9 +1160,6 @@ var coreLoginStages = map[string]string{
 
 // loginReporting runs core's Login, passing each stage it reports to progress.
 func loginReporting(c *core.Core, appPW []byte, progress func(TradingProgress)) error {
-	if progress == nil {
-		return c.Login(appPW)
-	}
 	progress(TradingProgress{Stage: TradingStageLogin})
 	feed := c.NotificationFeed()
 	done := make(chan struct{})
@@ -862,7 +1184,8 @@ func loginReporting(c *core.Core, appPW []byte, progress func(TradingProgress)) 
 // that went on without trading); a VAR send larger than core's available VAR,
 // or made before core has set its bond reserve or reached the server. It reads
 // the state at each call; a failed balance read refuses, and no VARDEX account
-// (Exchange's only error) means no bond to keep.
+// (no connection, Exchange's only error, or a view-only one) means no bond to
+// keep.
 type tradingGuard struct {
 	mgr *AssetsManager
 	w   *dcr.Asset
@@ -914,7 +1237,7 @@ func (g tradingGuard) CheckSend(account uint32, coinType cointype.CoinType, atom
 	// A disabled account renews no bond: the way out when the server is gone.
 	// The reserve reported is capped at the available VAR, the rest is the
 	// deficit: both zero means core has set none.
-	if x, err := c.Exchange(vardexHosts[g.mgr.NetType()]); err == nil && !x.Disabled && bal.BondReserves+bal.ReservesDeficit == 0 {
+	if x, err := c.Exchange(vardexHosts[g.mgr.NetType()]); err == nil && !x.ViewOnly && !x.Disabled && bal.BondReserves+bal.ReservesDeficit == 0 {
 		if len(x.Assets) == 0 { // no server config: renewal and its bond asset are unknown
 			return ErrTradingNoServer
 		}

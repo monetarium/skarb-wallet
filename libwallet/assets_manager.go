@@ -54,8 +54,8 @@ type AssetsManager struct {
 	chainsParams utils.ChainsParams
 
 	rateMutex  sync.Mutex
-	RateSource rateSourceStub // Phase-1 stub; FX rate fetching removed.
-	Politeia   politeiaStub   // Phase-1 stub; governance removed.
+	RateSource rateSource
+	Politeia   politeiaStub // Phase-1 stub; governance removed.
 
 	// walletsMu guards the Assets.DCR.Wallets map: wallet create/restore
 	// run on background goroutines while the UI (and the per-second
@@ -68,6 +68,8 @@ type AssetsManager struct {
 
 	// dex is the DEX client, which runs only with trading on.
 	dex dexState
+	// firstBond is held while the VARDEX account's first bond is posted.
+	firstBond sync.Mutex
 
 	// passChange is held through a spending passphrase change, which on
 	// the trading wallet spans the wallet, its trading account and the DEX
@@ -173,6 +175,9 @@ func NewAssetsManager(rootDir, logDir string, netType utils.NetworkType) (*Asset
 	log.Infof("Loaded %d wallets", mgr.LoadedWalletsCount())
 
 	mgr.listenForShutdown()
+	if netType == utils.Mainnet && mgr.TradingAvailable() {
+		mgr.startRates()
+	}
 	mgr.NeedMigrate = needMigrate
 	return mgr, nil
 }
