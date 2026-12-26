@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -31,6 +32,7 @@ type SyncData struct {
 
 	synced       bool
 	syncing      bool
+	syncCtx      context.Context // the sync's; a gap-limit discovery ends with it
 	cancelSync   context.CancelFunc
 	cancelRescan context.CancelFunc
 	syncCanceled chan struct{}
@@ -117,16 +119,6 @@ const (
 	AddressDiscoverySyncStage = utils.AddressDiscoverySyncStage
 	HeadersRescanSyncStage    = utils.HeadersRescanSyncStage
 )
-
-func (asset *Asset) initActiveSyncData() {
-	asset.syncData.mu.Lock()
-	asset.syncData.activeSyncData = &activeSyncData{
-		syncStage: InvalidSyncStage,
-
-		scanStartHeight: -1,
-	}
-	asset.syncData.mu.Unlock()
-}
 
 func (asset *Asset) IsSyncProgressListenerRegisteredFor(uniqueIdentifier string) bool {
 	asset.syncData.mu.RLock()
@@ -234,7 +226,9 @@ func (asset *Asset) SpvSync() error {
 	// instead of reporting the open failure. Since one bad wallet no longer
 	// aborts OpenWallets, callers can now reach this with an unopened wallet,
 	// so say so rather than crash.
-	if !asset.WalletOpened() {
+	// Read once: an unload meanwhile would leave a second read with nil.
+	dcrWallet := asset.Internal().DCR
+	if dcrWallet == nil {
 		return utils.ErrDCRNotInitialized
 	}
 
@@ -259,13 +253,6 @@ func (asset *Asset) SpvSync() error {
 		return errors.New(utils.ErrInvalidPeers)
 	}
 
-	// init activeSyncData to be used to hold data used
-	// to calculate sync estimates only during sync
-	asset.initActiveSyncData()
-
-	asset.waitingForHeaders = true
-	asset.syncing = true
-
 	// Drop a stale peers.json before constructing the addrmgr. The on-disk
 	// format moved between dcrd versions; older caches deserialise as
 	// "unsupported IP type 0" and the addrmgr starts empty anyway. Removing
@@ -281,24 +268,45 @@ func (asset *Asset) SpvSync() error {
 	addrManager := addrmgr.New(asset.DataDir()) // TODO: be mindful of tor
 	lp := p2p.NewLocalPeer(asset.chainParams, addr, addrManager)
 
+	ctx, cancel := asset.ShutdownContextWithCancel()
+
 	// Set the node to only connect to remote peers whose advertised best block
 	// height is greater than the currently synced.
-	lp.RequirePeerHeight(asset.GetBestBlockHeight())
+	_, height := dcrWallet.MainChainTip(ctx)
+	lp.RequirePeerHeight(height)
 
-	syncer := spv.NewSyncer(asset.Internal().DCR, lp)
+	syncer := spv.NewSyncer(dcrWallet, lp)
 	syncer.SetNotifications(asset.spvSyncNotificationCallbacks())
 	if len(validPeerAddresses) > 0 {
 		syncer.SetPersistentPeers(validPeerAddresses)
 	}
 
-	ctx, cancel := asset.ShutdownContextWithCancel()
-
 	asset.syncData.mu.Lock()
+	// A shutdown cancels ctx before it takes this lock to look for a sync to
+	// end: it finds this one, or this one finds ctx canceled.
+	if ctx.Err() != nil {
+		asset.syncData.mu.Unlock()
+		cancel()
+		return utils.ErrDCRNotInitialized
+	}
+	// Again, with the lock held: another call may have started a sync since.
+	if asset.syncData.syncing || asset.syncData.synced {
+		asset.syncData.mu.Unlock()
+		cancel()
+		return errors.New(utils.ErrSyncAlreadyInProgress)
+	}
+	asset.waitingForHeaders = true
 	asset.syncData.restartSyncRequested = false
 	asset.syncData.syncing = true
+	asset.syncData.syncCtx = ctx
 	asset.syncData.cancelSync = cancel
 	asset.syncData.syncCanceled = make(chan struct{})
-	asset.syncData.activeSyncData.syncer = syncer
+	// holds data used to calculate sync estimates only during sync
+	asset.syncData.activeSyncData = &activeSyncData{
+		syncer:          syncer,
+		syncStage:       InvalidSyncStage,
+		scanStartHeight: -1,
+	}
 	asset.syncData.mu.Unlock()
 
 	for _, listener := range asset.syncProgressListeners() {
@@ -312,6 +320,7 @@ func (asset *Asset) SpvSync() error {
 	// losing connection to all persistent peers.
 	go func() {
 		syncError := syncer.Run(ctx)
+		cancel() // ends a gap-limit discovery with its sync
 		// Log every exit reason so diagnosing "sync flips off" reports
 		// doesn't depend on stashed UI state. nil here means "errgroup.Wait
 		// returned without error" — usually a teardown via NoPeers that
@@ -329,9 +338,7 @@ func (asset *Asset) SpvSync() error {
 			}
 		}
 
-		// Close the syncer channel after the syncer.Run stops.
-		close(asset.syncData.syncCanceled)
-		// reset sync variables
+		// reset sync variables and close the sync's channel
 		asset.resetSyncData()
 	}()
 	return nil
@@ -343,12 +350,22 @@ func (asset *Asset) RestartSpvSync() error {
 	asset.syncData.mu.Unlock()
 
 	asset.CancelSync() // necessary to unset the network backend.
+	// The end of a restored wallet's first sync locked it. Synced locked, it
+	// would skip its account discovery and still be marked as done, so sync
+	// stays off, for the switch to ask for the password again.
+	if !asset.ContainsDiscoveredAccounts() && asset.IsLocked() {
+		return errors.New(utils.ErrWalletLocked)
+	}
 	return asset.SpvSync()
 }
 
+// CancelSync cancels the running sync, if any, and returns once it has ended.
+// With none running it still waits for the tx listeners: a sync that has just
+// ended may have left one still reading the wallet.
 func (asset *Asset) CancelSync() {
+	// Both at once: the sync may end, and another start, while this waits.
 	asset.syncData.mu.RLock()
-	cancelSync := asset.syncData.cancelSync
+	cancelSync, syncCanceled := asset.syncData.cancelSync, asset.syncData.syncCanceled
 	asset.syncData.mu.RUnlock()
 
 	if cancelSync != nil {
@@ -369,7 +386,7 @@ func (asset *Asset) CancelSync() {
 		cancelSync()
 
 		// When sync terminates and syncer.Run returns, we will get notified on this channel.
-		<-asset.syncData.syncCanceled
+		<-syncCanceled
 	}
 	asset.waitTxListeners()
 
@@ -380,6 +397,8 @@ func (asset *Asset) CancelSync() {
 }
 
 func (asset *Asset) IsWaiting() bool {
+	asset.syncData.mu.RLock()
+	defer asset.syncData.mu.RUnlock()
 	return asset.waitingForHeaders
 }
 
@@ -540,38 +559,44 @@ func (asset *Asset) DiscoverUsage(gapLimit uint32) error {
 		return errors.E(utils.ErrNotConnected)
 	}
 
+	// rescan from genesis block. Todo: Allow users to supply rescanpoint.
+	dcrw := asset.Internal().DCR
+	startBlock := dcrw.ChainParams().GenesisHash
+
+	asset.syncData.mu.Lock()
+	defer asset.syncData.mu.Unlock()
+
 	// prevent usage discovery if the wallet is syncing.
-	if asset.IsSyncing() {
+	if asset.syncData.syncing {
 		return errors.New(utils.ErrSyncAlreadyInProgress)
 	}
 
 	// Prevent usage discovery if wallet isn't synced.
-	if !asset.IsSynced() {
+	if !asset.syncData.synced {
 		return errors.New(utils.ErrNotSynced)
 	}
 
-	// rescan from genesis block. Todo: Allow users to supply rescanpoint.
-	startBlock := asset.Internal().DCR.ChainParams().GenesisHash
+	// The sync goes on under the discovery: cancelSync stays the sync's, and
+	// cancels both.
+	ctx, active := asset.syncData.syncCtx, asset.syncData.activeSyncData
+	asset.syncData.syncing = true
+	asset.startDiscoveryProgress()
 
 	go func() {
 		defer func() {
 			asset.syncData.mu.Lock()
-			asset.syncData.syncing = false
-			asset.syncData.cancelSync = nil
-			asset.syncData.mu.Unlock()
-			asset.discoverAddressesFinished()
+			defer asset.syncData.mu.Unlock()
+			// Otherwise this sync has ended, and the state may be a later one's.
+			if asset.syncData.activeSyncData == active {
+				asset.syncData.syncing = false
+				active.isAddressDiscovery = false
+				active.genSyncProgress = nil
+				active.stopDiscoveryProgress()
+				active.scanStartTime = time.Time{}
+			}
 		}()
 
-		ctx, cancel := asset.ShutdownContextWithCancel()
-
-		asset.syncData.mu.Lock()
-		asset.syncData.syncing = true
-		asset.syncData.cancelSync = cancel
-		asset.syncData.mu.Unlock()
-
-		asset.discoverAddressesStarted()
-
-		err := asset.Internal().DCR.DiscoverActiveAddresses(ctx, netBackend, &startBlock, !asset.Internal().DCR.Locked(), gapLimit)
+		err := dcrw.DiscoverActiveAddresses(ctx, netBackend, &startBlock, !dcrw.Locked(), gapLimit)
 		if err != nil {
 			log.Error(err)
 		}
@@ -585,10 +610,16 @@ func (asset *Asset) DiscoverUsage(gapLimit uint32) error {
 // after txListenerStopTimeout is logged and left, rather than holding up the
 // shutdown.
 func (asset *Asset) waitTxListeners() {
-	asset.syncData.mu.Lock()
-	listeners := asset.syncData.txListenersDone
-	asset.syncData.txListenersDone = nil
-	asset.syncData.mu.Unlock()
+	asset.syncData.mu.RLock()
+	listeners := slices.Clone(asset.syncData.txListenersDone)
+	asset.syncData.mu.RUnlock()
+	// Dropped only after the wait: another cancel meanwhile waits for them too.
+	defer func() {
+		asset.syncData.mu.Lock()
+		asset.syncData.txListenersDone = slices.DeleteFunc(asset.syncData.txListenersDone,
+			func(done chan struct{}) bool { return slices.Contains(listeners, done) })
+		asset.syncData.mu.Unlock()
+	}()
 	timeout := time.After(txListenerStopTimeout)
 	for _, done := range listeners {
 		select {

@@ -164,7 +164,9 @@ func (asset *Asset) fetchHeadersStarted() {
 		return
 	}
 
+	asset.syncData.mu.Lock()
 	asset.waitingForHeaders = true
+	asset.syncData.mu.Unlock()
 	lowestBlockHeight := asset.GetBestBlock().Height
 
 	// Returns the best synced block if syncing is done or the best block from
@@ -226,8 +228,11 @@ func (asset *Asset) fetchHeadersProgress(lastFetchedHeaderHeight int32, _ int64)
 		return
 	}
 
-	if asset.waitingForHeaders {
-		asset.waitingForHeaders = asset.GetBestBlockHeight() > lastFetchedHeaderHeight
+	if asset.IsWaiting() {
+		waiting := asset.GetBestBlockHeight() > lastFetchedHeaderHeight
+		asset.syncData.mu.Lock()
+		asset.waitingForHeaders = waiting
+		asset.syncData.mu.Unlock()
 	}
 
 	headersFetchedSoFar := float64(lastFetchedHeaderHeight - startHeight)
@@ -298,40 +303,42 @@ func (asset *Asset) fetchHeadersFinished() {
 
 // Address/Account Discovery Callbacks
 func (asset *Asset) discoverAddressesStarted() {
-	if !asset.IsSyncing() {
-		return
-	}
-
-	asset.syncData.mu.RLock()
-	addressDiscoveryAlreadyStarted := !asset.syncData.activeSyncData.scanStartTime.IsZero()
-	asset.syncData.mu.RUnlock()
-
-	if addressDiscoveryAlreadyStarted {
-		return
-	}
-
 	asset.syncData.mu.Lock()
-	asset.syncData.activeSyncData.isAddressDiscovery = true
-	asset.syncData.activeSyncData.syncStage = AddressDiscoverySyncStage
-	asset.syncData.activeSyncData.scanStartTime = time.Now()
-	asset.syncData.activeSyncData.addressDiscoveryCompletedOrCanceled = make(chan bool)
-	asset.syncData.mu.Unlock()
+	defer asset.syncData.mu.Unlock()
+	asset.startDiscoveryProgress()
+}
 
-	go asset.updateAddressDiscoveryProgress()
+// startDiscoveryProgress is called with syncData.mu held.
+func (asset *Asset) startDiscoveryProgress() {
+	active := asset.syncData.activeSyncData
+	if !asset.syncData.syncing || active == nil || !active.scanStartTime.IsZero() {
+		return // no sync in progress, or already started
+	}
+
+	stopped := make(chan bool)
+	active.isAddressDiscovery = true
+	active.syncStage = AddressDiscoverySyncStage
+	active.scanStartTime = time.Now()
+	active.addressDiscoveryCompletedOrCanceled = stopped
+
+	go asset.updateAddressDiscoveryProgress(active, stopped)
 
 	if asset.syncData.showLogs {
 		log.Info("Step 2 of 3 - discovering used addresses.")
 	}
 }
 
-func (asset *Asset) updateAddressDiscoveryProgress() {
+// updateAddressDiscoveryProgress reports a discovery's progress until stopped
+// is closed. The channel and the data are the discovery's own: the sync may
+// end, and another start, while a report is on its way.
+func (asset *Asset) updateAddressDiscoveryProgress(active *activeSyncData, stopped <-chan bool) {
 	// use ticker to calculate and broadcast address discovery progress
 	// every 5 seconds.
 	everySecondTicker := time.NewTicker(5 * time.Second)
 
 	asset.syncData.mu.Lock()
-	totalHeadersFetchTime := asset.syncData.activeSyncData.headersScanTimeSpent.Seconds()
-	totalCfiltersFetchTime := asset.syncData.activeSyncData.cfiltersScanTimeSpent.Seconds()
+	totalHeadersFetchTime := active.headersScanTimeSpent.Seconds()
+	totalCfiltersFetchTime := active.cfiltersScanTimeSpent.Seconds()
 	asset.syncData.mu.Unlock()
 
 	// these values will be used every second to calculate the total sync progress
@@ -351,14 +358,14 @@ func (asset *Asset) updateAddressDiscoveryProgress() {
 		// assume that this process started at some point in the future,
 		// thereby accounting for the total reported time of inactivity.
 		asset.syncData.mu.Lock()
-		asset.syncData.activeSyncData.scanStartTime = asset.syncData.activeSyncData.scanStartTime.Add(asset.syncData.activeSyncData.totalInactiveDuration)
-		asset.syncData.activeSyncData.totalInactiveDuration = 0
-		addressDiscoveryStartTime := asset.syncData.activeSyncData.scanStartTime
+		active.scanStartTime = active.scanStartTime.Add(active.totalInactiveDuration)
+		active.totalInactiveDuration = 0
+		addressDiscoveryStartTime := active.scanStartTime
 		showLogs := asset.syncData.showLogs
 		asset.syncData.mu.Unlock()
 
 		select {
-		case <-asset.syncData.activeSyncData.addressDiscoveryCompletedOrCanceled:
+		case <-stopped:
 			// stop calculating and broadcasting address discovery progress
 			everySecondTicker.Stop()
 			if showLogs {
@@ -453,12 +460,19 @@ func (asset *Asset) discoverAddressesFinished() {
 
 func (asset *Asset) stopUpdatingAddressDiscoveryProgress() {
 	asset.syncData.mu.Lock()
-	if asset.syncData.activeSyncData != nil && asset.syncData.activeSyncData.addressDiscoveryCompletedOrCanceled != nil {
-		close(asset.syncData.activeSyncData.addressDiscoveryCompletedOrCanceled)
-		asset.syncData.activeSyncData.addressDiscoveryCompletedOrCanceled = nil
-		asset.syncData.activeSyncData.addrDiscoveryTimeSpent = time.Since(asset.syncData.activeSyncData.scanStartTime)
+	if asset.syncData.activeSyncData != nil {
+		asset.syncData.activeSyncData.stopDiscoveryProgress()
 	}
 	asset.syncData.mu.Unlock()
+}
+
+// stopDiscoveryProgress is called with syncData.mu held.
+func (active *activeSyncData) stopDiscoveryProgress() {
+	if active.addressDiscoveryCompletedOrCanceled != nil {
+		close(active.addressDiscoveryCompletedOrCanceled)
+		active.addressDiscoveryCompletedOrCanceled = nil
+		active.addrDiscoveryTimeSpent = time.Since(active.scanStartTime)
+	}
 }
 
 // Blocks Scan Callbacks
@@ -613,19 +627,43 @@ func (asset *Asset) resetSyncData() {
 	// resetting sync data.
 	asset.stopUpdatingAddressDiscoveryProgress()
 
+	// Before the sync reads as ended: a later sync may need the wallet unlocked.
+	asset.LockWallet() // lock wallet if previously unlocked to perform account discovery.
+
+	// One step: whoever waits on the channel finds the sync gone.
 	asset.syncData.mu.Lock()
+	asset.waitingForHeaders = true
+	asset.synced = false
 	asset.syncData.syncing = false
 	asset.syncData.synced = false
+	asset.syncData.syncCtx = nil
 	asset.syncData.cancelSync = nil
+	close(asset.syncData.syncCanceled)
 	asset.syncData.syncCanceled = nil
 	asset.syncData.activeSyncData = nil
 	asset.syncData.mu.Unlock()
-
-	asset.waitingForHeaders = true
-	asset.LockWallet() // lock wallet if previously unlocked to perform account discovery.
 }
 
 func (asset *Asset) syncedWallet(synced bool) {
+	if !synced {
+		// The syncer lost its last peer or was canceled, and stops right after
+		// this: its tx listener is still running, and resetSyncData clears the
+		// rest. Until then the sync has not ended, so none may start.
+		asset.syncData.mu.Lock()
+		asset.synced = false
+		asset.syncData.mu.Unlock()
+		// Not on the syncer's goroutine: it would wait for a listener that
+		// cancels the sync, which waits for it.
+		go func() {
+			for _, syncProgressListener := range asset.syncProgressListeners() {
+				if syncProgressListener.OnSyncCanceled != nil {
+					syncProgressListener.OnSyncCanceled(false)
+				}
+			}
+		}()
+		return
+	}
+
 	ctx, _ := asset.ShutdownContextWithCancel()
 
 	indexTransactions := func() {
@@ -641,14 +679,8 @@ func (asset *Asset) syncedWallet(synced bool) {
 			}
 
 			for _, syncProgressListener := range asset.syncProgressListeners() {
-				if synced {
-					if syncProgressListener.OnSyncCompleted != nil {
-						syncProgressListener.OnSyncCompleted()
-					}
-				} else {
-					if syncProgressListener.OnSyncCanceled != nil {
-						syncProgressListener.OnSyncCanceled(false)
-					}
+				if syncProgressListener.OnSyncCompleted != nil {
+					syncProgressListener.OnSyncCompleted()
 				}
 			}
 		}()
@@ -658,13 +690,11 @@ func (asset *Asset) syncedWallet(synced bool) {
 	allWalletsSynced := asset.syncData.synced
 	asset.syncData.mu.RUnlock()
 
-	if allWalletsSynced && synced {
+	if allWalletsSynced {
 		indexTransactions()
 		return
 	}
 
-	asset.synced = synced
-	asset.syncing = false
 	asset.listenForTransactions()
 
 	if !asset.Internal().DCR.Locked() {
@@ -676,6 +706,7 @@ func (asset *Asset) syncedWallet(synced bool) {
 	}
 
 	asset.syncData.mu.Lock()
+	asset.synced = true
 	asset.syncData.syncing = false
 	asset.syncData.synced = true
 	asset.syncData.mu.Unlock()
@@ -687,6 +718,8 @@ func (asset *Asset) syncedWallet(synced bool) {
 // running sync.
 func (asset *Asset) updateGeneralSyncProgress(progress *sharedW.GeneralSyncProgress) {
 	asset.syncData.mu.Lock()
-	asset.syncData.activeSyncData.genSyncProgress = progress
+	if asset.syncData.activeSyncData != nil { // the sync may have ended
+		asset.syncData.activeSyncData.genSyncProgress = progress
+	}
 	asset.syncData.mu.Unlock()
 }

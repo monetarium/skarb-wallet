@@ -73,10 +73,11 @@ func (wallet *Wallet) RequiredConfirmations() int32 {
 	return -1 // Not supposed to happen
 }
 
+// ShutdownContextWithCancel returns a context that Shutdown cancels. One asked
+// for after that is canceled already. Until its cancel is called, the context
+// is kept for the wallet's lifetime.
 func (wallet *Wallet) ShutdownContextWithCancel() (context.Context, context.CancelFunc) {
-	ctx, cancel := context.WithCancel(context.Background())
-	wallet.cancelFuncs = append(wallet.cancelFuncs, cancel)
-	return ctx, cancel
+	return context.WithCancel(wallet.life)
 }
 
 func (wallet *Wallet) MarkWalletAsDiscoveredAccounts() error {
@@ -126,6 +127,17 @@ func (wallet *Wallet) DecryptSeed(privatePassphrase string) (string, error) {
 	return decryptWalletMnemonic([]byte(privatePassphrase), wallet.EncryptedMnemonic)
 }
 
+// CheckPassphrase returns an error if privatePassphrase does not open the
+// stored seed. It leaves no plain copy of the seed in memory.
+func (wallet *Wallet) CheckPassphrase(privatePassphrase string) error {
+	wallet.mu.RLock()
+	encryptedMnemonic := wallet.EncryptedMnemonic
+	wallet.mu.RUnlock()
+	seed, err := openWalletMnemonic([]byte(privatePassphrase), encryptedMnemonic)
+	clear(seed)
+	return err
+}
+
 // VerifySeedForWallet compares seedMnemonic with the decrypted
 // wallet.EncryptedMnemonic.
 func (wallet *Wallet) VerifySeedForWallet(seedMnemonic, privpass string) (bool, error) {
@@ -171,17 +183,24 @@ func encryptWalletMnemonic(pass []byte, mnemonic string) ([]byte, error) {
 
 // decryptWalletMnemonic decrypts the encryptedMnemonic with secretbox.EasyOpen using pass.
 func decryptWalletMnemonic(pass []byte, encryptedMnemonic []byte) (string, error) {
+	mnemonic, err := openWalletMnemonic(pass, encryptedMnemonic)
+	return string(mnemonic), err
+}
+
+// openWalletMnemonic is decryptWalletMnemonic for a caller that clears the
+// mnemonic.
+func openWalletMnemonic(pass []byte, encryptedMnemonic []byte) ([]byte, error) {
 	key, err := naclLoadFromPass(pass)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 
-	decryptedMnemonic, err := secretbox.EasyOpen(encryptedMnemonic, key)
+	mnemonic, err := secretbox.EasyOpen(encryptedMnemonic, key)
 	if err != nil {
-		return "", errors.New(utils.ErrInvalidPassphrase)
+		return nil, errors.New(utils.ErrInvalidPassphrase)
 	}
 
-	return string(decryptedMnemonic), nil
+	return mnemonic, nil
 }
 
 // For use with gomobile bind,

@@ -22,8 +22,8 @@ type Asset struct {
 
 	tradingGuard TradingGuard
 
+	// Protected by syncData.mu.
 	synced            bool
-	syncing           bool
 	waitingForHeaders bool
 
 	chainParams *chaincfg.Params
@@ -31,6 +31,11 @@ type Asset struct {
 	cancelAccountMixer      context.CancelFunc `json:"-"`
 	cancelAutoTicketBuyer   context.CancelFunc `json:"-"`
 	cancelAutoTicketBuyerMu sync.RWMutex
+
+	// See holdUnlock.
+	unlockHoldMu sync.Mutex
+	unlockHolds  int
+	heldUnlock   bool // unlockHeld unlocked the wallet
 
 	TxAuthoredInfo *TxAuthor
 
@@ -152,7 +157,7 @@ func CreateNewWallet(pass *sharedW.AuthInfo, params *sharedW.InitParams) (shared
 		dbMutex:                           &dbMutex,
 	}
 
-	dcrWallet.SetNetworkCancelCallback(dcrWallet.SafelyCancelSync)
+	dcrWallet.SetNetworkCancelCallback(dcrWallet.CancelSync)
 
 	return dcrWallet, nil
 }
@@ -190,7 +195,7 @@ func CreateWatchOnlyWallet(walletName, extendedPublicKey string, params *sharedW
 		dbMutex:                           &dbMutex,
 	}
 
-	dcrWallet.SetNetworkCancelCallback(dcrWallet.SafelyCancelSync)
+	dcrWallet.SetNetworkCancelCallback(dcrWallet.CancelSync)
 
 	return dcrWallet, nil
 }
@@ -226,7 +231,7 @@ func RestoreWallet(seedMnemonic string, pass *sharedW.AuthInfo, params *sharedW.
 		dbMutex:                           &dbMutex,
 	}
 
-	dcrWallet.SetNetworkCancelCallback(dcrWallet.SafelyCancelSync)
+	dcrWallet.SetNetworkCancelCallback(dcrWallet.CancelSync)
 
 	return dcrWallet, nil
 }
@@ -273,7 +278,7 @@ func LoadExisting(w *sharedW.Wallet, params *sharedW.InitParams) (sharedW.Asset,
 		return nil, err
 	}
 
-	dcrWallet.SetNetworkCancelCallback(dcrWallet.SafelyCancelSync)
+	dcrWallet.SetNetworkCancelCallback(dcrWallet.CancelSync)
 
 	return dcrWallet, nil
 }
@@ -313,14 +318,9 @@ func (asset *Asset) AccountXPubMatches(account uint32, legacyXPub, slip044XPub s
 }
 
 func (asset *Asset) Synced() bool {
+	asset.syncData.mu.RLock()
+	defer asset.syncData.mu.RUnlock()
 	return asset.synced
-}
-
-// SafelyCancelSync is used to controllably disable network activity.
-func (asset *Asset) SafelyCancelSync() {
-	if asset.IsConnectedToDecredNetwork() {
-		asset.CancelSync()
-	}
 }
 
 func (asset *Asset) IsConnectedToNetwork() bool {
