@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode"
 
 	"gioui.org/font"
 	"gioui.org/io/clipboard"
@@ -515,8 +516,20 @@ func syncLine(w *libwallet.CoinWallet) string {
 	return values.String(values.StrBlockHeaderFetched) + " " + values.StringF(values.StrBlockHeaderFetchedCount, w.Blocks, w.TargetHeight)
 }
 
-// errLine is an error's line on the page, in the user's language.
-func errLine(err error) string { return values.TranslateErr(err.Error()) }
+// errLine is an error's line: Skarb's own text, or else the error's on one
+// short line, as it can be the server's.
+func errLine(err error) string {
+	line := values.TranslateErr(err.Error())
+	if line != err.Error() {
+		return line
+	}
+	const most = 200
+	r := []rune(strings.Join(strings.FieldsFunc(line, func(r rune) bool { return unicode.IsSpace(r) || !unicode.IsPrint(r) }), " "))
+	if len(r) > most {
+		return string(r[:most]) + "…"
+	}
+	return string(r)
+}
 
 // txRow is a transaction row's text: its kind, its amount, and its date or
 // Pending.
