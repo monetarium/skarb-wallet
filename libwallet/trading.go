@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"decred.org/dcrdex/client/asset/btc"
@@ -114,9 +115,9 @@ func cancelWait(d time.Duration, progress func(TradingProgress), quit <-chan str
 // turned on, or at start with trading on.
 type dexState struct {
 	turnOn sync.Mutex // held through a turn-on
-	// placing is held while core places an order, which may outlive the page
+	// placing is set while core places an order, which may outlive the page
 	// that asked for it.
-	placing sync.Mutex
+	placing atomic.Bool
 	// resetLogout: when a reset check with trading off last logged the core it
 	// kept out. Held under turnOn.
 	resetLogout time.Time

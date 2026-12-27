@@ -313,7 +313,10 @@ func (win *Window) HandleEvents() {
 	terminateAsked := make(chan struct{}, 1)
 	onAppTerminate(func() bool {
 		active := make(chan bool, 1)
-		go func() { active <- len(win.load.AssetsManager.ActiveMatches()) > 0 }()
+		go func() {
+			mgr := win.load.AssetsManager
+			active <- len(mgr.ActiveMatches()) > 0 || mgr.OpenTradingOrders() > 0
+		}()
 		select {
 		case a := <-active:
 			if !a {

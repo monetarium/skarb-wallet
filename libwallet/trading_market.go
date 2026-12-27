@@ -22,6 +22,16 @@ type TradingMarket struct {
 // Name is the market's, as "VAR/BTC".
 func (m *TradingMarket) Name() string { return m.Base + "/" + m.Quote }
 
+// WalletReadiness is whether a coin's wallet can take part in an order.
+type WalletReadiness int
+
+const (
+	WalletReady WalletReadiness = iota
+	WalletSyncing
+	WalletSyncOff   // the trading wallet's sync is turned off; VAR only
+	WalletNotOpened // core could not open it at this start
+)
+
 // TradingSpot is a market's last price and its last 24 hours.
 type TradingSpot struct {
 	Rate          uint64

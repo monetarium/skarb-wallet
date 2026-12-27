@@ -3,7 +3,6 @@ package components
 import (
 	"strconv"
 	"strings"
-	"time"
 
 	"gioui.org/io/event"
 	"gioui.org/io/key"
@@ -18,8 +17,8 @@ import (
 	"github.com/monetarium/skarb-wallet/ui/values"
 )
 
-// SwapWarning is the step that would leave the DEX's active matches waiting,
-// or, for WarnSyncOffAtStart, the state that already does.
+// SwapWarning is the step that would leave the DEX's active matches and open
+// orders waiting, or, for WarnSyncOffAtStart, the state that already does.
 type SwapWarning int
 
 const (
@@ -37,19 +36,23 @@ var swapWarnButtons = map[SwapWarning][2]string{
 	WarnSyncOffAtStart: {values.StrSwapWarnKeepSyncOff, values.StrSwapWarnSyncOn},
 }
 
-// ShowSwapWarning shows the warning when the DEX client has an active match,
-// and returns it; proceed runs once the user confirms. With no active match it
-// shows nothing, returns nil and leaves proceed to the caller. newNet is the
+// ShowSwapWarning shows the warning when the DEX client has an active match or
+// an order the server can still match, and returns it; proceed runs once the
+// user confirms. With neither it shows nothing, returns nil and leaves proceed to the caller. newNet is the
 // network a switch goes to.
 func ShowSwapWarning(l *load.Load, nav app.WindowNavigator, kind SwapWarning, newNet libutils.NetworkType, proceed func()) app.Modal {
-	matches := l.AssetsManager.ActiveMatches()
-	if len(matches) == 0 {
+	matches, orders := l.AssetsManager.ActiveMatches(), l.AssetsManager.OpenTradingOrders()
+	if len(matches) == 0 && orders == 0 {
 		return nil
+	}
+	title := values.StrSwapWarnTitle
+	if len(matches) == 0 {
+		title = values.StrSwapWarnOrdersTitle
 	}
 	buttons := swapWarnButtons[kind]
 	m := swapWarningModal{modal.NewCustomModal(l).
-		Title(values.String(values.StrSwapWarnTitle)).
-		Body(swapWarningText(matches, kind, l.AssetsManager.NetType().Display(), newNet.Display())).
+		Title(values.String(title)).
+		Body(swapWarningText(matches, orders, kind, l.AssetsManager.NetType().Display(), newNet.Display())).
 		SetCancelable(true).
 		SetNegativeButtonText(values.String(buttons[0])).
 		SetPositiveButtonText(values.String(buttons[1])).
@@ -71,10 +74,10 @@ func (swapWarningModal) KeysToHandle() []event.Filter {
 
 // swapWarningText is the warning's body: first the network line for a switch
 // or the sync line at a start with sync off; then a row per match with its
-// redeem deadline, after its refund's wait and only while ahead for a refund
-// not confirmed yet; then the strike line while a match waits on the user's own
-// swap or redeem.
-func swapWarningText(matches []libwallet.ActiveMatch, kind SwapWarning, curNet, newNet string) string {
+// redeem deadline and its refund's time, each while it applies, after its
+// refund's wait; then the strike line while a match waits on the user's own
+// swap or redeem; then the line on the orders still open.
+func swapWarningText(matches []libwallet.ActiveMatch, orders int, kind SwapWarning, curNet, newNet string) string {
 	var paras []string
 	switch kind {
 	case WarnNetworkSwitch:
@@ -91,8 +94,11 @@ func swapWarningText(matches []libwallet.ActiveMatch, kind SwapWarning, curNet, 
 		if m.RefundSent {
 			row += "\n" + values.String(values.StrSwapWarnRefundSent)
 		}
-		if !m.RefundSent || m.RedeemBy.After(time.Now()) {
+		if !m.RedeemBy.IsZero() {
 			row += "\n" + values.StringF(values.StrSwapWarnRedeemBy, m.RedeemBy.Local().Format("2006-01-02 15:04"))
+		}
+		if !m.RefundFrom.IsZero() {
+			row += "\n" + values.StringF(values.StrSwapWarnRefundFrom, m.RefundFrom.Local().Format("2006-01-02 15:04"))
 		}
 		paras = append(paras, row)
 		due = due || m.OwnStepDue
@@ -103,6 +109,9 @@ func swapWarningText(matches []libwallet.ActiveMatch, kind SwapWarning, curNet, 
 			strike = values.StrSwapWarnStrikeSyncOff
 		}
 		paras = append(paras, values.String(strike))
+	}
+	if orders > 0 {
+		paras = append(paras, values.StringF(values.StrSwapWarnOrders, orders))
 	}
 	return strings.Join(paras, "\n\n")
 }

@@ -20,7 +20,7 @@ func TestSwapWarningText(t *testing.T) {
 	sell := libwallet.ActiveMatch{Base: "VAR", Quote: "BTC", Limit: true, Sell: true, Qty: 200e8, RedeemBy: at}
 	buy := libwallet.ActiveMatch{Base: "VAR", Quote: "LTC", Qty: 250_5000_0000, RedeemBy: at.Add(time.Hour)}
 
-	got := swapWarningText([]libwallet.ActiveMatch{sell, buy}, WarnQuit, "", "")
+	got := swapWarningText([]libwallet.ActiveMatch{sell, buy}, 0, WarnQuit, "", "")
 	for _, want := range []string{
 		"Limit sell · VAR/BTC, 200 VAR\nRedeem by 2026-12-08 17:00",
 		"Market buy · VAR/LTC, 250.5 VAR\nRedeem by 2026-12-08 18:00",
@@ -33,38 +33,49 @@ func TestSwapWarningText(t *testing.T) {
 		t.Errorf("strike, network or sync line with none due:\n%s", got)
 	}
 
-	// A refund not confirmed yet keeps the deadline, for the counterparty's
-	// redeem beating it, while that is ahead. Without a refund, as once it has
-	// lost, the deadline stands alone, past or not.
+	// Each time shows while libwallet gives it: a maker's refund time stands
+	// alone once its redeem deadline has passed.
 	const row, sent = "Market buy · VAR/BTC, 1 VAR", "\nRefund sent, waiting for confirmation"
-	ahead, past := time.Now().Add(time.Minute), time.Now().Add(-time.Second)
-	by := func(at time.Time) string { return "\nRedeem by " + at.Format("2006-01-02 15:04") }
+	const by, from = "\nRedeem by 2026-12-08 17:00", "\nYour refund from 2026-12-08 18:00"
+	refundAt := at.Add(time.Hour)
 	for _, c := range []struct {
-		name   string
-		by     time.Time
-		refund bool
-		want   string
+		name string
+		m    libwallet.ActiveMatch
+		want string
 	}{
-		{"refund sent, deadline ahead", ahead, true, row + sent + by(ahead)},
-		{"refund sent, deadline past", past, true, row + sent},
-		{"refund lost, deadline ahead", ahead, false, row + by(ahead)},
-		{"refund lost, deadline past", past, false, row + by(past)},
+		{"both", libwallet.ActiveMatch{RedeemBy: at, RefundFrom: refundAt}, row + by + from},
+		{"the refund's only", libwallet.ActiveMatch{RefundFrom: refundAt}, row + from},
+		{"refund sent, deadline ahead", libwallet.ActiveMatch{RedeemBy: at, RefundSent: true}, row + sent + by},
+		{"refund sent, deadline past", libwallet.ActiveMatch{RefundSent: true}, row + sent},
+		{"neither", libwallet.ActiveMatch{}, row},
 	} {
-		m := libwallet.ActiveMatch{Base: "VAR", Quote: "BTC", Qty: 1e8, RedeemBy: c.by, RefundSent: c.refund}
-		if got := swapWarningText([]libwallet.ActiveMatch{m}, WarnQuit, "", ""); got != c.want {
+		c.m.Base, c.m.Quote, c.m.Qty = "VAR", "BTC", 1e8
+		if got := swapWarningText([]libwallet.ActiveMatch{c.m}, 0, WarnQuit, "", ""); got != c.want {
 			t.Errorf("%s: %q, want %q", c.name, got, c.want)
 		}
 	}
 
+	// Open orders come last, or alone.
+	const orders = "Open orders: 2. VARDEX can still match them"
+	if got := swapWarningText([]libwallet.ActiveMatch{sell}, 2, WarnQuit, "", ""); !strings.Contains(got, by+"\n\n"+orders) {
+		t.Errorf("a match and 2 orders: %q", got)
+	}
+	if got := swapWarningText(nil, 2, WarnQuit, "", ""); !strings.HasPrefix(got, orders) {
+		t.Errorf("2 orders: %q", got)
+	}
+	if got := swapWarningText(nil, 2, WarnSyncOffAtStart, "", ""); !strings.HasPrefix(got, "Swaps do not progress while sync is off.\n\n"+orders) {
+		t.Errorf("2 orders, sync off at start: %q", got)
+	}
+
 	values.SetUserLanguage(localizable.UKRAINIAN)
-	got = swapWarningText([]libwallet.ActiveMatch{{Base: "VAR", Quote: "BTC", Qty: 1e8, RedeemBy: past, RefundSent: true}}, WarnQuit, "", "")
+	got = swapWarningText([]libwallet.ActiveMatch{{Base: "VAR", Quote: "BTC", Qty: 1e8, RefundSent: true}}, 0, WarnQuit, "", "")
 	values.SetUserLanguage(values.DefaultLanguage)
 	if want := "\nПовернення надіслано, очікується підтвердження"; !strings.HasSuffix(got, want) {
 		t.Errorf("uk, refund sent: %q, want it to end with %q", got, want)
 	}
 
 	sell.OwnStepDue = true
-	got = swapWarningText([]libwallet.ActiveMatch{sell, buy}, WarnNetworkSwitch, libutils.Mainnet.Display(), libutils.Testnet.Display())
+	got = swapWarningText([]libwallet.ActiveMatch{sell, buy}, 0, WarnNetworkSwitch, libutils.Mainnet.Display(), libutils.Testnet.Display())
 	for _, want := range []string{"Swaps on Mainnet do not progress while Skarb is on Testnet.", "If you quit now"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("no %q in:\n%s", want, got)
@@ -73,20 +84,20 @@ func TestSwapWarningText(t *testing.T) {
 	if strings.Contains(got, "sync is off") {
 		t.Errorf("network switch: a sync line in:\n%s", got)
 	}
-	got = swapWarningText([]libwallet.ActiveMatch{sell}, WarnQuit, "", "")
+	got = swapWarningText([]libwallet.ActiveMatch{sell}, 0, WarnQuit, "", "")
 	if want := "If you quit now"; !strings.Contains(got, want) {
 		t.Errorf("quit, a step due: no %q in:\n%s", want, got)
 	}
 
-	got = swapWarningText([]libwallet.ActiveMatch{buy}, WarnSyncOffAtStart, "", "")
+	got = swapWarningText([]libwallet.ActiveMatch{buy}, 0, WarnSyncOffAtStart, "", "")
 	if want := "Swaps do not progress while sync is off.\n\nMarket buy"; !strings.HasPrefix(got, want) {
 		t.Errorf("sync off at start: %q, want it to start with %q", got, want)
 	}
-	got = swapWarningText([]libwallet.ActiveMatch{sell}, WarnSyncOffAtStart, "", "")
+	got = swapWarningText([]libwallet.ActiveMatch{sell}, 0, WarnSyncOffAtStart, "", "")
 	if want := "If sync stays off, the match can fail"; !strings.Contains(got, want) || strings.Contains(got, "quit") {
 		t.Errorf("sync off at start, a step due: no %q, or a quit line, in:\n%s", want, got)
 	}
-	got = swapWarningText([]libwallet.ActiveMatch{sell}, WarnSyncOff, "", "")
+	got = swapWarningText([]libwallet.ActiveMatch{sell}, 0, WarnSyncOff, "", "")
 	if want := "If you quit now"; !strings.Contains(got, want) || strings.Contains(got, "sync is off") {
 		t.Errorf("sync off, a step due: no %q, or a sync line, in:\n%s", want, got)
 	}
@@ -115,7 +126,7 @@ func TestSwapWarningLocalTime(t *testing.T) {
 	defer func(l *time.Location) { time.Local = l }(time.Local)
 	time.Local = time.FixedZone("UTC+3", 3*3600)
 	m := libwallet.ActiveMatch{Base: "VAR", Quote: "BTC", Qty: 1e8, RedeemBy: time.Date(2026, 12, 8, 14, 0, 0, 0, time.UTC)}
-	if got := swapWarningText([]libwallet.ActiveMatch{m}, WarnQuit, "", ""); !strings.Contains(got, "Redeem by 2026-12-08 17:00") {
+	if got := swapWarningText([]libwallet.ActiveMatch{m}, 0, WarnQuit, "", ""); !strings.Contains(got, "Redeem by 2026-12-08 17:00") {
 		t.Errorf("deadline 14:00 UTC not shown as 17:00 at UTC+3:\n%s", got)
 	}
 }

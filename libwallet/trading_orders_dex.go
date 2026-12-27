@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"decred.org/dcrdex/client/asset/mon"
 	"decred.org/dcrdex/client/core"
 	"decred.org/dcrdex/client/db"
 	"decred.org/dcrdex/dex"
@@ -129,10 +130,10 @@ func (mgr *AssetsManager) TradingPlaceOrder(o NewOrder, startupPass string, noMa
 	if c == nil {
 		return "", ErrTradingNotRunning
 	}
-	if !mgr.dex.placing.TryLock() {
+	if !mgr.dex.placing.CompareAndSwap(false, true) {
 		return "", ErrTradingOrderOut
 	}
-	defer mgr.dex.placing.Unlock()
+	defer mgr.dex.placing.Store(false)
 	feed := c.NotificationFeed() // before the order, not to miss its end
 	id, err := placeOrder(c, vardexHosts[mgr.NetType()], o, startupPass)
 	if err != nil || !o.Now {
@@ -372,19 +373,22 @@ func watchNotes(feed <-chan core.Notification, done <-chan struct{}, id string, 
 }
 
 // OpenTradingOrders is how many orders the server can still match: those in an
-// epoch or booked. Like ActiveMatches, it counts none while a DEX client is
+// epoch or booked, and one still being placed. Like ActiveMatches, it counts none while a DEX client is
 // starting or stopping.
 func (mgr *AssetsManager) OpenTradingOrders() (n int) {
 	c := mgr.runningCore()
 	if c == nil {
 		return 0
 	}
+	if mgr.dex.placing.Load() { // before the read, or it could end in between and count nowhere
+		n++
+	}
 	active, _, err := c.ActiveOrders()
 	if err != nil {
 		log.Errorf("Reading the DEX's active orders: %v", err)
-		return 0
+		return n
 	}
-	return matchableOrders(active)
+	return n + matchableOrders(active)
 }
 
 func matchableOrders(orders map[string][]*core.Order) (n int) {
@@ -413,4 +417,35 @@ func (b *tradingBook) Side(sell bool) ([]BookOrder, error) {
 		out[i] = BookOrder{Rate: o.Rate, Qty: o.Quantity}
 	}
 	return out, nil
+}
+
+// TradingWalletsReady is the first of the market's two wallets that an order
+// has to wait for, the base coin's before the quote coin's; WalletReady with
+// none.
+func (mgr *AssetsManager) TradingWalletsReady(m *TradingMarket) (coin string, r WalletReadiness, err error) {
+	c := mgr.runningCore()
+	if c == nil {
+		return "", WalletReady, ErrTradingNotRunning
+	}
+	w := mgr.WalletWithID(mgr.TradingWalletID())
+	coin, r = walletsReady(m, c.WalletState, w != nil && !w.IsConnectedToNetwork() && !w.IsSyncing())
+	return coin, r, nil
+}
+
+func walletsReady(m *TradingMarket, state func(uint32) *core.WalletState, varSyncOff bool) (string, WalletReadiness) {
+	for _, w := range []struct {
+		coin string
+		id   uint32
+	}{{m.Base, m.BaseID}, {m.Quote, m.QuoteID}} {
+		st := state(w.id)
+		switch {
+		case w.id == mon.BipID && varSyncOff:
+			return w.coin, WalletSyncOff
+		case st == nil || !st.Running:
+			return w.coin, WalletNotOpened
+		case !st.Synced || st.PeerCount == 0:
+			return w.coin, WalletSyncing
+		}
+	}
+	return "", WalletReady
 }

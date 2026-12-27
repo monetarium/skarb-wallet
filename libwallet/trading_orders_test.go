@@ -606,8 +606,42 @@ func TestOrderEndsUnmatched(t *testing.T) {
 func TestOneOrderAtATime(t *testing.T) {
 	mgr := &AssetsManager{}
 	mgr.dex.core = new(core.Core) // any use of it panics
-	mgr.dex.placing.Lock()
+	mgr.dex.placing.Store(true)
 	if _, err := mgr.TradingPlaceOrder(NewOrder{}, "pass", nil); !errors.Is(err, ErrTradingOrderOut) {
 		t.Errorf("a second order: %v", err)
+	}
+}
+
+// TestWalletsReady: an order waits for either wallet of its market, VAR's
+// first; one with no peers is not ready, however synced it was.
+func TestWalletsReady(t *testing.T) {
+	st := func(running, synced bool, peers uint32) *core.WalletState {
+		return &core.WalletState{Running: running, Synced: synced, PeerCount: peers}
+	}
+	ready := st(true, true, 3)
+	for _, c := range []struct {
+		name     string
+		vr, btcW *core.WalletState
+		syncOff  bool
+		coin     string
+		want     WalletReadiness
+	}{
+		{"both ready", ready, ready, false, "", WalletReady},
+		{"both syncing", st(true, false, 3), st(true, false, 3), false, "VAR", WalletSyncing},
+		{"VAR's sync off", st(true, false, 0), st(true, false, 3), true, "VAR", WalletSyncOff},
+		{"BTC syncing", ready, st(true, false, 3), false, "BTC", WalletSyncing},
+		{"BTC with no peers", ready, st(true, true, 0), false, "BTC", WalletSyncing},
+		{"BTC not opened", ready, st(false, false, 0), false, "BTC", WalletNotOpened},
+		{"no BTC wallet", ready, nil, false, "BTC", WalletNotOpened},
+	} {
+		coin, got := walletsReady(varBTC(), func(id uint32) *core.WalletState {
+			if id == mon.BipID {
+				return c.vr
+			}
+			return c.btcW
+		}, c.syncOff)
+		if coin != c.coin || got != c.want {
+			t.Errorf("%s: %q %d, want %q %d", c.name, coin, got, c.coin, c.want)
+		}
 	}
 }
