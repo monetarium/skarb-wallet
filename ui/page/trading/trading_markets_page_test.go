@@ -35,6 +35,7 @@ type fakeMarkets struct {
 	stopped bool   // trading not running
 	show    bool
 	books   []*fakeBook // opened, in order
+	fakeOrders
 }
 
 type fakeBook struct {
@@ -78,11 +79,12 @@ func (f *fakeMarkets) TradingUSDRate(symbol string) (float64, bool) {
 }
 
 func (b *fakeBook) Side(sell bool) ([]libwallet.BookOrder, error) {
-	asks, bids, err := b.Best(1000)
+	b.f.mu.Lock()
+	defer b.f.mu.Unlock()
 	if sell {
-		return bids, err
+		return b.bids, b.err
 	}
-	return asks, err
+	return b.asks, b.err
 }
 
 func (b *fakeBook) Best(n int) ([]libwallet.BookOrder, []libwallet.BookOrder, error) {
@@ -127,7 +129,7 @@ func marketsPage(t *testing.T, f *fakeMarkets) *MarketsPage {
 	t.Helper()
 	th := cryptomaterial.NewTheme(assets.FontCollection(), assets.DecredIcons, false)
 	l := &load.Load{AppInfo: &load.AppInfo{}, Theme: th, Toast: notification.NewToast(th), Device: &device.Device{}}
-	return newMarketsPage(l, f)
+	return newMarketsPage(l, f, nil)
 }
 
 func twoMarkets() []libwallet.TradingMarket {
@@ -585,6 +587,20 @@ func TestMarketsPageBookRefused(t *testing.T) {
 	pg.syncBook()
 	if pg.bookErr != nil {
 		t.Error("the page gone: the refusal kept, so its return would wait")
+	}
+}
+
+// TestStatColumns: the figures stand beside the market's list only where three
+// of the widest fit, else under it, in as many columns as fit.
+func TestStatColumns(t *testing.T) {
+	for _, c := range []struct {
+		width   int
+		beside  bool
+		columns int
+	}{{504, true, 3}, {503, false, 3}, {300, false, 3}, {299, false, 2}, {199, false, 1}, {50, false, 1}} {
+		if beside, columns := statColumns(c.width, 204, 100); beside != c.beside || columns != c.columns {
+			t.Errorf("%d wide: beside %v, %d columns; want %v, %d", c.width, beside, columns, c.beside, c.columns)
+		}
 	}
 }
 

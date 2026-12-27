@@ -71,7 +71,7 @@ func mostLots(c orderCore, host string, m *TradingMarket, f OrderForm, side []Bo
 		return MostLots{}, err
 	}
 	vardex := uint64(limit-min(used, limit)) * uint64(m.ParcelSize)
-	if m.countsTwice(f, side) {
+	if m.CountsTwice(f, side) {
 		vardex /= 2
 	}
 	if vardex < wallet {
@@ -420,19 +420,18 @@ func (b *tradingBook) Side(sell bool) ([]BookOrder, error) {
 }
 
 // TradingWalletsReady is the first of the market's two wallets that an order
-// has to wait for, the base coin's before the quote coin's; WalletReady with
-// none.
-func (mgr *AssetsManager) TradingWalletsReady(m *TradingMarket) (coin string, r WalletReadiness, err error) {
+// has to wait for, the base coin's before the quote coin's; State is
+// WalletReady with none.
+func (mgr *AssetsManager) TradingWalletsReady(m *TradingMarket) (WalletWait, error) {
 	c := mgr.runningCore()
 	if c == nil {
-		return "", WalletReady, ErrTradingNotRunning
+		return WalletWait{}, ErrTradingNotRunning
 	}
 	w := mgr.WalletWithID(mgr.TradingWalletID())
-	coin, r = walletsReady(m, c.WalletState, w != nil && !w.IsConnectedToNetwork() && !w.IsSyncing())
-	return coin, r, nil
+	return walletsReady(m, c.WalletState, w != nil && !w.IsConnectedToNetwork() && !w.IsSyncing()), nil
 }
 
-func walletsReady(m *TradingMarket, state func(uint32) *core.WalletState, varSyncOff bool) (string, WalletReadiness) {
+func walletsReady(m *TradingMarket, state func(uint32) *core.WalletState, varSyncOff bool) WalletWait {
 	for _, w := range []struct {
 		coin string
 		id   uint32
@@ -440,12 +439,14 @@ func walletsReady(m *TradingMarket, state func(uint32) *core.WalletState, varSyn
 		st := state(w.id)
 		switch {
 		case w.id == mon.BipID && varSyncOff:
-			return w.coin, WalletSyncOff
+			return WalletWait{Coin: w.coin, State: WalletSyncOff}
 		case st == nil || !st.Running:
-			return w.coin, WalletNotOpened
-		case !st.Synced || st.PeerCount == 0:
-			return w.coin, WalletSyncing
+			return WalletWait{Coin: w.coin, State: WalletNotOpened}
+		case !st.Synced:
+			return WalletWait{Coin: w.coin, State: WalletSyncing, Percent: min(int(st.SyncProgress*100), 99)}
+		case st.PeerCount == 0: // synced as of when it last had peers
+			return WalletWait{Coin: w.coin, State: WalletSyncing, Percent: -1}
 		}
 	}
-	return "", WalletReady
+	return WalletWait{}
 }

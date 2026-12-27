@@ -136,9 +136,9 @@ type MostLots struct {
 	ByVARDEX bool // the server's limit holds it, not the wallet
 }
 
-// countsTwice is whether the server counts the order twice against the
+// CountsTwice is whether the server counts the order twice against the
 // account's limit, as one that can fill at once.
-func (m *TradingMarket) countsTwice(f OrderForm, side []BookOrder) bool {
+func (m *TradingMarket) CountsTwice(f OrderForm, side []BookOrder) bool {
 	if f.Market || f.Immediate {
 		return true
 	}

@@ -1,0 +1,702 @@
+package trading
+
+import (
+	"errors"
+	"image"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"gioui.org/io/input"
+	"gioui.org/layout"
+	"gioui.org/op"
+
+	"github.com/monetarium/skarb-wallet/libwallet"
+	"github.com/monetarium/skarb-wallet/libwallet/utils"
+	"github.com/monetarium/skarb-wallet/ui/values"
+	"github.com/monetarium/skarb-wallet/ui/values/localizable"
+)
+
+// fakeOrders is libwallet to the order form and its dialog. A nil function
+// answers at once with what the fields hold.
+type fakeOrders struct {
+	omu       sync.Mutex
+	status    *libwallet.BondStatus // nil: an account that can trade
+	wait      libwallet.WalletWait
+	most      libwallet.MostLots
+	feeErr    error
+	split     bool
+	feesAsked []libwallet.NewOrder
+	hold      chan struct{} // holds back each fee answer, if set
+	verifyErr error
+	placed    []libwallet.NewOrder
+	placing   func() error
+	noMatch   func()
+}
+
+func (f *fakeOrders) TradingBondStatus() (*libwallet.BondStatus, error) {
+	f.omu.Lock()
+	defer f.omu.Unlock()
+	if f.status == nil {
+		return &libwallet.BondStatus{ServerKnown: true, Account: true, EffectiveTier: 1, Live: make([]libwallet.TradingBond, 1)}, nil
+	}
+	return f.status, nil
+}
+
+func (f *fakeOrders) TradingWalletsReady(*libwallet.TradingMarket) (libwallet.WalletWait, error) {
+	return f.wait, nil
+}
+
+func (f *fakeOrders) TradingMostLots(*libwallet.TradingMarket, libwallet.OrderForm, []libwallet.BookOrder) (libwallet.MostLots, error) {
+	f.omu.Lock()
+	defer f.omu.Unlock()
+	return f.most, nil
+}
+
+func (f *fakeOrders) TradingOrderFees(o libwallet.NewOrder) (libwallet.OrderFees, error) {
+	f.omu.Lock()
+	f.feesAsked = append(f.feesAsked, o)
+	n, err, hold := len(f.feesAsked), f.feeErr, f.hold
+	o.Split = f.split
+	f.omu.Unlock()
+	if hold != nil {
+		<-hold
+	}
+	return libwallet.OrderFees{Order: o, Swap: uint64(n) * 100, Redeem: 7}, err
+}
+
+func (f *fakeOrders) VerifyStartupPassphrase(string) error { return f.verifyErr }
+
+func (f *fakeOrders) TradingPlaceOrder(o libwallet.NewOrder, _ string, noMatch func()) (string, error) {
+	f.omu.Lock()
+	f.placed, f.noMatch = append(f.placed, o), noMatch
+	place := f.placing
+	f.omu.Unlock()
+	if place != nil {
+		return "", place()
+	}
+	return "id", nil
+}
+
+func (f *fakeOrders) asks() int {
+	f.omu.Lock()
+	defer f.omu.Unlock()
+	return len(f.feesAsked)
+}
+
+// formMarkets are the two markets with lots of 200 VAR, and asks and bids in
+// the first one's book.
+func formMarkets() *fakeMarkets {
+	ms := twoMarkets()
+	for i := range ms {
+		ms[i].LotSize, ms[i].RateStep, ms[i].ParcelSize = 200e8, 1, 4
+	}
+	return &fakeMarkets{markets: ms, fakeOrders: fakeOrders{most: libwallet.MostLots{Lots: 5}}}
+}
+
+// formPage is the page shown with its market and book read.
+func formPage(t *testing.T, f *fakeMarkets) (*MarketsPage, *modalWindow) {
+	t.Helper()
+	pg := marketsPage(t, f)
+	win := new(modalWindow)
+	pg.OnAttachedToNavigator(win)
+	pg.tick = time.Hour
+	pg.shown = true
+	refreshed(pg)
+	return pg, win
+}
+
+// formFrame runs the page's clicks and changes, as a frame does.
+func formFrame(pg *MarketsPage) { pg.HandleUserInteractions(layout.Context{Ops: new(op.Ops)}) }
+
+// formSettle runs frames until no question to core is out or due.
+func formSettle(t *testing.T, pg *MarketsPage) {
+	t.Helper()
+	waitFor(t, "the form's question never answered", func() bool {
+		formFrame(pg)
+		pg.mu.Lock()
+		defer pg.mu.Unlock()
+		return !pg.form.asking
+	})
+}
+
+// setBook puts orders in the book shown and tells the page, as core does.
+func (f *fakeMarkets) setBook(asks, bids []libwallet.BookOrder) {
+	f.mu.Lock()
+	b := f.books[len(f.books)-1]
+	b.asks, b.bids = asks, bids
+	f.mu.Unlock()
+	b.changed()
+}
+
+func (pg *MarketsPage) feesShown() (swap uint64, failed string) {
+	pg.mu.Lock()
+	defer pg.mu.Unlock()
+	if fees := pg.form.shownFees(); fees != nil {
+		swap = fees.Swap
+	}
+	return swap, pg.form.failed
+}
+
+// TestLimitPrefill: the price the form starts from, and what does and does
+// not touch it later.
+func TestLimitPrefill(t *testing.T) {
+	f := formMarkets()
+	f.openErr = errors.New("not yet")
+	pg, _ := formPage(t, f)
+	price := func() string { formFrame(pg); return pg.form.price.Editor.Text() }
+	want := func(what, text string) {
+		t.Helper()
+		if got := price(); got != text {
+			t.Errorf("%s: %q, want %q", what, got, text)
+		}
+	}
+	want("no book yet", "")
+	f.openErr = nil
+	pg.bookErr = nil
+	pg.syncBook()
+	want("a buy", "0.00000020")
+	f.setBook([]libwallet.BookOrder{{Rate: 124, Qty: 200e8}}, []libwallet.BookOrder{{Rate: 120, Qty: 200e8}})
+	want("a buy, a book update", "0.00000020")
+	pg.OnNavigatedFrom()
+	pg.syncBook()
+	pg.show()
+	defer pg.stop()
+	waitFor(t, "no book after the return", func() bool {
+		pg.mu.Lock()
+		defer pg.mu.Unlock()
+		return pg.hasBook
+	})
+	f.setBook([]libwallet.BookOrder{{Rate: 125, Qty: 200e8}}, []libwallet.BookOrder{{Rate: 120, Qty: 200e8}})
+	want("shown again", "0.00000125")
+	f.setBook([]libwallet.BookOrder{{Rate: 126, Qty: 200e8}}, nil)
+	want("a book update", "0.00000125")
+
+	pg.form.side.SetSelectedSegment(values.StrSell)
+	want("a sell, no bids: the last trade's", "0.00002000")
+	f.setBook([]libwallet.BookOrder{{Rate: 126, Qty: 200e8}}, []libwallet.BookOrder{{Rate: 119, Qty: 200e8}})
+	want("a bid later", "0.00002000")
+	pg.form.side.SetSelectedSegment(values.StrBuy)
+	want("a buy again", "0.00000126")
+	pg.form.side.SetSelectedSegment(values.StrSell)
+	want("a sell with bids", "0.00000119")
+
+	pg.form.price.Editor.SetText("0.5")
+	want("typed", "0.5")
+	f.setBook(nil, []libwallet.BookOrder{{Rate: 118, Qty: 200e8}})
+	want("typed, a book update", "0.5")
+	pg.form.reshown = true
+	want("typed, shown again", "0.5")
+	pg.form.kind.SetSelectedSegment(values.StrOrderMarket)
+	pg.form.kind.SetSelectedSegment(values.StrLimit)
+	want("typed, the kind changed", "0.5")
+
+	pg.form.price.Editor.SetText("")
+	want("emptied", "")
+	want("emptied, a frame later", "")
+	pg.form.reshown = true
+	want("emptied, shown again", "0.00000118")
+
+	pg.form.price.Editor.SetText("0.5")
+	want("typed", "0.5")
+	pg.pick("VAR/LTC") // its book is not there yet
+	want("another market", "")
+	waitFor(t, "the other market's best bid not set", func() bool { return price() == "0.00000029" })
+
+	// No orders on the other side and no trades: nothing.
+	f = formMarkets()
+	f.markets[0].Spot = nil
+	pg, _ = formPage(t, f)
+	f.setBook(nil, nil)
+	want("nothing to go by", "")
+}
+
+// TestOrderFees: when the fees are asked for, what drops the ones shown, and
+// that a click opens the dialog only at an estimate on the screen.
+func TestOrderFees(t *testing.T) {
+	f := formMarkets()
+	pg, win := formPage(t, f)
+	f.setBook([]libwallet.BookOrder{{Rate: 123, Qty: 200e8}, {Rate: 124, Qty: 400e8}}, []libwallet.BookOrder{{Rate: 120, Qty: 600e8}})
+	click := func() int {
+		pg.form.create().Click()
+		formFrame(pg)
+		return len(win.shown)
+	}
+	formSettle(t, pg)
+	pg.mu.Lock()
+	most := pg.form.most
+	pg.mu.Unlock()
+	if f.asks() != 0 || most == nil || most.Lots != 5 {
+		t.Fatalf("no lots typed: %d fee questions, most lots %v", f.asks(), most)
+	}
+	if n := click(); n != 0 {
+		t.Error("no lots typed: a dialog")
+	}
+
+	// A change drops the estimate shown, and an answer to the form before it.
+	hold := make(chan struct{}, 9)
+	f.hold = hold
+	pg.form.lots.Editor.SetText("3")
+	waitFor(t, "no question for 3 lots", func() bool { formFrame(pg); return f.asks() == 1 })
+	pg.form.lots.Editor.SetText("2")
+	formFrame(pg)
+	formFrame(pg)
+	if f.asks() != 1 {
+		t.Error("a second question while the first is out")
+	}
+	hold <- struct{}{}
+	waitFor(t, "no question for 2 lots", func() bool { formFrame(pg); return f.asks() == 2 })
+	if swap, _ := pg.feesShown(); swap != 0 {
+		t.Errorf("the fee of 3 lots shows for 2: %d", swap)
+	}
+	if n := click(); n != 0 {
+		t.Error("no fee on the screen: a dialog")
+	}
+	hold <- struct{}{}
+	formSettle(t, pg)
+	if swap, _ := pg.feesShown(); swap != 200 || f.feesAsked[1].Qty != 400e8 {
+		t.Errorf("fee %d for %+v", swap, f.feesAsked[1])
+	}
+	// More lots than the most: nothing to submit.
+	pg.form.lots.Editor.SetText("6")
+	formSettle(t, pg)
+	if n := click(); n != 0 || pg.form.create().Enabled() {
+		t.Error("6 lots of 5: a dialog, or the button on")
+	}
+
+	// A market order: a book update keeps the estimate until the answer.
+	pg.form.kind.SetSelectedSegment(values.StrOrderMarket)
+	pg.form.lots.Editor.SetText("3")
+	hold <- struct{}{}
+	waitFor(t, "no fee for the market order", func() bool { formFrame(pg); swap, _ := pg.feesShown(); return swap == 300 })
+	f.setBook([]libwallet.BookOrder{{Rate: 125, Qty: 600e8}}, nil)
+	waitFor(t, "no question after the book update", func() bool { formFrame(pg); return f.asks() == 4 })
+	if swap, _ := pg.feesShown(); swap != 300 || f.feesAsked[3].Rate != 125 {
+		t.Errorf("during the question after a book update: fee %d, asked at %d", swap, f.feesAsked[3].Rate)
+	}
+	hold <- struct{}{}
+	formSettle(t, pg)
+	if swap, _ := pg.feesShown(); swap != 400 {
+		t.Errorf("after it: fee %d", swap)
+	}
+	// Fewer lots on offer than asked for.
+	f.setBook([]libwallet.BookOrder{{Rate: 125, Qty: 400e8}}, nil)
+	formFrame(pg)
+	if n := click(); n != 0 || pg.form.create().Enabled() {
+		t.Error("2 lots on offer of 3: a dialog, or the button on")
+	}
+	f.hold = nil
+	f.setBook([]libwallet.BookOrder{{Rate: 125, Qty: 600e8}}, nil)
+	formSettle(t, pg)
+
+	// Over a minute old it is asked for again, over 2 it does not show.
+	n := f.asks()
+	age := func(d time.Duration) {
+		pg.mu.Lock()
+		pg.form.feesAt, pg.form.askedAt = time.Now().Add(-d), time.Now().Add(-d)
+		pg.mu.Unlock()
+	}
+	f.hold = hold
+	age(feeAge + time.Second)
+	waitFor(t, "a minute old: not asked again", func() bool { formFrame(pg); return f.asks() == n+1 })
+	if swap, _ := pg.feesShown(); swap == 0 {
+		t.Error("a minute old: not shown")
+	}
+	age(2*feeAge + time.Second)
+	if n := click(); n != 0 {
+		t.Error("2 minutes old: a dialog")
+	}
+	// A question core never answers holds the place no longer than askLimit.
+	age(askLimit + time.Second)
+	waitFor(t, "a hung question holds back the next", func() bool { formFrame(pg); return f.asks() == n+2 })
+	hold <- struct{}{}
+	hold <- struct{}{}
+	f.hold = nil
+	formSettle(t, pg)
+
+	// A failure shows in the fees' place and opens nothing.
+	f.omu.Lock()
+	f.feeErr = errors.New("no fee rate")
+	f.omu.Unlock()
+	pg.form.lots.Editor.SetText("2")
+	formSettle(t, pg)
+	if swap, failed := pg.feesShown(); swap != 0 || failed != "no fee rate" {
+		t.Errorf("a failed estimate: fee %d, line %q", swap, failed)
+	}
+	if n := click(); n != 0 {
+		t.Error("a failed estimate: a dialog")
+	}
+	f.omu.Lock()
+	f.feeErr = nil
+	f.omu.Unlock()
+	formSettle(t, pg) // the click asked again
+	if swap, failed := pg.feesShown(); swap == 0 || failed != "" {
+		t.Errorf("asked again: fee %d, line %q", swap, failed)
+	}
+	if n := click(); n != 1 {
+		t.Errorf("a fee on the screen: %d dialogs, want 1", n)
+	}
+}
+
+// TestOrderDialogCopy: the order placed has the quantity, the rate and the
+// split the dialog showed, whatever the page has built since.
+func TestOrderDialogCopy(t *testing.T) {
+	f := formMarkets()
+	f.split = true
+	pg, win := formPage(t, f)
+	f.setBook([]libwallet.BookOrder{{Rate: 123, Qty: 200e8}, {Rate: 124, Qty: 400e8}}, nil)
+	pg.form.kind.SetSelectedSegment(values.StrOrderMarket)
+	pg.form.lots.Editor.SetText("3")
+	formSettle(t, pg)
+	pg.form.create().Click()
+	formFrame(pg)
+	if len(win.shown) != 1 {
+		t.Fatalf("%d dialogs", len(win.shown))
+	}
+	m := win.shown[0].(*orderModal)
+	shown := m.terms.lines()
+
+	f.setBook([]libwallet.BookOrder{{Rate: 900, Qty: 2000e8}}, []libwallet.BookOrder{{Rate: 800, Qty: 2000e8}})
+	f.omu.Lock()
+	f.split = false
+	f.omu.Unlock()
+	pg.form.side.SetSelectedSegment(values.StrSell)
+	pg.form.lots.Editor.SetText("1")
+	formSettle(t, pg)
+	if got := m.terms.lines(); !slices.Equal(got, shown) {
+		t.Errorf("the dialog changed:\n%q\n%q", shown, got)
+	}
+	m.OnAttachedToNavigator(win)
+	m.startup.Editor.SetText("pass")
+	m.Handle(layout.Context{Ops: new(op.Ops)})
+	m.btnConfirm.Click()
+	m.Handle(layout.Context{Ops: new(op.Ops)})
+	waitFor(t, "the dialog stayed", func() bool { win.mu.Lock(); defer win.mu.Unlock(); return win.dismissed == 1 })
+	want := libwallet.NewOrder{BaseID: 1, QuoteID: 20, Now: true, Qty: 600e8, Rate: 124, Split: true}
+	if len(f.placed) != 1 || f.placed[0] != want {
+		t.Errorf("placed %+v, want %+v", f.placed, want)
+	}
+
+	// Core's note that nothing matched shows while the page does.
+	f.noMatch()
+	if !pg.form.ended {
+		t.Error("nothing matched: no line")
+	}
+	pg.form.lots.Editor.SetText("2")
+	formFrame(pg)
+	if pg.form.ended {
+		t.Error("the form changed: the line stays")
+	}
+	pg.OnNavigatedFrom()
+	f.noMatch()
+	if pg.form.ended {
+		t.Error("the page left: the line is kept for its return")
+	}
+}
+
+// TestOrderDialog: Confirm needs a password and sends once; the dialog is
+// locked until the answer, or until an answer is long overdue; a refusal shows
+// in it, in core's words.
+func TestOrderDialog(t *testing.T) {
+	f := formMarkets()
+	pg, _ := formPage(t, f)
+	terms := orderTerms{base: "VAR", quoteCoin: "BTC", form: libwallet.OrderForm{Lots: 1, Price: 123}, quote: libwallet.OrderQuote{Order: libwallet.NewOrder{Qty: 200e8, Rate: 123}}}
+	answer := make(chan error)
+	f.placing = func() error { return <-answer }
+	open := func() (*orderModal, *modalWindow) {
+		win := new(modalWindow)
+		m := newOrderModal(pg.Load, f, terms, nil)
+		m.OnAttachedToNavigator(win)
+		return m, win
+	}
+	handle := func(m *orderModal) { m.Handle(layout.Context{Ops: new(op.Ops)}) }
+	confirm := func(m *orderModal, pass string) {
+		m.startup.Editor.SetText(pass)
+		handle(m)
+		m.btnConfirm.Click()
+		handle(m)
+	}
+	cancel := func(m *orderModal) { m.btnCancel.Click(); handle(m) }
+	state := func(m *orderModal) (busy bool, line string) {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		return m.busy, m.err
+	}
+	closed := func(win *modalWindow) int { win.mu.Lock(); defer win.mu.Unlock(); return win.dismissed }
+	placed := func() int { f.omu.Lock(); defer f.omu.Unlock(); return len(f.placed) }
+
+	m, win := open()
+	confirm(m, "")
+	if busy, _ := state(m); busy || m.btnConfirm.Enabled() {
+		t.Error("no password: Confirm is on")
+	}
+	confirm(m, "pass")
+	waitFor(t, "not placed", func() bool { return placed() == 1 })
+	confirm(m, "pass")
+	cancel(m)
+	if placed() != 1 || closed(win) != 0 {
+		t.Errorf("while core has it: placed %d times, closed %d", placed(), closed(win))
+	}
+	answer <- errors.New("new order request failed: timed out")
+	waitFor(t, "no refusal in the dialog", func() bool {
+		busy, line := state(m)
+		return !busy && strings.HasPrefix(line, "new order request failed")
+	})
+	handle(m)
+	if m.startup.Editor.Text() != "" {
+		t.Error("the password stays after a refusal")
+	}
+	cancel(m)
+	if closed(win) != 1 {
+		t.Error("after the answer it cannot be closed")
+	}
+
+	// A wrong password is the field's error, and nothing is placed.
+	f.verifyErr = errors.New(utils.ErrInvalidPassphrase)
+	m, _ = open()
+	confirm(m, "wrong")
+	waitFor(t, "the wrong password hangs", func() bool { busy, _ := state(m); return !busy })
+	handle(m)
+	if placed() != 1 || !m.startup.HasError() {
+		t.Errorf("a wrong password: placed %d, field error %v", placed(), m.startup.HasError())
+	}
+	f.verifyErr = nil
+
+	// No answer in time: it can be closed, and never says nothing was placed.
+	m, win = open()
+	m.wait = time.Millisecond
+	confirm(m, "pass")
+	waitFor(t, "still locked", func() bool { _, line := state(m); return line == values.String(values.StrOrderNoAnswer) })
+	confirm(m, "pass")
+	if placed() != 2 || m.btnConfirm.Enabled() || m.btnCancel.Text != "Close" {
+		t.Errorf("no answer: placed %d times, Confirm on %v, the other button %q", placed(), m.btnConfirm.Enabled(), m.btnCancel.Text)
+	}
+	cancel(m)
+	if closed(win) != 1 {
+		t.Error("no answer in time: it cannot be closed")
+	}
+	answer <- nil
+	waitFor(t, "no end", func() bool { busy, _ := state(m); return !busy })
+	if closed(win) != 1 {
+		t.Error("closed twice")
+	}
+
+	// Another order while core has not returned from the last.
+	f.placing = func() error { return libwallet.ErrTradingOrderOut }
+	m, win = open()
+	confirm(m, "pass")
+	if m.btnCancel.Text != "Cancel" {
+		t.Errorf("before the refusal: the other button %q", m.btnCancel.Text)
+	}
+	waitFor(t, "a second order: another line", func() bool { _, line := state(m); return line == values.String(values.StrOrderNoAnswer) })
+	n := placed()
+	confirm(m, "pass")
+	if placed() != n || m.btnConfirm.Enabled() || m.btnCancel.Text != "Close" {
+		t.Errorf("a second order refused: placed %d more, Confirm on %v, the other button %q", placed()-n, m.btnConfirm.Enabled(), m.btnCancel.Text)
+	}
+	cancel(m)
+	if closed(win) != 1 {
+		t.Error("a second order refused: it cannot be closed")
+	}
+
+	// An answer that comes late, a refusal, unlocks the dialog.
+	f.placing = func() error { return <-answer }
+	m, _ = open()
+	m.wait = time.Millisecond
+	confirm(m, "pass")
+	waitFor(t, "still locked", func() bool { _, line := state(m); return line == values.String(values.StrOrderNoAnswer) })
+	answer <- errors.New("refused")
+	waitFor(t, "the late refusal does not show", func() bool { _, line := state(m); return line == "refused" })
+	m.startup.Editor.SetText("pass")
+	handle(m) // clears the password sent
+	m.startup.Editor.SetText("pass")
+	handle(m)
+	if !m.btnConfirm.Enabled() || m.btnCancel.Text != "Cancel" {
+		t.Errorf("after the late refusal: Confirm on %v, the other button %q", m.btnConfirm.Enabled(), m.btnCancel.Text)
+	}
+}
+
+// TestOrderLines: the figures of each kind and side, as the form and the
+// dialog show them, in both languages.
+func TestOrderLines(t *testing.T) {
+	m := formMarkets().markets[0]
+	asks := []libwallet.BookOrder{{Rate: 123, Qty: 200e8}, {Rate: 124, Qty: 400e8}}
+	bids := []libwallet.BookOrder{{Rate: 2000, Qty: 400e8}, {Rate: 240, Qty: 600e8}}
+	lines := func(o libwallet.OrderForm) (got []orderLine) {
+		side := asks
+		if o.Sell {
+			side = bids
+		}
+		q, ok := m.OrderQuote(o, side)
+		if !ok {
+			t.Fatalf("%+v: no order", o)
+		}
+		terms := orderTerms{base: "VAR", quoteCoin: "BTC", form: o, quote: q, usd: "≈ $1", fees: libwallet.OrderFees{Swap: 500, Redeem: 1000}}
+		return terms.lines()
+	}
+	for _, c := range []struct {
+		name string
+		o    libwallet.OrderForm
+		want []orderLine
+	}{
+		{"limit buy", libwallet.OrderForm{Lots: 3, Price: 123}, []orderLine{
+			{"Price", "0.00000123 BTC", "", ""},
+			{"You give", "0.000738 BTC", "≈ $1", ""}, {"You get", "600 VAR", "", ""},
+			{"Est. swap fee", "0.000005 BTC", "", ""}, {"Est. redeem fee", "0.00001 VAR", "", ""}}},
+		{"limit sell", libwallet.OrderForm{Sell: true, Lots: 3, Price: 240}, []orderLine{
+			{"Price", "0.00000240 BTC", "", ""},
+			{"You give", "600 VAR", "≈ $1", ""}, {"You get", "0.00144 BTC", "", ""},
+			{"Est. swap fee", "0.000005 VAR", "", ""}, {"Est. redeem fee", "0.00001 BTC", "", ""}}},
+		{"market buy", libwallet.OrderForm{Market: true, Lots: 3}, []orderLine{
+			{"Price limit", "0.00000124 BTC", "", ""},
+			{"You give (estimate)", "≈ 0.000742 BTC", "≈ $1", "at most 0.000744 BTC"}, {"You get (estimate)", "≈ 600 VAR", "", ""},
+			{"Est. swap fee", "0.000005 BTC", "", ""}, {"Est. redeem fee", "0.00001 VAR", "", ""}}},
+		{"market sell", libwallet.OrderForm{Sell: true, Market: true, Lots: 3}, []orderLine{
+			{"Price limit", "0.00000240 BTC", "", ""},
+			{"You give", "600 VAR", "≈ $1", ""}, {"You get (estimate)", "≈ 0.00848 BTC", "", "at least 0.00144 BTC if filled in full"},
+			{"Est. swap fee", "0.000005 VAR", "", ""}, {"Est. redeem fee", "0.00001 BTC", "", ""}}},
+	} {
+		if got := lines(c.o); !slices.Equal(got, c.want) {
+			t.Errorf("%s:\n%q, want\n%q", c.name, got, c.want)
+		}
+	}
+	values.SetUserLanguage(localizable.UKRAINIAN)
+	defer values.SetUserLanguage(values.DefaultLanguage)
+	if got := lines(libwallet.OrderForm{Sell: true, Market: true, Lots: 3}); got[0].label != "Гранична ціна" || got[1].label != "Ви віддаєте" || !strings.HasPrefix(got[2].under, "щонайменше ") {
+		t.Errorf("in Ukrainian: %q", got)
+	}
+
+	// The USD line: the coin a buy gives, or what the VAR a sell gives is worth.
+	pg, _ := formPage(t, formMarkets())
+	pg.usdRate, pg.usdShow = 100_000, true
+	for _, c := range []struct {
+		o    libwallet.OrderForm
+		want string
+	}{
+		{libwallet.OrderForm{Lots: 3, Price: 123}, "≈ $73.80"},
+		{libwallet.OrderForm{Market: true, Lots: 3}, "≈ $74.20"},
+		{libwallet.OrderForm{Sell: true, Lots: 3, Price: 240}, "≈ $144.00"},
+		{libwallet.OrderForm{Sell: true, Market: true, Lots: 3}, "≈ $848.00"},
+	} {
+		side := asks
+		if c.o.Sell {
+			side = bids
+		}
+		q, _ := m.OrderQuote(c.o, side)
+		if got := strings.Replace(pg.giveUSD(c.o, q), ",", ".", 1); got != c.want {
+			t.Errorf("%+v: %q, want %q", c.o, got, c.want)
+		}
+	}
+}
+
+// TestFormBlock: what stands in place of the form, the first that applies.
+func TestFormBlock(t *testing.T) {
+	live, pending := make([]libwallet.TradingBond, 1), []libwallet.PendingBond{{Symbol: "BTC", Confs: 1, Required: 6}}
+	noServer := libwallet.ErrTradingNoServer
+	for _, c := range []struct {
+		name  string
+		st    libwallet.BondStatus
+		err   error
+		ready libwallet.WalletReadiness
+		title string // empty: the form
+		line  string
+		bond  bool
+	}{
+		{"can trade", libwallet.BondStatus{Account: true, EffectiveTier: 1, Live: live}, nil, 0, "", "", false},
+		{"disabled, no server", libwallet.BondStatus{Account: true, Disabled: true}, noServer, 0, "VARDEX account disabled", "", true},
+		{"no server, no bond", libwallet.BondStatus{}, noServer, 0, "Cannot reach the server", "Orders can be placed once Skarb reconnects.", false},
+		{"no bond, syncing", libwallet.BondStatus{}, nil, libwallet.WalletSyncing, "Post a bond to trade", "", true},
+		{"an expired bond only", libwallet.BondStatus{Account: true, Expired: live}, nil, 0, "Post a bond to trade", "", true},
+		{"bond pending", libwallet.BondStatus{Account: true, Pending: pending}, nil, libwallet.WalletSyncing, "Bond waiting for confirmations", "1 of 6", false},
+		{"pending, but in tier", libwallet.BondStatus{Account: true, EffectiveTier: 1, Live: live, Pending: pending}, nil, 0, "", "", false},
+		{"penalties and a pending bond", libwallet.BondStatus{Account: true, Penalties: 1, Live: live, Pending: pending}, nil, 0, "VARDEX account suspended", "An extra bond for each penalty lets you trade again.", true},
+		{"a login not accepted", libwallet.BondStatus{Account: true, Live: live}, nil, 0, "", "", false}, // 0 lots allowed
+		{"syncing", libwallet.BondStatus{Account: true, EffectiveTier: 1, Live: live}, nil, libwallet.WalletSyncing, "LTC wallet is syncing", "42%", false},
+		{"sync off", libwallet.BondStatus{Account: true, EffectiveTier: 1, Live: live}, nil, libwallet.WalletSyncOff, "Swaps do not progress while sync is off.", "", false},
+		{"not opened", libwallet.BondStatus{Account: true, EffectiveTier: 1, Live: live}, nil, libwallet.WalletNotOpened, "The LTC wallet for trading did not open. Restart Skarb.", "", false},
+	} {
+		c.st.ServerKnown = c.err == nil
+		var got formBlock
+		if b := blockOf(&c.st, c.err, libwallet.WalletWait{Coin: "LTC", State: c.ready, Percent: 42}); b != nil {
+			got = *b
+		}
+		want := formBlock{title: c.title, line: c.line, bond: c.bond}
+		if c.line == "42%" {
+			want.bar, want.percent = true, 42
+		}
+		if got != want {
+			t.Errorf("%s: %+v, want %+v", c.name, got, want)
+		}
+	}
+
+	if b := blockOf(&libwallet.BondStatus{Account: true, EffectiveTier: 1, Live: live, ServerKnown: true}, nil, libwallet.WalletWait{Coin: "BTC", State: libwallet.WalletSyncing, Percent: -1}); b == nil || b.line != "" || b.bar {
+		t.Errorf("no peers: %+v", b)
+	}
+
+	// Nothing is asked and nothing submitted under one; its button opens Bond.
+	f := formMarkets()
+	f.status = &libwallet.BondStatus{ServerKnown: true}
+	pg, win := formPage(t, f)
+	bonds := 0
+	pg.toBond = func() { bonds++ }
+	pg.form.lots.Editor.SetText("1")
+	formFrame(pg)
+	pg.form.create().Click()
+	formFrame(pg)
+	pg.form.bond.Click()
+	formFrame(pg)
+	if f.asks() != 0 || len(win.shown) != 0 || bonds != 1 {
+		t.Errorf("no bond: %d questions, %d dialogs, Bond opened %d times", f.asks(), len(win.shown), bonds)
+	}
+	f.omu.Lock()
+	f.status = nil
+	f.omu.Unlock()
+	pg.readMarkets()
+	formSettle(t, pg)
+	if f.asks() != 1 {
+		t.Errorf("the bond is live: %d fee questions", f.asks())
+	}
+}
+
+// TestOrderFormDraws draws the form and the dialog in each state they have.
+func TestOrderFormDraws(t *testing.T) {
+	size := image.Pt(900, 1000)
+	f := formMarkets()
+	f.most.ByVARDEX = true
+	pg, win := formPage(t, f)
+	defer pg.stop()
+	f.setBook([]libwallet.BookOrder{{Rate: 125, Qty: 600e8}}, nil)
+	draw := func(l interface{ Layout(C) D }) {
+		l.Layout(layout.Context{Ops: new(op.Ops), Source: new(input.Router).Source(), Constraints: layout.Exact(size)})
+	}
+	for _, kind := range []string{values.StrLimit, values.StrOrderMarket} {
+		for _, side := range []string{values.StrBuy, values.StrSell} {
+			for _, lots := range []string{"", "3", "x"} {
+				pg.form.kind.SetSelectedSegment(kind)
+				pg.form.side.SetSelectedSegment(side)
+				pg.form.lots.Editor.SetText(lots)
+				formSettle(t, pg)
+				pg.form.ended = true
+				draw(pg)
+			}
+		}
+	}
+	pg.form.side.SetSelectedSegment(values.StrBuy)
+	pg.form.lots.Editor.SetText("3")
+	formSettle(t, pg)
+	pg.form.create().Click()
+	formFrame(pg)
+	if len(win.shown) != 1 {
+		t.Fatalf("%d dialogs", len(win.shown))
+	}
+	m := win.shown[0].(*orderModal)
+	draw(m)
+	m.busy, m.err = true, "no"
+	draw(m)
+	pg.mu.Lock()
+	pg.block = &formBlock{"title", "line", true, true, 40}
+	pg.mu.Unlock()
+	draw(pg)
+}

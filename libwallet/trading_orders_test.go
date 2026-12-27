@@ -554,6 +554,7 @@ func TestOrdersNoCore(t *testing.T) {
 		"past":      func() error { _, err := mgr.TradingPastOrders(); return err },
 		"notes":     func() error { _, err := mgr.TradingOrderNotes("00"); return err },
 		"watch":     func() error { _, err := mgr.WatchTradingOrderNotes("00", nil); return err },
+		"wallets":   func() error { _, err := mgr.TradingWalletsReady(varBTC()); return err },
 	}
 	check := func(when string) {
 		for name, call := range calls {
@@ -615,33 +616,33 @@ func TestOneOrderAtATime(t *testing.T) {
 // TestWalletsReady: an order waits for either wallet of its market, VAR's
 // first; one with no peers is not ready, however synced it was.
 func TestWalletsReady(t *testing.T) {
-	st := func(running, synced bool, peers uint32) *core.WalletState {
-		return &core.WalletState{Running: running, Synced: synced, PeerCount: peers}
+	st := func(running, synced bool, progress float32, peers uint32) *core.WalletState {
+		return &core.WalletState{Running: running, Synced: synced, SyncProgress: progress, PeerCount: peers}
 	}
-	ready := st(true, true, 3)
+	ready := st(true, true, 1, 3)
 	for _, c := range []struct {
 		name     string
 		vr, btcW *core.WalletState
 		syncOff  bool
-		coin     string
-		want     WalletReadiness
+		want     WalletWait
 	}{
-		{"both ready", ready, ready, false, "", WalletReady},
-		{"both syncing", st(true, false, 3), st(true, false, 3), false, "VAR", WalletSyncing},
-		{"VAR's sync off", st(true, false, 0), st(true, false, 3), true, "VAR", WalletSyncOff},
-		{"BTC syncing", ready, st(true, false, 3), false, "BTC", WalletSyncing},
-		{"BTC with no peers", ready, st(true, true, 0), false, "BTC", WalletSyncing},
-		{"BTC not opened", ready, st(false, false, 0), false, "BTC", WalletNotOpened},
-		{"no BTC wallet", ready, nil, false, "BTC", WalletNotOpened},
+		{"both ready", ready, ready, false, WalletWait{}},
+		{"both syncing", st(true, false, 0.426, 3), st(true, false, 0, 3), false, WalletWait{"VAR", WalletSyncing, 42}},
+		{"VAR's sync off", st(true, false, 0, 0), st(true, false, 0, 3), true, WalletWait{"VAR", WalletSyncOff, 0}},
+		{"BTC syncing", ready, st(true, false, 0, 3), false, WalletWait{"BTC", WalletSyncing, 0}},
+		{"BTC nearly synced", ready, st(true, false, 1, 3), false, WalletWait{"BTC", WalletSyncing, 99}},
+		{"BTC with no peers", ready, st(true, true, 1, 0), false, WalletWait{"BTC", WalletSyncing, -1}},
+		{"BTC not opened", ready, st(false, false, 0, 0), false, WalletWait{"BTC", WalletNotOpened, 0}},
+		{"no BTC wallet", ready, nil, false, WalletWait{"BTC", WalletNotOpened, 0}},
 	} {
-		coin, got := walletsReady(varBTC(), func(id uint32) *core.WalletState {
+		got := walletsReady(varBTC(), func(id uint32) *core.WalletState {
 			if id == mon.BipID {
 				return c.vr
 			}
 			return c.btcW
 		}, c.syncOff)
-		if coin != c.coin || got != c.want {
-			t.Errorf("%s: %q %d, want %q %d", c.name, coin, got, c.coin, c.want)
+		if got != c.want {
+			t.Errorf("%s: %+v, want %+v", c.name, got, c.want)
 		}
 	}
 }

@@ -474,7 +474,14 @@ func TestBondPageRenewalCapped(t *testing.T) {
 // modalWindow keeps the dialogs the page opens.
 type modalWindow struct {
 	fakeWindow
-	shown []app.Modal
+	shown     []app.Modal
+	dismissed int
+}
+
+func (w *modalWindow) DismissModal(string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.dismissed++
 }
 
 func (w *modalWindow) ShowModal(m app.Modal) { w.shown = append(w.shown, m) }

@@ -38,6 +38,6 @@ func (mgr *AssetsManager) WatchTradingOrderNotes(id string, changed func()) (sto
 
 func (mgr *AssetsManager) OpenTradingOrders() int { return 0 }
 
-func (mgr *AssetsManager) TradingWalletsReady(*TradingMarket) (string, WalletReadiness, error) {
-	return "", WalletReady, ErrTradingNotAvailable
+func (mgr *AssetsManager) TradingWalletsReady(*TradingMarket) (WalletWait, error) {
+	return WalletWait{}, ErrTradingNotAvailable
 }

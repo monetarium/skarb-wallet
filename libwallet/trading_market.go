@@ -32,6 +32,13 @@ const (
 	WalletNotOpened // core could not open it at this start
 )
 
+// WalletWait is a wallet an order has to wait for, and why.
+type WalletWait struct {
+	Coin    string
+	State   WalletReadiness
+	Percent int // of the sync while State is WalletSyncing; -1: no figure
+}
+
 // TradingSpot is a market's last price and its last 24 hours.
 type TradingSpot struct {
 	Rate          uint64

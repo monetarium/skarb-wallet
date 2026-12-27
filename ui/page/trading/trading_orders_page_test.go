@@ -1,0 +1,403 @@
+package trading
+
+import (
+	"errors"
+	"image"
+	"reflect"
+	"slices"
+	"sync"
+	"testing"
+	"time"
+
+	"gioui.org/io/input"
+	"gioui.org/layout"
+	"gioui.org/op"
+
+	"github.com/monetarium/skarb-wallet/libwallet"
+	"github.com/monetarium/skarb-wallet/ui/values"
+	"github.com/monetarium/skarb-wallet/ui/values/localizable"
+)
+
+type fakeMyOrders struct {
+	mu         sync.Mutex
+	stopped    bool // trading is not running
+	open, past []libwallet.TradingOrder
+	err        error
+	pastReads  int
+	noteReads  []string
+	notes      libwallet.OrderNotes
+	watching   map[string]func()
+	canceled   []string
+	cancel     func() error
+}
+
+func (f *fakeMyOrders) TradingRunning() bool { f.mu.Lock(); defer f.mu.Unlock(); return !f.stopped }
+
+func (f *fakeMyOrders) TradingOpenOrders() ([]libwallet.TradingOrder, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.open, f.err
+}
+
+func (f *fakeMyOrders) TradingPastOrders() ([]libwallet.TradingOrder, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.pastReads++
+	return f.past, f.err
+}
+
+func (f *fakeMyOrders) TradingOrderNotes(id string) (libwallet.OrderNotes, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.noteReads = append(f.noteReads, id)
+	return f.notes, nil
+}
+
+func (f *fakeMyOrders) WatchTradingOrderNotes(id string, changed func()) (func(), error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.watching[id] = changed
+	return func() { f.mu.Lock(); defer f.mu.Unlock(); delete(f.watching, id) }, nil
+}
+
+func (f *fakeMyOrders) TradingCancelOrder(id string) error {
+	f.mu.Lock()
+	f.canceled = append(f.canceled, id)
+	cancel := f.cancel
+	f.mu.Unlock()
+	if cancel != nil {
+		return cancel()
+	}
+	return nil
+}
+
+// noteState is how many times notes were read, and the orders watched.
+func (f *fakeMyOrders) noteState() (reads int, watched []string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for id := range f.watching {
+		watched = append(watched, id)
+	}
+	slices.Sort(watched)
+	return len(f.noteReads), watched
+}
+
+// myOrders are an order of each status, with matches of each side.
+func myOrders() (open, past []libwallet.TradingOrder) {
+	at := time.Now().Add(-90 * time.Minute)
+	order := func(id string, s libwallet.OrderStatus, ms ...libwallet.TradingMatch) libwallet.TradingOrder {
+		return libwallet.TradingOrder{ID: id, Base: "VAR", Quote: "BTC", Rate: 123, Qty: 600e8, Placed: at, Filled: "33.3", Settled: "0.0", Status: s, Matches: ms}
+	}
+	later := time.Now().Add(5 * time.Hour)
+	settling := order("settling", libwallet.OrderExecuted,
+		libwallet.TradingMatch{ID: "aaaaaaaaaa", Maker: true, Active: true, Rate: 123, Qty: 200e8, RedeemBy: later, RefundFrom: later, Swap: "tx1"},
+		libwallet.TradingMatch{ID: "bbbbbbbbbb", Active: true, Revoked: true, Rate: 123, Qty: 200e8, RedeemBy: later, CounterSwap: "tx2"})
+	settling.Settling = true
+	sell := order("sell", libwallet.OrderBooked)
+	sell.Sell = true
+	open = []libwallet.TradingOrder{order("pending", libwallet.OrderPending), order("booked", libwallet.OrderBooked), sell, order("canceling", libwallet.OrderCanceling), settling}
+	past = []libwallet.TradingOrder{order("nomatch", libwallet.OrderNoMatch), order("canceled", libwallet.OrderCanceled), order("revoked", libwallet.OrderRevoked), order("executed", libwallet.OrderExecuted)}
+	return open, past
+}
+
+func ordersPage(t *testing.T, f *fakeMyOrders) *OrdersPage {
+	t.Helper()
+	f.watching = make(map[string]func())
+	pg := newOrdersPage(marketsPage(t, formMarkets()).Load, f)
+	pg.tick = time.Hour
+	return pg
+}
+
+func ordersFrame(pg *OrdersPage) { pg.HandleUserInteractions(layout.Context{Ops: new(op.Ops)}) }
+
+// TestOrdersPageCancel: a booked order alone has a cancel, asked for once
+// until core answers; a refusal shows.
+func TestOrdersPageCancel(t *testing.T) {
+	f := &fakeMyOrders{}
+	f.open, _ = myOrders()
+	answer := make(chan error)
+	f.cancel = func() error { return <-answer }
+	pg := ordersPage(t, f)
+	pg.refresh()
+	asked := func() []string { f.mu.Lock(); defer f.mu.Unlock(); return slices.Clone(f.canceled) }
+	for range 2 {
+		for _, o := range f.open {
+			pg.cancelButton(o.ID).Click()
+		}
+		ordersFrame(pg)
+		waitFor(t, "no cancel", func() bool { return len(asked()) >= 2 })
+	}
+	got := asked()
+	slices.Sort(got)
+	if !slices.Equal(got, []string{"booked", "sell"}) {
+		t.Fatalf("canceled %q", got)
+	}
+	answer <- errors.New("no")
+	answer <- nil
+	waitFor(t, "the answers do not land", func() bool {
+		pg.mu.Lock()
+		defer pg.mu.Unlock()
+		return len(pg.canceling) == 0 && pg.cancelErr == "no"
+	})
+	pg.cancelButton("booked").Click()
+	ordersFrame(pg)
+	waitFor(t, "no second try after a refusal", func() bool { return len(asked()) == 3 })
+	answer <- nil
+}
+
+// TestOrdersPageNotes: an order's notes are read once as it opens and once on
+// each new one, not by the page's ticks or frames; their feed ends with the
+// order closed or the page left, and is back with the page.
+func TestOrdersPageNotes(t *testing.T) {
+	f := &fakeMyOrders{}
+	f.open, _ = myOrders()
+	pg := ordersPage(t, f)
+	pg.refresh()
+	state := func(what string, reads int, watched ...string) {
+		t.Helper()
+		waitFor(t, what, func() bool {
+			n, w := f.noteState()
+			return n == reads && slices.Equal(w, watched)
+		})
+	}
+	click := func(id string) { pg.rowClick(id).Click(); ordersFrame(pg) }
+	click("booked")
+	state("opened", 1, "booked")
+	for range 3 {
+		pg.refresh()
+		ordersFrame(pg)
+	}
+	state("ticks and frames", 1, "booked")
+	f.mu.Lock()
+	changed := f.watching["booked"]
+	f.notes = libwallet.OrderNotes{{Topic: libwallet.NoteAuditRefused, Time: time.Now()}}
+	f.mu.Unlock()
+	changed()
+	state("a new note", 2, "booked")
+	if len(pg.notes) != 1 {
+		t.Errorf("the new note is not kept: %v", pg.notes)
+	}
+
+	click("settling")
+	state("another opened", 3, "settling")
+	changed() // of the order closed, already on its way
+	pg.mu.Lock()
+	pg.notes = nil
+	pg.mu.Unlock()
+	changed()
+	if len(pg.notes) != 0 {
+		t.Error("a note read for the order closed shows on the one opened")
+	}
+	reads, _ := f.noteState()
+	click("settling")
+	state("closed", reads)
+	click("settling")
+	state("opened again", reads+1, "settling")
+	pg.OnNavigatedFrom()
+	state("page left", reads+1)
+	pg.show()
+	state("page back", reads+2, "settling")
+	pg.OnNavigatedFrom()
+	state("page left again", reads+2)
+}
+
+// TestOrdersPageHistory: History is read when it is shown, and again when an
+// open order goes, not on each tick; a failed read keeps what was read.
+func TestOrdersPageHistory(t *testing.T) {
+	f := &fakeMyOrders{}
+	f.open, f.past = myOrders()
+	pg := ordersPage(t, f)
+	reads := func() int { f.mu.Lock(); defer f.mu.Unlock(); return f.pastReads }
+	pg.refresh()
+	if reads() != 0 {
+		t.Error("read under Open orders")
+	}
+	pg.tab.SetSelectedSegment(values.StrHistory)
+	ordersFrame(pg)
+	pg.refresh()
+	pg.refresh()
+	if reads() != 1 || len(pg.shownOrders()) != len(f.past) {
+		t.Errorf("shown: read %d times, %d orders", reads(), len(pg.shownOrders()))
+	}
+	f.mu.Lock()
+	f.open = f.open[1:]
+	f.mu.Unlock()
+	pg.refresh()
+	if reads() != 2 {
+		t.Errorf("an open order gone: read %d times, want 2", reads())
+	}
+	f.mu.Lock()
+	f.err, f.open, f.past = errors.New("no"), nil, nil
+	f.mu.Unlock()
+	pg.refresh()
+	if pg.err == nil || len(pg.past) == 0 || len(pg.open) == 0 || !pg.running {
+		t.Errorf("a failed read: error %v, %d past, %d open, running %v", pg.err, len(pg.past), len(pg.open), pg.running)
+	}
+	f.mu.Lock()
+	f.stopped = true
+	f.mu.Unlock()
+	pg.refresh()
+	if pg.running || pg.err != nil {
+		t.Errorf("trading stopped: running %v, error %v", pg.running, pg.err)
+	}
+}
+
+// TestOrderRows: an order's row in both languages.
+func TestOrderRows(t *testing.T) {
+	open, past := myOrders()
+	now := open[0].Placed.Add(90 * time.Minute)
+	status := func() (got []string) {
+		for _, o := range append(slices.Clone(open), past...) {
+			got = append(got, statusText(&o))
+		}
+		booked := open[1]
+		booked.Settling = true
+		canceling := open[3]
+		canceling.Settling = true
+		return append(got, statusText(&booked), statusText(&canceling))
+	}
+	if got, want := orderCells(&open[1], now), []string{"Limit buy", "VAR/BTC", "1h 30m", "0.00000123 BTC", "600 VAR", "33.3%", "0.0%", "Booked"}; !slices.Equal(got, want) {
+		t.Errorf("row %q, want %q", got, want)
+	}
+	if got, want := status(), []string{"Pending", "Booked", "Booked", "Canceling", "Settling", "No match", "Canceled", "Revoked", "Executed", "Booked / Settling", "Canceling / Settling"}; !slices.Equal(got, want) {
+		t.Errorf("statuses %q, want %q", got, want)
+	}
+	now1 := open[2]
+	now1.Immediate = true
+	if got := orderCells(&now1, now)[0]; got != "Limit sell (immediate)" {
+		t.Errorf("an immediate sell: %q", got)
+	}
+	for d, want := range map[time.Duration]string{-time.Minute: "0m", 59 * time.Minute: "59m", time.Hour: "1h 0m", 49*time.Hour + time.Minute: "2d 1h"} {
+		if got := ageText(d); got != want {
+			t.Errorf("%v: %q, want %q", d, got, want)
+		}
+	}
+	values.SetUserLanguage(localizable.UKRAINIAN)
+	defer values.SetUserLanguage(values.DefaultLanguage)
+	if got := orderCells(&open[1], now); got[2] != "1 год 30 хв" || got[5] != "33,3%" || got[7] != "У книзі" {
+		t.Errorf("in Ukrainian: %q", got)
+	}
+}
+
+// TestColumnWidths: a column gets no less than its longest word, taken from the
+// others' shares; with no room for all the words each still gets its own.
+func TestColumnWidths(t *testing.T) {
+	for _, c := range []struct {
+		width int
+		least []int
+		want  []int
+	}{
+		{400, []int{50, 50, 50}, []int{100, 100, 200}},
+		{400, []int{160, 50, 50}, []int{160, 80, 160}},
+		{400, []int{160, 90, 50}, []int{160, 90, 150}},
+		{100, []int{60, 60, 60}, []int{60, 60, 60}},
+	} {
+		if got := columnWidths(c.width, []float32{1, 1, 2}, c.least); !slices.Equal(got, c.want) {
+			t.Errorf("%d for %v: %v, want %v", c.width, c.least, got, c.want)
+		}
+	}
+	for i, texts := range orderWords() {
+		if len(texts) == 0 || slices.Contains(texts, "") {
+			t.Errorf("column %d: %q", i, texts)
+		}
+	}
+}
+
+// TestMatchRows: a match's words by side, its times, its transactions, and
+// that every state and every line has a text.
+func TestMatchRows(t *testing.T) {
+	open, _ := myOrders()
+	o := &open[4]
+	path := func(m libwallet.TradingMatch) (got []string) {
+		for _, s := range matchPath(&m) {
+			text, _ := stateText(s, "BTC")
+			got = append(got, text)
+		}
+		return got
+	}
+	if got, want := path(libwallet.TradingMatch{Maker: true}), []string{"Matched", "Your swap sent", "Their swap sent", "You redeemed", "Redeem confirmed"}; !slices.Equal(got, want) {
+		t.Errorf("maker: %q, want %q", got, want)
+	}
+	if got := path(libwallet.TradingMatch{Maker: true, CounterRedeem: "tx"}); len(got) != 6 || got[4] != "Complete" {
+		t.Errorf("maker, their redeem on record: %q", got)
+	}
+	if got, want := path(libwallet.TradingMatch{}), []string{"Matched", "Their swap sent", "Your swap sent", "They redeemed", "You redeemed", "Redeem confirmed"}; !slices.Equal(got, want) {
+		t.Errorf("taker: %q, want %q", got, want)
+	}
+
+	m := &o.Matches[0]
+	at := m.RedeemBy.Local().Format("2006-01-02 15:04")
+	want := [][2]string{{"Role", "Maker"}, {"Quantity", "200 VAR"}, {"Rate", "0.00000123 BTC"}, {"Redeem by", at}, {"Your refund from", at}}
+	if got := matchFacts(o, m, time.Now()); !reflect.DeepEqual(got, want) {
+		t.Errorf("facts %q, want %q", got, want)
+	}
+	if got := matchFacts(o, m, m.RedeemBy.Add(time.Minute)); len(got) != 4 || got[3][0] != "Your refund from" {
+		t.Errorf("past the redeem deadline: %q", got)
+	}
+	if got := matchTxs(m); len(got) != 5 || got[0] != [2]string{"Your swap", "tx1"} || got[1][1] != noFigure {
+		t.Errorf("transactions %q", got)
+	}
+	if swapCoin(&open[1]) != "BTC" || swapCoin(&open[2]) != "VAR" {
+		t.Error("a buy swaps the quote coin, a sell the base")
+	}
+
+	for _, lang := range []string{localizable.ENGLISH, localizable.UKRAINIAN} {
+		values.SetUserLanguage(lang)
+		seen := make(map[string]bool)
+		for s := libwallet.MatchMatched; s <= libwallet.MatchRevoked; s++ {
+			if text, _ := stateText(s, "BTC"); text == "" || seen[text] {
+				t.Errorf("%s: state %v reads %q", lang, s, text)
+			} else {
+				seen[text] = true
+			}
+		}
+		for _, topic := range []libwallet.OrderTopic{libwallet.NoteSwapSpent, libwallet.NoteRefundFailure, libwallet.NoteAuditRefused, libwallet.NoteMatchRefused,
+			libwallet.NoteRedemptionError, libwallet.NoteSwapSendError, libwallet.NoteMatchRecoveryError} {
+			if text := noteText(topic, "BTC"); text == "" || seen[text] {
+				t.Errorf("%s: %v reads %q", lang, topic, text)
+			}
+		}
+	}
+	if got := values.StringF(values.StrMatchOf, 1, 3); got != "Угода 1 з 3" {
+		t.Errorf("a match's heading: %q", got)
+	}
+	values.SetUserLanguage(values.DefaultLanguage)
+}
+
+// TestOrdersPageDraws draws the page in each state it has.
+func TestOrdersPageDraws(t *testing.T) {
+	size := image.Pt(900, 1000)
+	open, past := myOrders()
+	notes := libwallet.OrderNotes{{Topic: libwallet.NoteAuditRefused, Time: time.Now()}}
+	for name, f := range map[string]*fakeMyOrders{
+		"orders":  {open: open, past: past, notes: notes},
+		"none":    {},
+		"refused": {err: errors.New("no")},
+	} {
+		pg := ordersPage(t, f)
+		pg.refresh()
+		draw := func() {
+			t.Helper()
+			gtx := layout.Context{Ops: new(op.Ops), Source: new(input.Router).Source(), Constraints: layout.Exact(size)}
+			pg.HandleUserInteractions(gtx)
+			if d := pg.Layout(gtx); d.Size != size {
+				t.Errorf("%s: drew %v", name, d.Size)
+			}
+		}
+		draw()
+		if pg.cancel == nil {
+			t.Errorf("%s: drawn, but core is not read", name)
+		}
+		if name == "orders" {
+			pg.rowClick("settling").Click()
+			draw()
+			waitFor(t, "no notes", func() bool { pg.mu.Lock(); defer pg.mu.Unlock(); return len(pg.notes) == 1 })
+			draw()
+		}
+		pg.tab.SetSelectedSegment(values.StrHistory)
+		draw()
+		pg.refresh()
+		draw()
+		pg.OnNavigatedFrom()
+	}
+}
