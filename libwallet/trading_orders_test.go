@@ -933,6 +933,9 @@ func TestOrderCalls(t *testing.T) {
 	if n := openOrderCount(mgr); n != 1 {
 		t.Errorf("%d open orders while one is being placed", n)
 	}
+	if _, err := mgr.TradingPlaceOrder(NewOrder{BaseID: mon.BipID, QuoteID: btc.BipID, Qty: lot, Rate: 124}, "pass", nil); !errors.Is(err, ErrTradingOrderOut) {
+		t.Errorf("a second order while one is being placed: %v", err)
+	}
 	mgr.dex.mu.RLock()
 	defer mgr.dex.mu.RUnlock()
 	if mgr.runningCore() == nil {

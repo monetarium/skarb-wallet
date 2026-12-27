@@ -76,11 +76,16 @@ func TestStartupFieldUndo(t *testing.T) {
 
 	coin.startup = startupField(coin.Theme)
 	f := typePassword(t, &coin.startup)
+	kept := coin.startup.Editor
 	emptyStartup(coin.Theme, &coin.startup)
 	f.frame()
 	f.frame()
-	if !f.router.Source().Focused(coin.startup.Editor) || coin.startup.Editor.Mask == 0 {
-		t.Errorf("emptied: focused %v, mask %q", f.router.Source().Focused(coin.startup.Editor), coin.startup.Editor.Mask)
+	e := coin.startup.Editor
+	if !f.router.Source().Focused(e) || e.Mask == 0 || !e.SingleLine || e.InputHint != key.HintPassword {
+		t.Errorf("emptied: focused %v, mask %q, one line %v, hint %v", f.router.Source().Focused(e), e.Mask, e.SingleLine, e.InputHint)
+	}
+	if got := kept.Text(); got != "" {
+		t.Errorf("the field replaced keeps %q", got)
 	}
 }
 

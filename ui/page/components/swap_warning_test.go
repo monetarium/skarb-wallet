@@ -38,13 +38,15 @@ func TestSwapWarningText(t *testing.T) {
 	const row, sent = "Market buy · VAR/BTC, 1 VAR", "\nRefund sent, waiting for confirmation"
 	const by, from = "\nRedeem by 2026-12-08 17:00", "\nYour refund from 2026-12-08 18:00"
 	refundAt := at.Add(time.Hour)
+	_, off := at.Zone()
+	other := time.FixedZone("not the local one", off+3600)
 	for _, c := range []struct {
 		name string
 		m    libwallet.ActiveMatch
 		want string
 	}{
 		{"both", libwallet.ActiveMatch{RedeemBy: at, RefundFrom: refundAt}, row + by + from},
-		{"both, not in local time", libwallet.ActiveMatch{RedeemBy: at.UTC(), RefundFrom: refundAt.UTC()}, row + by + from},
+		{"both, not in local time", libwallet.ActiveMatch{RedeemBy: at.In(other), RefundFrom: refundAt.In(other)}, row + by + from},
 		{"the refund's only", libwallet.ActiveMatch{RefundFrom: refundAt}, row + from},
 		{"refund sent, deadline ahead", libwallet.ActiveMatch{RedeemBy: at, RefundSent: true}, row + sent + by},
 		{"refund sent, deadline past", libwallet.ActiveMatch{RefundSent: true}, row + sent},

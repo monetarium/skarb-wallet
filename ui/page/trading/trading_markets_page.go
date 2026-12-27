@@ -65,6 +65,7 @@ type MarketsPage struct {
 	reads     sync.Mutex // one read at a time, so an older one never lands last
 	opens     sync.Mutex // one opening or closing of an order book at a time
 	bookReads sync.Mutex // one read of the book at a time, as reads
+	formReads sync.Mutex // the same for what stands in place of the form
 	mu        sync.Mutex
 	shown     bool
 	running   bool
@@ -155,13 +156,13 @@ func (pg *MarketsPage) current() *libwallet.TradingMarket {
 	return nil
 }
 
-// refresh reads the markets, then has the order book of the one shown opened:
-// off the reads, as the open waits for the server, up to a minute. What stands
-// in place of the form comes last, as it asks core's wallets.
+// refresh reads the markets, then has the order book of the one shown opened
+// and what stands in place of its form read: off the reads, as the open waits
+// for the server, up to a minute, and the other for core's wallets.
 func (pg *MarketsPage) refresh() {
 	pg.readMarkets()
 	go pg.syncBook()
-	pg.readForm()
+	go pg.readForm()
 }
 
 func (pg *MarketsPage) readMarkets() {
@@ -208,8 +209,8 @@ func (pg *MarketsPage) readMarkets() {
 
 // readForm reads what stands in place of the form of the market shown.
 func (pg *MarketsPage) readForm() {
-	pg.reads.Lock()
-	defer pg.reads.Unlock()
+	pg.formReads.Lock()
+	defer pg.formReads.Unlock()
 	pg.mu.Lock()
 	m, running, marketErr := pg.current(), pg.running, pg.err
 	pg.mu.Unlock()

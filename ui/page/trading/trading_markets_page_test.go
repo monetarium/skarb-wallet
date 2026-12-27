@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -491,26 +492,33 @@ func TestMarketsPageMarketsGone(t *testing.T) {
 func TestMarketsPageSlowForm(t *testing.T) {
 	f := formMarkets()
 	entered, answer := make(chan struct{}), make(chan struct{})
-	f.statusRead = func() { close(entered); <-answer }
+	var once sync.Once
+	f.statusRead = func() { once.Do(func() { close(entered); <-answer }) }
 	f.show = true
 	pg := marketsPage(t, f)
 	pg.shown = true
-	read := make(chan struct{})
-	go func() { pg.refresh(); close(read) }()
+	book := func(market string) {
+		t.Helper()
+		waitFor(t, "the book or the USD line of "+market+" waits for the form", func() bool {
+			pg.mu.Lock()
+			defer pg.mu.Unlock()
+			return pg.book != nil && pg.bookOf == market && pg.usd != ""
+		})
+	}
+	var done atomic.Bool // the page's reads go one after another, so none may wait for the form
+	go func() { pg.refresh(); done.Store(true) }()
 	<-entered
-	waitFor(t, "the book or the USD line waits for the form", func() bool {
-		pg.mu.Lock()
-		defer pg.mu.Unlock()
-		return pg.book != nil && pg.usd != ""
-	})
-	if pg.blockRead {
+	waitFor(t, "the page's next read waits for the form", done.Load)
+	book("VAR/BTC")
+	pg.pick("VAR/LTC") // while the first one's form is still read
+	go pg.refresh()
+	book("VAR/LTC")
+	formRead := func() bool { pg.mu.Lock(); defer pg.mu.Unlock(); return pg.blockRead }
+	if formRead() {
 		t.Error("the form shows before its read")
 	}
 	close(answer)
-	<-read
-	if !pg.blockRead {
-		t.Error("the form was not read")
-	}
+	waitFor(t, "the form was not read", formRead)
 }
 
 // TestMarketsPageSlowBook: while a book waits for the server, the markets are
