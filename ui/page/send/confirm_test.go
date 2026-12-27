@@ -23,10 +23,11 @@ import (
 	"golang.org/x/text/message"
 )
 
-// draftWallet is a wallet with one draft, as the real one has, and two
-// accounts of 10 VAR. Any call not listed here panics.
+// draftWallet is a wallet with one draft, as the real one has, and
+// three accounts of 10 VAR. Any call not listed here panics.
 type draftWallet struct {
 	sharedW.Asset
+	id    int              // its wallet ID less 1
 	draft map[string]int64 // atoms by address
 	fee   int64
 	// added runs after each recipient the draft takes: the page is then in the
@@ -38,7 +39,7 @@ type draftWallet struct {
 }
 
 func (w *draftWallet) GetAssetType() libutils.AssetType               { return libutils.DCRWalletAsset }
-func (w *draftWallet) GetWalletID() int                               { return 1 }
+func (w *draftWallet) GetWalletID() int                               { return 1 + w.id }
 func (w *draftWallet) GetWalletName() string                          { return "w" }
 func (w *draftWallet) IsSynced() bool                                 { return true }
 func (w *draftWallet) IsWatchingOnlyWallet() bool                     { return false }
@@ -58,8 +59,8 @@ func (w *draftWallet) GetAccount(n int32) (*sharedW.Account, error) {
 }
 func (w *draftWallet) GetAccountsRaw() (*sharedW.Accounts, error) {
 	var accounts []*sharedW.Account
-	for i, name := range []string{"default", "savings"} {
-		accounts = append(accounts, &sharedW.Account{WalletID: 1, Number: int32(i), Name: name,
+	for i, name := range []string{"default", "savings", "third"} {
+		accounts = append(accounts, &sharedW.Account{WalletID: 1 + w.id, Number: int32(i), Name: name,
 			AccountProperties: sharedW.AccountProperties{AccountNumber: uint32(i), AccountName: name},
 			Balance:           &sharedW.Balance{Total: dcr.Amount(10e8), Spendable: dcr.Amount(10e8)}})
 	}
@@ -91,11 +92,14 @@ func (w *draftWallet) PrepareBroadcast() (func(string, string) (string, error), 
 	}, nil
 }
 
-// newPage is the send page of w.
-func newPage(t *testing.T, w sharedW.Asset) *Page {
+// newPage is the send page of w, in an app that has the others too.
+func newPage(t *testing.T, w sharedW.Asset, others ...sharedW.Asset) *Page {
 	t.Helper()
 	mgr := &libwallet.AssetsManager{Assets: new(libwallet.Assets)}
 	mgr.Assets.DCR.Wallets = map[int]sharedW.Asset{w.GetWalletID(): w}
+	for _, o := range others {
+		mgr.Assets.DCR.Wallets[o.GetWalletID()] = o
+	}
 	pg := NewSendPage(&load.Load{
 		AppInfo: &load.AppInfo{AssetsManager: mgr},
 		Theme:   cryptomaterial.NewTheme(assets.FontCollection(), assets.DecredIcons, false),
@@ -192,13 +196,9 @@ func TestNoConfirmWithoutRecipient(t *testing.T) {
 	}
 }
 
-// TestSourceAccountKept: a new block leaves the source account the user picked,
-// also if nothing has been built from it yet.
-func TestSourceAccountKept(t *testing.T) {
-	w := &draftWallet{}
-	pg := draftPage(t, w)
-	accounts, _ := w.GetAccountsRaw()
-	pg.accountDropdown.Setup(w, accounts.Accounts[1])
+// attachBlock lets pg hear of a new block of w and draw again.
+func attachBlock(t *testing.T, pg *Page, w *draftWallet) {
+	t.Helper()
 	frame(pg) // the page starts to listen
 	if len(w.listeners) == 0 {
 		t.Fatal("no listener")
@@ -209,7 +209,61 @@ func TestSourceAccountKept(t *testing.T) {
 		}
 	}
 	frame(pg)
+}
+
+// TestSourceAccountKept: a new block leaves the source account the user picked,
+// also if nothing has been built from it yet.
+func TestSourceAccountKept(t *testing.T) {
+	w := &draftWallet{}
+	pg := draftPage(t, w)
+	accounts, _ := w.GetAccountsRaw()
+	pg.accountDropdown.Setup(w, accounts.Accounts[1])
+	attachBlock(t, pg, w)
 	if got := pg.accountDropdown.SelectedAccount().Name; got != "savings" {
 		t.Errorf("the source account is %q after a block, want %q", got, "savings")
+	}
+}
+
+// TestDestinationAccountKept: a new block leaves the own account the user picked
+// to send to, in the wallet it is of. Picked as the source, it is replaced.
+func TestDestinationAccountKept(t *testing.T) {
+	for name, c := range map[string]struct {
+		wallet int // the destination, 0 for the source's wallet
+		source int // the source account picked after the destination
+		want   string
+	}{
+		"same wallet":        {want: "third"},
+		"other wallet":       {wallet: 1, want: "third"},
+		"other wallet's own": {wallet: 1, source: 2, want: "third"},
+		"now the source":     {source: 2, want: "default"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := &draftWallet{}
+			wallets := []*draftWallet{w, {id: 1}}
+			pg := newPage(t, w, wallets[1])
+			dst := pg.recipients[0].sendDestination
+			dst.accountSwitch.SetSelectedSegment(values.StrWallets)
+			dst.walletDropdown.SetSelectedWallet(wallets[c.wallet])
+			accounts, _ := wallets[c.wallet].GetAccountsRaw()
+			dst.accountDropdown.Setup(wallets[c.wallet], accounts.Accounts[2])
+			accounts, _ = w.GetAccountsRaw()
+			pg.accountDropdown.Setup(w, accounts.Accounts[c.source])
+			check := func(when string) {
+				t.Helper()
+				if row := reflect.ValueOf(dst.walletDropdown).Elem().FieldByName("dropdown").Elem().FieldByName("selectedIndex").Int(); row != int64(c.wallet) {
+					t.Errorf("%s: the form shows wallet %d, want %d", when, 1+row, 1+c.wallet)
+				}
+				if got := dst.accountDropdown.SelectedAccount(); got.Name != c.want || got.WalletID != 1+c.wallet || dst.walletDropdown.SelectedWallet().GetWalletID() != 1+c.wallet {
+					t.Errorf("%s: sends to %q of wallet %d, with wallet %d selected; want %q of wallet %d", when,
+						got.Name, got.WalletID, dst.walletDropdown.SelectedWallet().GetWalletID(), c.want, 1+c.wallet)
+				}
+			}
+			check("before a block")
+			attachBlock(t, pg, w)
+			check("after a block")
+			// The page tells the new selectors the coin of the send.
+			pg.recipients[0].setCoinType(1)
+			check("in SKA")
+		})
 	}
 }

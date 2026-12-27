@@ -122,9 +122,10 @@ func (rp *recipient) initializeAccountSelectors(sourceAccount *sharedW.Account) 
 	// different account than the one the user chose the moment any new
 	// tx/block notification arrived — passing the dropdown's own current
 	// selection re-matches it by account number instead of resetting it.
+	// An account that is now the source is replaced by the first valid one.
 	_ = rp.sendDestination.accountDropdown.Setup(
 		rp.sendDestination.walletDropdown.SelectedWallet(),
-		rp.sendDestination.accountDropdown.SelectedAccount(),
+		rp.sendDestination.pickedAccount(),
 	)
 }
 
