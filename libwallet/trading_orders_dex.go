@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"decred.org/dcrdex/client/asset/mon"
@@ -135,12 +136,8 @@ func (mgr *AssetsManager) TradingPlaceOrder(o NewOrder, startupPass string, noMa
 	if c == nil {
 		return "", ErrTradingNotRunning
 	}
-	if !mgr.dex.placing.CompareAndSwap(false, true) {
-		return "", ErrTradingOrderOut
-	}
-	defer mgr.dex.placing.Store(false)
 	feed := c.NotificationFeed() // before the order, not to miss its end
-	id, err := placeOrder(c, vardexHosts[mgr.NetType()], o, startupPass)
+	id, err := placeOrder(c, &mgr.dex.placing, vardexHosts[mgr.NetType()], o, startupPass)
 	if err != nil || !o.Now {
 		feed.ReturnFeed()
 		return id, err
@@ -173,7 +170,12 @@ func endedUnmatched(feed <-chan core.Notification, id string, timeout time.Durat
 	}
 }
 
-func placeOrder(c orderCore, host string, o NewOrder, startupPass string) (string, error) {
+// placeOrder holds placing while core has the order.
+func placeOrder(c orderCore, placing *atomic.Bool, host string, o NewOrder, startupPass string) (string, error) {
+	if !placing.CompareAndSwap(false, true) {
+		return "", ErrTradingOrderOut
+	}
+	defer placing.Store(false)
 	if startupPass == "" { // core trades unchecked with no password while its wallets are unlocked
 		return "", ErrStartupPassphraseRequired
 	}

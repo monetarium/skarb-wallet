@@ -36,13 +36,22 @@ var swapWarnButtons = map[SwapWarning][2]string{
 	WarnSyncOffAtStart: {values.StrSwapWarnKeepSyncOff, values.StrSwapWarnSyncOn},
 }
 
+// NothingOpen is whether OpenTrades found nothing that a stop would leave
+// waiting.
+func NothingOpen(matches []libwallet.ActiveMatch, orders int) bool {
+	return len(matches) == 0 && orders == 0
+}
+
+// SwapsActive is whether it found a match, whose swap needs the computer awake.
+func SwapsActive(matches []libwallet.ActiveMatch, _ int) bool { return len(matches) > 0 }
+
 // ShowSwapWarning shows the warning when the DEX client has an active match or
 // an order the server can still match, and returns it; proceed runs once the
 // user confirms. With neither it shows nothing, returns nil and leaves proceed to the caller. newNet is the
 // network a switch goes to.
 func ShowSwapWarning(l *load.Load, nav app.WindowNavigator, kind SwapWarning, newNet libutils.NetworkType, proceed func()) app.Modal {
 	matches, orders := l.AssetsManager.OpenTrades()
-	if len(matches) == 0 && orders == 0 {
+	if NothingOpen(matches, orders) {
 		return nil
 	}
 	title := values.StrSwapWarnTitle

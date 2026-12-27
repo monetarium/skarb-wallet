@@ -372,6 +372,44 @@ func TestMatchRows(t *testing.T) {
 		t.Error("a buy swaps the quote coin, a sell the base")
 	}
 
+	// Core's times can be in UTC; the page shows the user's.
+	func() {
+		defer func(l *time.Location) { time.Local = l }(time.Local)
+		time.Local = time.FixedZone("UTC+3", 3*3600)
+		utc := *m
+		utc.RedeemBy = time.Date(2100, 12, 8, 14, 0, 0, 0, time.UTC)
+		if got := matchFacts(o, &utc, time.Now())[3]; got != [2]string{"Redeem by", "2100-12-08 17:00"} {
+			t.Errorf("14:00 UTC at UTC+3: %q", got)
+		}
+	}()
+
+	for s, want := range map[libwallet.MatchState]string{
+		libwallet.MatchMatched: "Matched", libwallet.MatchYourSwap: "Your swap sent", libwallet.MatchTheirSwap: "Their swap sent",
+		libwallet.MatchTheyRedeemed: "They redeemed", libwallet.MatchYouRedeemed: "You redeemed", libwallet.MatchComplete: "Complete",
+		libwallet.MatchRedeemConfirmed: "Redeem confirmed", libwallet.MatchRefundSent: "Refund sent, waiting for confirmation",
+		libwallet.MatchRefunded: "Refunded", libwallet.MatchRevoked: "Revoked",
+		libwallet.MatchRefundNotConfirmed: "Refund not confirmed. Check your LTC wallet.",
+		libwallet.MatchSwapRefunded:       "The counterparty refunded their swap before you redeemed it.",
+	} {
+		alarm := s == libwallet.MatchRefundNotConfirmed || s == libwallet.MatchSwapRefunded
+		if got, warn := stateText(s, "LTC"); got != want || warn != alarm {
+			t.Errorf("state %v: %q, warn %v", s, got, warn)
+		}
+	}
+	for topic, want := range map[libwallet.OrderTopic]string{
+		libwallet.NoteSwapSpent:          "Your swap is already spent. Check your LTC wallet.",
+		libwallet.NoteRefundFailure:      "The refund failed. Keep Skarb running: it tries again by itself.",
+		libwallet.NoteAuditRefused:       "The counterparty's swap failed the check, so Skarb stopped the exchange.",
+		libwallet.NoteMatchRefused:       "A match was refused: it did not fit the order, or this computer's clock is wrong.",
+		libwallet.NoteRedemptionError:    "Skarb could not redeem the counterparty's swap yet. Keep Skarb running and online: it tries again by itself. After the “Redeem by” time you can lose these coins.",
+		libwallet.NoteSwapSendError:      "Your swap could not be sent. Keep Skarb running and online. If it is not sent in time, the match fails and your VARDEX account can get a strike.",
+		libwallet.NoteMatchRecoveryError: "Skarb could not check the counterparty's swap after the restart, so this swap is on hold. Left too long, it can lose coins. Restart Skarb to try again.",
+	} {
+		if got := noteText(topic, "LTC"); got != want {
+			t.Errorf("%v: %q", topic, got)
+		}
+	}
+
 	for _, lang := range []string{localizable.ENGLISH, localizable.UKRAINIAN} {
 		values.SetUserLanguage(lang)
 		seen := make(map[string]bool)
@@ -393,6 +431,34 @@ func TestMatchRows(t *testing.T) {
 		t.Errorf("a match's heading: %q", got)
 	}
 	values.SetUserLanguage(values.DefaultLanguage)
+}
+
+// TestOrderOpened: an order opened shows, in the coin of the user's swap, the
+// lines its notes give and, on the match a note names, that state.
+func TestOrderOpened(t *testing.T) {
+	past := time.Now().Add(-time.Hour)
+	refund := libwallet.TradingMatch{ID: "aaaaaaaaaa", Revoked: true, Rate: 123, Qty: 200e8, Swap: "s", Refund: "refund:1", RefundFrom: past}
+	waits := libwallet.TradingMatch{ID: "bbbbbbbbbb", Active: true, Revoked: true, Rate: 123, Qty: 200e8, Swap: "s", RefundFrom: past}
+	const unconfirmed, failed = "Refund not confirmed. Check your BTC wallet.", "The refund failed. Keep Skarb running: it tries again by itself."
+	f := &fakeMyOrders{open: []libwallet.TradingOrder{{ID: "one", Base: "VAR", Quote: "BTC", Rate: 123, Qty: 400e8, Matches: []libwallet.TradingMatch{refund, waits}}}}
+	pg := ordersPage(t, f)
+	defer pg.OnNavigatedFrom()
+	pg.refresh()
+	drawn := func() []string { ordersFrame(pg); return drawnText(pg, 900) }
+	drawn()
+	pg.rowClick("one").Click()
+	if got := drawn(); slices.Contains(got, unconfirmed) || slices.Contains(got, failed) {
+		t.Errorf("no notes: %q", got)
+	}
+	waitFor(t, "not watched", func() bool { _, w := f.noteState(); return len(w) == 1 })
+	f.mu.Lock()
+	changed := f.watching["one"]
+	f.notes = libwallet.OrderNotes{{Topic: libwallet.NoteRefundNotConfirmed, Text: "refund:1", Time: time.Now()}, {Topic: libwallet.NoteRefundFailure, Time: time.Now()}}
+	f.mu.Unlock()
+	changed()
+	if got := drawn(); !slices.Contains(got, unconfirmed) || !slices.Contains(got, failed) {
+		t.Errorf("with its notes: %q", got)
+	}
 }
 
 // TestOrdersPageDraws draws the page in each state it has.

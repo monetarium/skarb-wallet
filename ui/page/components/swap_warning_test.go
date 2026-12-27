@@ -131,6 +131,21 @@ func TestSwapWarningLocalTime(t *testing.T) {
 	}
 }
 
+// TestWhatIsOpen: a match or an order alone is enough for the warning, and only
+// a match keeps the computer awake.
+func TestWhatIsOpen(t *testing.T) {
+	match := make([]libwallet.ActiveMatch, 1)
+	for _, c := range []struct {
+		matches        []libwallet.ActiveMatch
+		orders         int
+		nothing, awake bool
+	}{{nil, 0, true, false}, {nil, 1, false, false}, {match, 0, false, true}, {match, 1, false, true}} {
+		if nothing, awake := NothingOpen(c.matches, c.orders), SwapsActive(c.matches, c.orders); nothing != c.nothing || awake != c.awake {
+			t.Errorf("%d matches, %d orders: nothing open %v, awake %v", len(c.matches), c.orders, nothing, awake)
+		}
+	}
+}
+
 // TestSwapWarnButtons: each step's keep and go-ahead buttons.
 func TestSwapWarnButtons(t *testing.T) {
 	for kind, want := range map[SwapWarning][2]string{

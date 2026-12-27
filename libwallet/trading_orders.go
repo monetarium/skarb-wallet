@@ -285,7 +285,7 @@ func (m *TradingMatch) Times(now time.Time) (redeemBy, refundFrom time.Time) {
 // waitsForRefund: the user's swap is out and can be refunded, and nothing has
 // ended the match otherwise.
 func (m *TradingMatch) waitsForRefund(now time.Time) bool {
-	return m.Swap != "" && !now.Before(m.RefundFrom) && m.Refund == "" && m.Redeem == "" && m.CounterRedeem == ""
+	return m.Swap != "" && !now.Before(m.RefundFrom) && m.Refund == "" && !m.makerRedeemed()
 }
 
 // OrderTopic is the topic of a note core stores on an order.

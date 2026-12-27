@@ -3,6 +3,7 @@ package trading
 import (
 	"errors"
 	"image"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -27,6 +28,9 @@ type fakeOrders struct {
 	wait      libwallet.WalletWait
 	most      libwallet.MostLots
 	mostAsks  int
+	mostErr   error
+	mostForm  libwallet.OrderForm   // the last question's
+	mostSide  []libwallet.BookOrder // the last question's
 	feeErr    error
 	split     bool
 	feesAsked []libwallet.NewOrder
@@ -50,11 +54,12 @@ func (f *fakeOrders) TradingWalletsReady(*libwallet.TradingMarket) (libwallet.Wa
 	return f.wait, nil
 }
 
-func (f *fakeOrders) TradingMostLots(*libwallet.TradingMarket, libwallet.OrderForm, []libwallet.BookOrder) (libwallet.MostLots, error) {
+func (f *fakeOrders) TradingMostLots(_ *libwallet.TradingMarket, o libwallet.OrderForm, side []libwallet.BookOrder) (libwallet.MostLots, error) {
 	f.omu.Lock()
 	defer f.omu.Unlock()
 	f.mostAsks++
-	return f.most, nil
+	f.mostForm, f.mostSide = o, side
+	return f.most, f.mostErr
 }
 
 func (f *fakeOrders) mostAsked() int {
@@ -210,6 +215,9 @@ func TestLimitPrefill(t *testing.T) {
 	pg.form.price.Editor.SetText("0.5")
 	want("typed", "0.5")
 	pg.pick("VAR/LTC") // its book is not there yet
+	if pg.block != nil || pg.blockRead {
+		t.Error("another market: the first one's block stands")
+	}
 	want("another market", "")
 	waitFor(t, "the other market's best bid not set", func() bool { return price() == "0.00000029" })
 
@@ -348,6 +356,238 @@ func TestOrderFees(t *testing.T) {
 	}
 }
 
+// drawnText is every text a widget draws, in the order of drawing.
+func drawnText(l interface{ Layout(C) D }, width int) []string {
+	var o op.Ops
+	l.Layout(layout.Context{Ops: &o, Source: new(input.Router).Source(), Constraints: layout.Exact(image.Pt(width, 3000))})
+	refs := reflect.ValueOf(&o).Elem().FieldByName("Internal").FieldByName("stringRefs")
+	texts := make([]string, refs.Len())
+	for i := range texts {
+		texts[i] = refs.Index(i).String()
+	}
+	return texts
+}
+
+// inOrder is whether the texts stand in drawn in this order, others between.
+func inOrder(drawn []string, texts ...string) bool {
+	for _, d := range drawn {
+		if len(texts) > 0 && d == texts[0] {
+			texts = texts[1:]
+		}
+	}
+	return len(texts) == 0
+}
+
+// TestOrderDrawn: what the form and the dialog have on the screen for each
+// kind and side, in figures, and that the dialog's order is the one placed.
+func TestOrderDrawn(t *testing.T) {
+	const fees, redeem = "0.000001", "0.00000007"
+	moves := "If the price moves before the order is matched, it may fill at a worse price, but never past the price limit, or fill in part or not at all."
+	for _, c := range []struct {
+		side, kind string
+		now        bool
+		most       string
+		figures    []string // on the form and in the dialog alike; a value is drawn before its label
+		title      string
+		price      []string
+	}{
+		{values.StrBuy, values.StrLimit, false, "Max Buy: 3 lots",
+			[]string{"0.000738 BTC", "You give", "600 VAR", "You get", fees + " BTC", "Est. swap fee", redeem + " VAR", "Est. redeem fee"},
+			"Limit buy · VAR/BTC", []string{"0.00000123 BTC", "Price"}},
+		{values.StrSell, values.StrLimit, true, "Max Sell: 3 lots",
+			[]string{"600 VAR", "You give", "0.000738 BTC", "You get", fees + " VAR", "Est. swap fee", redeem + " BTC", "Est. redeem fee"},
+			"Limit sell (immediate) · VAR/BTC", []string{"0.00000123 BTC", "Price"}},
+		{values.StrBuy, values.StrLimit, true, "Max Buy: 3 lots",
+			[]string{"0.000738 BTC", "You give", "600 VAR", "You get"},
+			"Limit buy (immediate) · VAR/BTC", []string{"0.00000123 BTC", "Price"}},
+		{values.StrBuy, values.StrOrderMarket, false, "Max Buy: 3 lots",
+			[]string{"≈ 0.000742 BTC", "at most 0.000744 BTC", "You give (estimate)", "≈ 600 VAR", "You get (estimate)", fees + " BTC", "Est. swap fee"},
+			"Market buy · VAR/BTC", []string{"0.00000124 BTC", "Price limit"}},
+		{values.StrSell, values.StrOrderMarket, false, "Max Sell: 3 lots",
+			[]string{"600 VAR", "You give", "≈ 0.00072 BTC", "at least 0.000714 BTC if filled in full", "You get (estimate)", fees + " VAR", "Est. swap fee"},
+			"Market sell · VAR/BTC", []string{"0.00000119 BTC", "Price limit"}},
+	} {
+		name := c.title
+		f := formMarkets()
+		f.most.Lots = 3 // as many as the order's
+		pg, win := formPage(t, f)
+		asks := []libwallet.BookOrder{{Rate: 123, Qty: 200e8}, {Rate: 124, Qty: 400e8}, {Rate: 900, Qty: 200e8}}
+		bids := []libwallet.BookOrder{{Rate: 122, Qty: 200e8}, {Rate: 119, Qty: 400e8}, {Rate: 1, Qty: 200e8}}
+		f.setBook(asks, bids)
+		drawnText(pg, 900) // the first draw counts as the page shown again
+		pg.form.side.SetSelectedSegment(c.side)
+		pg.form.kind.SetSelectedSegment(c.kind)
+		pg.form.immediate.Value = c.now
+		formFrame(pg)
+		if c.kind == values.StrLimit {
+			pg.form.price.Editor.SetText("0.00000123")
+		}
+		pg.form.lots.Editor.SetText("3")
+		formSettle(t, pg)
+		if drawn := drawnText(pg, 900); !inOrder(drawn, append([]string{c.most}, c.figures...)...) {
+			t.Errorf("%s, the form: no %q %q in %q", name, c.most, c.figures, drawn)
+		}
+		side := asks
+		if c.side == values.StrSell {
+			side = bids
+		}
+		f.omu.Lock()
+		if !slices.Equal(f.mostSide, side) || f.mostForm.Sell != (c.side == values.StrSell) || f.mostForm.Immediate != c.now {
+			t.Errorf("%s: the most lots asked for %+v against %v", name, f.mostForm, f.mostSide)
+		}
+		f.omu.Unlock()
+
+		pg.form.create().Click()
+		formFrame(pg)
+		if len(win.shown) != 1 {
+			t.Fatalf("%s: %d dialogs", name, len(win.shown))
+		}
+		m := win.shown[0].(*orderModal)
+		want := append(append([]string{"Confirm order", c.title}, c.price...), c.figures...)
+		drawn := drawnText(m, 900)
+		if !inOrder(drawn, want...) {
+			t.Errorf("%s, the dialog: no %q in %q", name, want, drawn)
+		}
+		if market := c.kind == values.StrOrderMarket; slices.Contains(drawn, moves) != market {
+			t.Errorf("%s: the line on price moves: %v", name, !market)
+		}
+		if o := m.terms.quote.Order; o.Now != (c.now || c.kind == values.StrOrderMarket) || o.Sell != (c.side == values.StrSell) || o.Qty != 600e8 {
+			t.Errorf("%s: places %+v", name, o)
+		}
+		m.err = "refused"
+		if !slices.Contains(drawnText(m, 900), "refused") {
+			t.Errorf("%s: the refusal is not drawn", name)
+		}
+	}
+}
+
+// TestOrderFormLines: the lines on the form that no figure shows: VARDEX's
+// limit, too few lots on offer, no match, a failure.
+func TestOrderFormLines(t *testing.T) {
+	f := formMarkets()
+	f.most = libwallet.MostLots{Lots: 3, ByVARDEX: true}
+	pg, _ := formPage(t, f)
+	book := func(r uint64) []libwallet.BookOrder { return []libwallet.BookOrder{{Rate: r, Qty: 400e8}} }
+	f.setBook(book(123), book(119))
+	pg.form.kind.SetSelectedSegment(values.StrOrderMarket)
+	pg.form.lots.Editor.SetText("3")
+	formSettle(t, pg)
+	const vardex, asks, bids = "With your bond and open orders, VARDEX allows 3 more lots now.", "Only 2 lots are on offer.", "There are bids for only 2 lots."
+	matched := values.String(values.StrNothingMatched)
+	check := func(what string, want ...string) {
+		t.Helper()
+		drawn := drawnText(pg, 900)
+		for _, line := range []string{vardex, asks, bids, matched, "no figure"} {
+			if slices.Contains(drawn, line) != slices.Contains(want, line) {
+				t.Errorf("%s: %q drawn: %v", what, line, !slices.Contains(want, line))
+			}
+		}
+	}
+	check("a market buy", vardex, asks)
+	pg.form.side.SetSelectedSegment(values.StrSell)
+	formSettle(t, pg)
+	check("a market sell", vardex, bids)
+	pg.form.ended = true
+	check("nothing matched", vardex, bids, matched)
+
+	f.omu.Lock()
+	f.mostErr = errors.New("no figure")
+	f.omu.Unlock()
+	pg.form.lots.Editor.SetText("1")
+	formSettle(t, pg)
+	check("a failure", "no figure")
+	if pg.form.most != nil {
+		t.Errorf("a failure: most lots %+v", pg.form.most)
+	}
+}
+
+// TestFormQuestions: when the form asks core, and what a field that does not
+// read or a wallet that is not ready does to it.
+func TestFormQuestions(t *testing.T) {
+	f := formMarkets()
+	pg, win := formPage(t, f)
+	book := func(r uint64) []libwallet.BookOrder { return []libwallet.BookOrder{{Rate: r, Qty: 800e8}} }
+	f.setBook(book(125), nil)
+	formSettle(t, pg)
+	asked := f.mostAsked()
+	settled := func(what string, want int) {
+		t.Helper()
+		formFrame(pg)
+		formSettle(t, pg)
+		if n := f.mostAsked() - asked; n != want {
+			t.Errorf("%s: asked %d times, want %d", what, n, want)
+		}
+		asked = f.mostAsked()
+	}
+	pg.form.price.Editor.SetText("0.00000120")
+	settled("a price typed", 1)
+	f.setBook(book(124), nil)
+	settled("the best ask moved, still over it", 0)
+	f.setBook(book(120), nil)
+	settled("the best ask moved to it", 1) // counted twice from here on
+	pg.form.price.Editor.SetText("")
+	settled("a buy with no price", 0)
+	pg.form.side.SetSelectedSegment(values.StrSell)
+	pg.form.price.Editor.SetText("")
+	settled("a sell with no price", 1)
+
+	pg.form.side.SetSelectedSegment(values.StrBuy)
+	formFrame(pg)
+	pg.form.price.Editor.SetText("x")
+	pg.form.lots.Editor.SetText("y")
+	formFrame(pg)
+	if !pg.form.price.HasError() || !pg.form.lots.HasError() {
+		t.Error("fields that do not read: no error")
+	}
+
+	// A change drops the figures at once, and so does the page's return.
+	pg.form.price.Editor.SetText("0.00000120")
+	pg.form.lots.Editor.SetText("2")
+	formSettle(t, pg)
+	pg.form.failed = "old"
+	hold := make(chan struct{})
+	f.omu.Lock()
+	f.hold = hold
+	f.omu.Unlock()
+	none := func(what string) {
+		t.Helper()
+		pg.mu.Lock()
+		defer pg.mu.Unlock()
+		if pg.form.fees != nil || pg.form.most != nil || pg.form.failed != "" {
+			t.Errorf("%s: fees %v, most %v, line %q", what, pg.form.fees, pg.form.most, pg.form.failed)
+		}
+	}
+	pg.form.lots.Editor.SetText("3")
+	formFrame(pg)
+	none("changed")
+	close(hold)
+	formSettle(t, pg)
+	pg.mu.Lock()
+	pg.form.reshown, pg.form.failed = true, "old"
+	pg.mu.Unlock()
+	f.omu.Lock()
+	f.hold = make(chan struct{})
+	f.omu.Unlock()
+	formFrame(pg)
+	none("shown again")
+	close(f.hold)
+	formSettle(t, pg)
+	pg.form.failed = "old"
+	pg.orderAnswered()
+	none("after an order")
+
+	// A wallet that is not ready: its text in the form's place, no question.
+	f.wait = libwallet.WalletWait{Coin: "BTC", State: libwallet.WalletSyncing, Percent: 40}
+	pg.readMarkets()
+	asked = f.mostAsked()
+	settled("a wallet syncing", 0)
+	pg.form.create().Click()
+	formFrame(pg)
+	if drawn := drawnText(pg, 900); !slices.Contains(drawn, "BTC wallet is syncing") || slices.Contains(drawn, "Lots") || len(win.shown) != 0 {
+		t.Errorf("a wallet syncing: %q, %d dialogs", drawn, len(win.shown))
+	}
+}
+
 // TestOrderDialogCopy: the order placed has the quantity, the rate and the
 // split the dialog showed, whatever the page has built since.
 func TestOrderDialogCopy(t *testing.T) {
@@ -394,7 +634,11 @@ func TestOrderDialogCopy(t *testing.T) {
 		t.Error("nothing matched: the line shows on a changed form")
 	}
 	first := pg.nothingMatched()
+	pg.form.ended = true // an older order's
 	last := pg.nothingMatched()
+	if pg.form.ended {
+		t.Error("nothing matched: an older order's line under a new one")
+	}
 	first()
 	if pg.form.ended {
 		t.Error("nothing matched: the line of an order before the last")
@@ -582,10 +826,12 @@ func TestOrderDialog(t *testing.T) {
 	if busy, _ := state(m); busy || m.btnConfirm.Enabled() {
 		t.Error("no password: Confirm is on")
 	}
+	typed := m.startup.Editor
 	confirm(m, "pass")
-	// Cleared on the frame, as the dialog's end is not on it.
-	if m.startup.Editor.Text() != "" {
-		t.Error("the password stays while the order is out")
+	// Cleared on the frame, as the dialog's end is not on it, and with the
+	// field, whose undo would bring it back.
+	if m.startup.Editor.Text() != "" || m.startup.Editor == typed {
+		t.Error("the password, or the field it was typed in, stays while the order is out")
 	}
 	waitFor(t, "not placed", func() bool { return placed() == 1 })
 	confirm(m, "pass")

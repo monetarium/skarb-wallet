@@ -3,11 +3,16 @@
 package libwallet
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"math"
+	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -16,12 +21,15 @@ import (
 	"decred.org/dcrdex/client/asset/mon"
 	"decred.org/dcrdex/client/core"
 	"decred.org/dcrdex/client/db"
+	"decred.org/dcrdex/client/db/bolt"
 	"decred.org/dcrdex/dex"
 	"decred.org/dcrdex/dex/calc"
 	"decred.org/dcrdex/dex/encode"
 	"decred.org/dcrdex/dex/order"
 	"golang.org/x/text/language"
 	"golang.org/x/text/message"
+
+	"github.com/monetarium/skarb-wallet/libwallet/utils"
 )
 
 const lot = 200e8 // the VAR markets' lot size
@@ -36,6 +44,8 @@ type orderCoreStub struct {
 	maxBuy      func(rate uint64) uint64
 	maxSell     uint64
 	used, limit uint32
+	limitErr    error
+	allErr      error
 	preOrder    func(*core.TradeForm) (*core.OrderEstimate, error)
 	trade       func(pw string, f *core.TradeForm) (*core.Order, error)
 	active, all []*core.Order
@@ -56,7 +66,9 @@ func (s *orderCoreStub) MaxBuy(_ string, _, _ uint32, rate uint64) (*core.MaxOrd
 func (s *orderCoreStub) MaxSell(string, uint32, uint32) (*core.MaxOrderEstimate, error) {
 	return maxOrder(s.maxSell), s.err
 }
-func (s *orderCoreStub) TradingLimits(string) (uint32, uint32, error) { return s.used, s.limit, nil }
+func (s *orderCoreStub) TradingLimits(string) (uint32, uint32, error) {
+	return s.used, s.limit, s.limitErr
+}
 func (s *orderCoreStub) PreOrder(f *core.TradeForm) (*core.OrderEstimate, error) {
 	return s.preOrder(f)
 }
@@ -68,7 +80,7 @@ func (s *orderCoreStub) ActiveOrders() (map[string][]*core.Order, map[string][]*
 }
 func (s *orderCoreStub) Orders(f *core.OrderFilter) ([]*core.Order, error) {
 	s.filter = f
-	return s.all, nil
+	return s.all, s.allErr
 }
 
 // TestOrderFormAmounts: the order each kind goes out as and what it gives and
@@ -100,6 +112,10 @@ func TestOrderFormAmounts(t *testing.T) {
 			OrderQuote{Order: ord(false, true, 124), Give: 74200, GiveMost: 74400, Get: 3 * lot}, true},
 		{"market sell", OrderForm{Sell: true, Market: true, Lots: 3}, 1, bids,
 			OrderQuote{Order: ord(true, true, 240), Give: 3 * lot, Get: 848000, GetLeast: 144000}, true},
+		{"market buy, a deeper book", OrderForm{Market: true, Lots: 3}, 1, append(asks[:2:2], BookOrder{900, 5 * lot}),
+			OrderQuote{Order: ord(false, true, 124), Give: 74200, GiveMost: 74400, Get: 3 * lot}, true},
+		{"market sell, a deeper book", OrderForm{Sell: true, Market: true, Lots: 3}, 1, append(bids[:2:2], BookOrder{1, 5 * lot}),
+			OrderQuote{Order: ord(true, true, 240), Give: 3 * lot, Get: 848000, GetLeast: 144000}, true},
 		{"market buy, 2 on offer", OrderForm{Market: true, Lots: 3}, 1, asks[1:], OrderQuote{Short: true, OnOffer: 2}, false},
 		{"market sell, bids for 2", OrderForm{Sell: true, Market: true, Lots: 3}, 1, bids[:1], OrderQuote{Short: true, OnOffer: 2}, false},
 		{"market, empty book", OrderForm{Market: true, Lots: 1}, 1, nil, OrderQuote{Short: true}, false},
@@ -107,6 +123,10 @@ func TestOrderFormAmounts(t *testing.T) {
 		{"no price", OrderForm{Lots: 3}, 1, asks, OrderQuote{}, false},
 		{"price under the step", OrderForm{Lots: 3, Price: 9}, 10, asks, OrderQuote{}, false},
 		{"too many lots to count", OrderForm{Lots: math.MaxUint64 / 2, Price: 1}, 1, asks, OrderQuote{}, false},
+		{"lots whose atoms wrap to a few", OrderForm{Lots: math.MaxUint64/uint64(lot) + 1, Price: 1}, 1, asks, OrderQuote{}, false},
+		{"lots past what a coin can have", OrderForm{Lots: 500_000_000, Price: 1}, 1, asks, OrderQuote{}, false},
+		{"more to give than a coin can have", OrderForm{Lots: 1, Price: 5e16}, 1, asks, OrderQuote{}, false},
+		{"a market's sum past it", OrderForm{Market: true, Lots: 2}, 1, []BookOrder{{4e16, lot}, {4e16, lot}}, OrderQuote{Short: true, OnOffer: 1}, false},
 		{"too large to give", OrderForm{Lots: 1000, Price: math.MaxInt64}, 1, asks, OrderQuote{}, false},
 	} {
 		m.RateStep = c.step
@@ -145,6 +165,10 @@ func TestOrderFormAmounts(t *testing.T) {
 		{"immediate under it", orderCoreStub{maxBuy: funds20, limit: 2}, OrderForm{Price: 122, Immediate: true}, asks, 4, true},
 		{"sell over the best bid", orderCoreStub{maxSell: 20, limit: 2}, OrderForm{Sell: true, Price: 2001}, bids, 8, true},
 		{"sell at it", orderCoreStub{maxSell: 20, limit: 2}, OrderForm{Sell: true, Price: 2000}, bids, 4, true},
+		{"market buy, by VARDEX", orderCoreStub{maxBuy: funds20, limit: 1}, OrderForm{Market: true}, asks, 2, true},
+		{"market sell, by VARDEX", orderCoreStub{maxSell: 20, maxBuy: func(uint64) uint64 { return 1 }, limit: 1}, OrderForm{Sell: true, Market: true}, bids, 2, true},
+		{"sell with no price yet", orderCoreStub{maxSell: 20, limit: 2}, OrderForm{Sell: true}, bids, 8, true},
+		{"the wallet and VARDEX alike", orderCoreStub{maxSell: 8, limit: 2}, OrderForm{Sell: true, Price: 2001}, bids, 8, false},
 		{"sell, the wallet has less", orderCoreStub{maxSell: 3, limit: 2}, OrderForm{Sell: true, Price: 2001}, bids, 3, false},
 	} {
 		got, err := mostLots(&c.core, "host", m, c.f, c.side)
@@ -163,6 +187,26 @@ func TestOrderFormAmounts(t *testing.T) {
 			t.Errorf("%+v: %v, want core's error", f, err)
 		}
 	}
+	if _, err := mostLots(&orderCoreStub{maxSell: 3, limitErr: failed}, "host", m, OrderForm{Sell: true, Price: 1}, asks); !errors.Is(err, failed) {
+		t.Errorf("no limit read: %v, want core's error", err)
+	}
+	asked := 0
+	if _, err := mostMarketBuy(asks, lot, func(uint64) (uint64, error) {
+		if asked++; asked > 1 {
+			return 0, failed
+		}
+		return 0, nil
+	}); !errors.Is(err, failed) {
+		t.Errorf("the second question fails: %v after %d, want core's error", err, asked)
+	}
+
+	// Core's rate for a limit buy is that of the order, on the rate step.
+	m.RateStep = 10
+	var at uint64
+	if _, err := mostLots(&orderCoreStub{maxBuy: func(r uint64) uint64 { at = r; return 1 }, limit: 2}, "host", m, OrderForm{Price: 129}, nil); err != nil || at != 120 {
+		t.Errorf("asked at %d, %v, want 120", at, err)
+	}
+	m.RateStep = 1
 }
 
 // TestLimitFirstPrice: the best price of the other side, else the last
@@ -269,7 +313,7 @@ func TestOrderFeesCore(t *testing.T) {
 		}
 		placed = f
 		return &core.Order{ID: dex.Bytes{0xab, 1}}, nil
-	}}, "host", got.Order, "pass")
+	}}, new(atomic.Bool), "host", got.Order, "pass")
 	if err != nil || id != "ab01" || !reflect.DeepEqual(placed, asked[1]) {
 		t.Errorf("placed %+v as %q (%v), estimated %+v", placed, id, err, asked[1])
 	}
@@ -279,11 +323,11 @@ func TestOrderFeesCore(t *testing.T) {
 	}
 
 	// Core would trade unchecked with no password while its wallets are open.
-	if _, err := placeOrder(&orderCoreStub{}, "host", o, ""); !errors.Is(err, ErrStartupPassphraseRequired) {
+	if _, err := placeOrder(&orderCoreStub{}, new(atomic.Bool), "host", o, ""); !errors.Is(err, ErrStartupPassphraseRequired) {
 		t.Errorf("no password: %v", err)
 	}
 	refused := errors.New("new order request with DEX server failed: timed out")
-	if _, err := placeOrder(&orderCoreStub{trade: func(string, *core.TradeForm) (*core.Order, error) { return nil, refused }}, "host", o, "pass"); !errors.Is(err, refused) {
+	if _, err := placeOrder(&orderCoreStub{trade: func(string, *core.TradeForm) (*core.Order, error) { return nil, refused }}, new(atomic.Bool), "host", o, "pass"); !errors.Is(err, refused) {
 		t.Errorf("no answer: %v, want core's own words", err)
 	}
 }
@@ -437,6 +481,10 @@ func TestOrderNotes(t *testing.T) {
 	ahead.RedeemBy = time.Now().Add(time.Hour)
 	aheadRevoked := ahead
 	aheadRevoked.Revoked = true
+	aheadNoSwap := ahead
+	aheadNoSwap.CounterSwap = ""
+	early := waits
+	early.RefundFrom = time.Now().Add(time.Hour)
 	for _, c := range []struct {
 		name  string
 		notes []OrderTopic
@@ -459,6 +507,19 @@ func TestOrderNotes(t *testing.T) {
 		{"maker's redeem failed", []OrderTopic{NoteRedemptionError}, ahead, []OrderTopic{NoteRedemptionError}},
 		{"the same, revoked", []OrderTopic{NoteRedemptionError}, aheadRevoked, []OrderTopic{NoteRedemptionError}},
 		{"not found again, in an earlier run", []OrderTopic{NoteMatchRecoveryError}, mk(false, true, true, "s", "c", "", "cr", ""), nil},
+		// The server's word alone gives a maker their redeem.
+		{"maker's refund failed, with their redeem on record", []OrderTopic{NoteRefundFailure}, mk(true, true, true, "s", "c", "", "cr", ""), []OrderTopic{NoteRefundFailure}},
+		{"swap spent, redeemed", []OrderTopic{NoteSwapSpent}, mk(true, false, false, "s", "c", "r", "", ""), nil},
+		{"swap spent by their redeem", []OrderTopic{NoteSwapSpent}, mk(false, false, false, "s", "c", "", "cr", ""), nil},
+		{"swap spent, before the refund's time", []OrderTopic{NoteSwapSpent}, early, nil},
+		{"no swap to refund", []OrderTopic{NoteRefundFailure}, mk(false, true, true, "", "c", "", "", ""), nil},
+		{"refund failed, over", []OrderTopic{NoteRefundFailure}, mk(false, false, true, "s", "c", "", "", ""), nil},
+		{"taker's redeem failed, over", []OrderTopic{NoteRedemptionError}, mk(false, false, true, "s", "c", "", "cr", ""), nil},
+		{"taker, no redeem to follow", []OrderTopic{NoteRedemptionError}, mk(false, true, false, "s", "c", "", "", ""), nil},
+		{"maker, no swap to redeem", []OrderTopic{NoteRedemptionError}, aheadNoSwap, nil},
+		{"swap not sent, over", []OrderTopic{NoteSwapSendError}, mk(true, false, false, "", "", "", "", ""), nil},
+		{"swap not sent, revoked", []OrderTopic{NoteSwapSendError}, mk(true, true, true, "", "", "", "", ""), nil},
+		{"taker before the maker's swap", []OrderTopic{NoteSwapSendError}, mk(false, true, false, "", "", "", "", ""), nil},
 		{"past the deadline", []OrderTopic{NoteRedemptionError}, mk(true, true, false, "s", "c", "", "", ""), nil},
 		{"swap not sent", []OrderTopic{NoteSwapSendError}, mk(true, true, false, "", "", "", "", ""), []OrderTopic{NoteSwapSendError}},
 		{"taker's not sent", []OrderTopic{NoteSwapSendError}, mk(false, true, false, "", "c", "", "", ""), []OrderTopic{NoteSwapSendError}},
@@ -487,6 +548,34 @@ func TestOrderNotes(t *testing.T) {
 		t.Errorf("then redeemed: %v", got)
 	}
 
+	stuck.Matches[0].Redeem = ""
+	for name, m := range map[string]TradingMatch{
+		"over":                mk(false, false, true, "s", "c", "", "cr", ""),
+		"no swap to check":    mk(false, true, true, "s", "", "", "", ""),
+		"refunded in the end": mk(false, true, true, "s", "c", "", "", refund),
+	} {
+		o := TradingOrder{Matches: []TradingMatch{m}}
+		if got := o.Lines(recovery, now); len(got) != 0 {
+			t.Errorf("not found again, %s: %v", name, got)
+		}
+	}
+	// Core lists the newest first: the last of a topic is what counts.
+	before := coreNote(t, core.TopicMatchRecoveryError, now.Add(-time.Hour), texts(id)[NoteMatchRecoveryError]...)
+	if got := stuck.Lines(append(recovery[:1:1], orderNotes([]*db.Notification{before}, id)...), now); len(got) != 1 {
+		t.Errorf("in this run and in one before: %v", got)
+	}
+
+	// Any match of the order, and the line once.
+	two := TradingOrder{Matches: []TradingMatch{mk(false, false, false, "s", "c", "r", "cr", ""), waits}}
+	failedRefund := orderNotes(noted(NoteRefundFailure), id)
+	if got := two.Lines(failedRefund, now); !slices.Equal(got, []OrderTopic{NoteRefundFailure}) {
+		t.Errorf("the second match's refund failed: %v", got)
+	}
+	two.Matches[0] = waits
+	if got := two.Lines(failedRefund, now); !slices.Equal(got, []OrderTopic{NoteRefundFailure}) {
+		t.Errorf("both matches' refunds failed: %v, want one line", got)
+	}
+
 	// On the match the note names, in place of core's "confirmed".
 	redeemed := mk(false, false, false, "s", "c", "r", "cr", "")
 	redeemed.Confirmed = true
@@ -494,6 +583,15 @@ func TestOrderNotes(t *testing.T) {
 	notes := orderNotes(noted(NoteSwapRefunded, NoteRefundNotConfirmed), id)
 	if got := redeemed.State(notes); got != MatchSwapRefunded {
 		t.Errorf("they refunded first: %d", got)
+	}
+	unnamed := mk(false, false, true, "s", "c", "", "", "")
+	unnamed.ID = other
+	if got := unnamed.State(notes); got != MatchRevoked {
+		t.Errorf("no refund, with a note on another match's: %d", got)
+	}
+	good := orderNotes([]*db.Notification{coreNote(t, core.TopicRedemptionConfirmed, now, matchID.String()[:matchTokenLen], tok(id))}, id)
+	if got := redeemed.State(good); len(good) != 1 || got != MatchRedeemConfirmed {
+		t.Errorf("a redeem confirmed, as %d notes say: %d", len(good), got)
 	}
 	refunded.ID = other
 	if got := refunded.State(notes); got != MatchRefundNotConfirmed {
@@ -587,6 +685,34 @@ func TestOrderLists(t *testing.T) {
 	if past, err = pastOrders(lone, dex.Mainnet, "host"); err != nil || len(past) != 1 || past[0].Status != OrderBooked || past[0].Cancelable() {
 		t.Errorf("booked, not run by core: %+v %v, want it with no cancel", past, err)
 	}
+	first := open[len(open)-1]
+	first.Status, first.Filled, first.Settled = 0, "", ""
+	if want := (TradingOrder{ID: "01", Base: "VAR", Quote: "BTC", Rate: 124, Qty: 2 * lot, Placed: time.UnixMilli(1000)}); !reflect.DeepEqual(first, want) {
+		t.Errorf("%+v, want %+v", first, want)
+	}
+	mixed := mkOrd(order.OrderStatusExecuted, im, 2*lot, false, true, false)
+	mixed.Sell = true
+	mixed.Matches[1].Status = order.MatchConfirmed
+	if got := tradingOrder(dex.Mainnet, mixed); !got.Sell || got.Filled != "100.0" || got.Settled != "50.0" || got.Matches[0].ID != mixed.Matches[0].MatchID.String() {
+		t.Errorf("a sell, one of its two matches settled: %+v", got)
+	}
+	twins := []*core.Order{mkOrd(order.OrderStatusBooked, st, 0, false), mkOrd(order.OrderStatusBooked, st, 0, false)}
+	twins[1].Stamp = twins[0].Stamp
+	for range 2 {
+		if got := tradingOrders(dex.Mainnet, twins, nil); got[0].ID > got[1].ID {
+			t.Errorf("two orders of one time: %q", ids(got))
+		}
+		slices.Reverse(twins)
+	}
+	failed := errors.New("db closed")
+	for name, c := range map[string]*orderCoreStub{"open": {err: failed}, "all": {allErr: failed}} {
+		if got, err := pastOrders(c, dex.Mainnet, "host"); !errors.Is(err, failed) || got != nil {
+			t.Errorf("history, the read of %s fails: %v %v", name, got, err)
+		}
+	}
+	if got, err := openOrders(&orderCoreStub{err: failed}, dex.Mainnet, "host"); !errors.Is(err, failed) || got != nil {
+		t.Errorf("open, a failed read: %v %v", got, err)
+	}
 	if f := stub.filter; f.N != 0 || !slices.Equal(f.Hosts, []string{"host"}) || len(f.Statuses) != 0 {
 		t.Errorf("history asked with %+v, want every order of the host", f)
 	}
@@ -666,11 +792,20 @@ func TestOrderEndsUnmatched(t *testing.T) {
 // TestOneOrderAtATime: while core has not returned from an order, a second is
 // refused, from whatever page it comes.
 func TestOneOrderAtATime(t *testing.T) {
-	mgr := &AssetsManager{}
-	mgr.dex.core = new(core.Core) // any use of it panics
-	mgr.dex.placing.Store(true)
-	if _, err := mgr.TradingPlaceOrder(NewOrder{}, "pass", nil); !errors.Is(err, ErrTradingOrderOut) {
-		t.Errorf("a second order: %v", err)
+	var placing atomic.Bool
+	trades := 0
+	stub := new(orderCoreStub)
+	stub.trade = func(string, *core.TradeForm) (*core.Order, error) {
+		trades++
+		if _, err := placeOrder(stub, &placing, "host", NewOrder{}, "pass"); !errors.Is(err, ErrTradingOrderOut) || !placing.Load() {
+			t.Errorf("a second order: %v, placing %v", err, placing.Load())
+		}
+		return nil, errors.New("refused")
+	}
+	for n := 1; n <= 2; n++ { // a refusal lets the next one out
+		if _, err := placeOrder(stub, &placing, "host", NewOrder{}, "pass"); err == nil || placing.Load() || trades != n {
+			t.Errorf("order %d: %v, placing %v, %d orders to core", n, err, placing.Load(), trades)
+		}
 	}
 }
 
@@ -705,5 +840,85 @@ func TestWalletsReady(t *testing.T) {
 		if got != c.want {
 			t.Errorf("%s: %+v, want %+v", c.name, got, c.want)
 		}
+	}
+}
+
+// TestOrderCalls: the calls that go to core itself. A refused order says so,
+// whatever its kind, and lets the next one out; two reads at once both find
+// core; an order's notes are found behind any number of later ones; an order
+// being placed counts as open.
+func TestOrderCalls(t *testing.T) {
+	dir := t.TempDir()
+	mgr, err := NewAssetsManager(dir, filepath.Join(dir, "logs"), utils.Simulation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(mgr.Shutdown)
+	if err := mgr.params.DB.Set(appConfigBucketName, tradingWalletKey, 1); err != nil { // trading is on
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(mgr.dexDir(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	store, err := bolt.NewDB(filepath.Join(mgr.dexDir(), "dexc.db"), dex.Disabled)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.(*bolt.BoltDB).NoSync = true // hundreds of notes, a commit each
+	id, now := dex.Bytes(encode.RandomBytes(32)).String(), time.Now()
+	save := func(n *db.Notification) {
+		if err := store.SaveNotification(n); err != nil {
+			t.Fatal(err)
+		}
+	}
+	save(coreNote(t, core.TopicRefundFailure, now.Add(-time.Hour), "1", "BTC", id))
+	for i := range penaltyNotes + 1 {
+		save(coreNote(t, core.TopicRefundFailure, now.Add(time.Duration(i)*time.Second), "1", "BTC", "another"))
+	}
+	ctx, stop := context.WithCancel(context.Background())
+	stop()
+	store.Run(ctx) // closes it
+
+	begun := time.Now().UnixMilli()
+	if _, err := mgr.startDEX(); err != nil {
+		t.Fatal(err)
+	}
+	if at := coreStarted.Load(); at < begun || at > time.Now().UnixMilli() {
+		t.Errorf("the client's start is kept as %d, not between %d and now", at, begun)
+	}
+	if notes, err := mgr.TradingOrderNotes(id); err != nil || len(notes) != 1 {
+		t.Errorf("behind %d later notes: %d found, %v", penaltyNotes+1, len(notes), err)
+	}
+	for _, now := range []bool{false, true} {
+		if got, err := mgr.TradingPlaceOrder(NewOrder{BaseID: mon.BipID, QuoteID: btc.BipID, Now: now, Qty: lot, Rate: 124}, "pass", nil); err == nil || got != "" || errors.Is(err, ErrTradingOrderOut) {
+			t.Errorf("an order core refuses, now %v: %q, %v", now, got, err)
+		}
+	}
+	if n := openOrderCount(mgr); n != 0 {
+		t.Errorf("%d open orders with none placed", n)
+	}
+	mgr.dex.placing.Store(true)
+	if n := openOrderCount(mgr); n != 1 {
+		t.Errorf("%d open orders while one is being placed", n)
+	}
+	mgr.dex.mu.RLock()
+	defer mgr.dex.mu.RUnlock()
+	if mgr.runningCore() == nil {
+		t.Error("two reads at once: the second finds no client")
+	}
+}
+
+// TestOrderRefusals: core's refusal for funds is one the pages can name.
+func TestOrderRefusals(t *testing.T) {
+	short := fmt.Errorf("funding: %w", asset.ErrInsufficientBalance)
+	stub := &orderCoreStub{
+		preOrder: func(*core.TradeForm) (*core.OrderEstimate, error) { return nil, short },
+		trade:    func(string, *core.TradeForm) (*core.Order, error) { return nil, short },
+	}
+	if _, err := orderFees(stub, "host", NewOrder{}); !errors.Is(err, ErrTradingInsufficientFunds) {
+		t.Errorf("the fees: %v", err)
+	}
+	if _, err := placeOrder(stub, new(atomic.Bool), "host", NewOrder{}, "pass"); !errors.Is(err, ErrTradingInsufficientFunds) {
+		t.Errorf("the order: %v", err)
 	}
 }

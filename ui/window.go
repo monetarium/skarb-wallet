@@ -251,8 +251,7 @@ func (win *Window) HandleEvents() {
 	// While a DEX match is active, hold off the computer's idle sleep; idle
 	// timeouts are minutes, so a check every 15 s is enough.
 	go win.load.Device.KeepAwakeWhile(win.ctx, 15*time.Second, func() bool {
-		matches, _ := win.load.AssetsManager.OpenTrades()
-		return len(matches) > 0
+		return components.SwapsActive(win.load.AssetsManager.OpenTrades())
 	})
 
 	var shuttingDown atomic.Bool
@@ -311,7 +310,7 @@ func (win *Window) HandleEvents() {
 	// or an open order it is cancelled and the warning shows instead.
 	terminateAsked := make(chan struct{}, 1)
 	onAppTerminate(func() bool {
-		if matches, orders := win.load.AssetsManager.OpenTrades(); len(matches) == 0 && orders == 0 {
+		if components.NothingOpen(win.load.AssetsManager.OpenTrades()) {
 			return true
 		}
 		select {
