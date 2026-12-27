@@ -218,6 +218,7 @@ func (asset *Asset) ComputeTxSizeEstimation(dstnAddress string, utxos []*sharedW
 	}
 
 	var sendAmount int64
+	sendAmountBig := new(big.Int) // SKA, whose Amount is 0
 	inputScriptSizes := make([]int, len(utxos))
 	// Infer the coin type from the selected UTXOs so the estimated output is
 	// built for the right coin. A SKA TxOut serializes a coin-type byte + an
@@ -227,6 +228,9 @@ func (asset *Asset) ComputeTxSizeEstimation(dstnAddress string, utxos []*sharedW
 	ct := cointype.CoinTypeVAR
 	for i, c := range utxos {
 		sendAmount += c.Amount.ToInt()
+		if atoms, ok := new(big.Int).SetString(c.SKAAmountAtoms, 10); ok {
+			sendAmountBig.Add(sendAmountBig, atoms)
+		}
 		inputScriptSizes[i] = txsizes.RedeemP2PKHSigScriptSize
 		if i == 0 {
 			ct = cointype.CoinType(c.CoinType)
@@ -238,12 +242,12 @@ func (asset *Asset) ComputeTxSizeEstimation(dstnAddress string, utxos []*sharedW
 		return -1, fmt.Errorf("calculating change script failed; %v", err)
 	}
 
-	output, err := txhelper.MakeCoinTypeTxOutput(dstnAddress, sendAmount, ct, asset.chainParams)
+	output, err := txhelper.MakeCoinTypeTxOutputBig(dstnAddress, sendAmount, sendAmountBig, ct, asset.chainParams)
 	if err != nil {
 		return -1, fmt.Errorf("calculating TxOutput failed; %v", err)
 	}
 
-	size := txsizes.EstimateSerializeSize(inputScriptSizes, []*wire.TxOut{output}, changeScript.ScriptSize())
+	size := txsizes.EstimateSerializeSizeForCoinType(ct, inputScriptSizes, []*wire.TxOut{output}, changeScript.ScriptSize())
 	return size, nil
 }
 

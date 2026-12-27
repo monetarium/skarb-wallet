@@ -381,6 +381,28 @@ func TestSendWithLabelNotSaved(t *testing.T) {
 	}
 }
 
+// TestSelectionSize: the size shown for picked coins is that of the
+// transaction which sends them, in the coin's own output format.
+func TestSelectionSize(t *testing.T) {
+	for _, c := range draftCases {
+		t.Run(c.name, func(t *testing.T) {
+			asset, _ := newSendAsset(t)
+			utxos := coins(t, asset, c.ct, c.in, c.in)
+			addrs, _ := payees(t, asset, 2)
+			c.pay[0] = c.pay[1] // in SKA as many bytes as the coins' sum
+			c.author(t, asset, utxos, addrs, 3)
+			est, err := asset.EstimateFeeAndSize()
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := asset.ComputeTxSizeEstimation(addrs[0], utxos)
+			if err != nil || got != est.EstimatedSignedSize {
+				t.Errorf("%d bytes, %v, want %d", got, err, est.EstimatedSignedSize)
+			}
+		})
+	}
+}
+
 // prepareSend is the send as the confirm dialog holds it.
 func prepareSend(t *testing.T, asset *Asset) func() (string, error) {
 	t.Helper()
