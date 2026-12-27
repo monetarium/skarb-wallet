@@ -7,7 +7,6 @@ import (
 
 	"gioui.org/font"
 	"gioui.org/layout"
-	"gioui.org/widget"
 	"gioui.org/widget/material"
 
 	"github.com/monetarium/skarb-wallet/libwallet"
@@ -65,11 +64,11 @@ func newOrderModal(l *load.Load, be placeBackend, t orderTerms, noMatch, answere
 		noMatch:    noMatch,
 		answered:   answered,
 		wait:       answerWait,
+		startup:    startupField(l.Theme),
 		btnCancel:  l.Theme.OutlineButton(values.String(values.StrCancel)),
 		btnConfirm: sideButton(l.Theme, t.form.Sell, values.StrConfirm),
 		loader:     material.Loader(l.Theme.Base),
 	}
-	m.clearStartup()
 	m.btnCancel.Margin = layout.Inset{Right: values.MarginPadding8}
 	return m
 }
@@ -80,11 +79,8 @@ func (m *orderModal) OnResume() {}
 // placed, and an editor shares its text shaper with the frame.
 func (m *orderModal) OnDismiss() {}
 
-// clearStartup makes the password's field anew: an emptied one gives the text
-// back on an undo.
 func (m *orderModal) clearStartup() {
-	m.startup = m.Theme.EditorPassword(new(widget.Editor), values.String(values.StrStartupPassword))
-	m.startup.Editor.SingleLine = true
+	emptyStartup(m.Theme, &m.startup)
 	m.lastStartup = ""
 }
 

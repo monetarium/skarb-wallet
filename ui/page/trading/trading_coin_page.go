@@ -147,11 +147,11 @@ func newCoinPage(l *load.Load, be coinBackend, symbol, tab string) *CoinPage {
 		nextPage:         l.Theme.NewClickable(true),
 		address:          l.Theme.Editor(new(widget.Editor), values.String(values.StrDestAddr)),
 		amount:           l.Theme.Editor(new(widget.Editor), values.String(values.StrAmount)),
-		startup:          l.Theme.EditorPassword(new(widget.Editor), values.String(values.StrStartupPassword)),
+		startup:          startupField(l.Theme),
 		max:              l.Theme.OutlineButton(values.String(values.StrMax)),
 		send:             l.Theme.Button(values.String(values.StrSend)),
 	}
-	pg.address.Editor.SingleLine, pg.amount.Editor.SingleLine, pg.startup.Editor.SingleLine = true, true, true
+	pg.address.Editor.SingleLine, pg.amount.Editor.SingleLine = true, true
 	pg.SelectTab(tab)
 	return pg
 }
@@ -172,7 +172,7 @@ func (pg *CoinPage) SelectTab(tab string) {
 	pg.tab = tab
 	pg.pages = []string{""}
 	pg.mu.Unlock()
-	pg.startup.Editor.SetText("") // only the Send tab keeps it
+	emptyStartup(pg.Theme, &pg.startup) // only the Send tab keeps it
 	pg.refreshSoon()
 }
 
@@ -185,7 +185,7 @@ func (pg *CoinPage) startReads() { pg.start(pg.refresh) }
 
 // OnNavigatedFrom stops the reads and drops the startup password.
 func (pg *CoinPage) OnNavigatedFrom() {
-	pg.startup.Editor.SetText("")
+	emptyStartup(pg.Theme, &pg.startup)
 	pg.lastStartup = ""
 	pg.stop()
 }
@@ -308,7 +308,7 @@ func (pg *CoinPage) handleSend(gtx C) {
 		pg.amount.Editor.SetText("")
 	}
 	if clear || clearStartup {
-		pg.startup.Editor.SetText("")
+		emptyStartup(pg.Theme, &pg.startup)
 	}
 	if pg.max.Clicked(gtx) && w != nil {
 		pg.amount.Editor.SetText(strings.TrimSuffix(coinAmount(w.Available, pg.symbol), " "+pg.symbol))

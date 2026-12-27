@@ -86,7 +86,7 @@ func newBondPage(l *load.Load, be bondBackend, receive func(coin string)) *BondP
 		list:             &widget.List{List: layout.List{Axis: layout.Vertical}},
 		receive:          receive,
 		running:          be.TradingRunning(),
-		startup:          l.Theme.EditorPassword(new(widget.Editor), values.String(values.StrStartupPassword)),
+		startup:          startupField(l.Theme),
 		post:             l.Theme.Button(values.String(values.StrPostTheBond)),
 		extra:            l.Theme.Button(values.String(values.StrExtraBond)),
 		extraOff:         l.Theme.OutlineButton(values.String(values.StrSetToZero)),
@@ -97,7 +97,6 @@ func newBondPage(l *load.Load, be bondBackend, receive func(coin string)) *BondP
 		shortReceive:     l.Theme.NewClickable(true),
 		coins:            make(map[string]*cryptomaterial.Clickable),
 	}
-	pg.startup.Editor.SingleLine = true
 	return pg
 }
 
@@ -106,7 +105,7 @@ func (pg *BondPage) OnNavigatedTo() { pg.start(pg.refresh) }
 
 // OnNavigatedFrom stops the reads and drops the startup password.
 func (pg *BondPage) OnNavigatedFrom() {
-	pg.startup.Editor.SetText("")
+	emptyStartup(pg.Theme, &pg.startup)
 	pg.lastStartup = ""
 	pg.stop()
 }
@@ -348,7 +347,7 @@ func (pg *BondPage) HandleUserInteractions(gtx C) {
 	}
 	if pg.post.Clicked(gtx) && pg.post.Enabled() {
 		pg.postBond(st, sel, pg.startup.Editor.Text())
-		pg.startup.Editor.SetText("")
+		emptyStartup(pg.Theme, &pg.startup)
 	}
 	pg.updateRenewal.SetEnabled(!locked)
 	if pg.updateRenewal.Clicked(gtx) && !locked && !stale {
