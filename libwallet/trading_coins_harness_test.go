@@ -4,7 +4,9 @@ package libwallet
 
 import (
 	"errors"
+	"math"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -18,7 +20,7 @@ import (
 // TestCoinPageSend, for BTC and LTC (screens.md step 3): a deposit to a new
 // Receive address shows in Info and in Transactions, and one to the address
 // Info shows arrives too; a send of all of it,
-// the fee taken from the amount, leaves no balance and lifts the reset's
+// the fee taken from the amount at the rate it is given, leaves no balance and lifts the reset's
 // refusal for that coin's balance. A send with no startup passphrase, or a
 // wrong one, is refused.
 func TestCoinPageSend(t *testing.T) {
@@ -74,9 +76,12 @@ func TestCoinPageSend(t *testing.T) {
 		}
 
 		dest := strings.TrimSpace(nativeCtl(t, chain, "alpha", "getnewaddress"))
-		fee, valid, err := h.mgr.TradingCoinSendFee(coin, dest, w.Available, true)
-		if err != nil || !valid || fee == 0 || fee >= deposit {
-			t.Fatalf("%s: fee of all of it %d, valid %v, %v", coin, fee, valid, err)
+		fee, rate, err := h.mgr.TradingCoinSendFee(coin, dest, w.Available, true)
+		if err != nil || fee == 0 || fee >= deposit || rate == 0 {
+			t.Fatalf("%s: fee of all of it %d at rate %d, %v", coin, fee, rate, err)
+		}
+		if _, _, err := h.mgr.TradingCoinSendFee(coin, "not an address", w.Available, true); err == nil || err.Error() != utils.ErrInvalidAddress {
+			t.Errorf("%s: fee of a send to a bad address: %v, want it invalid", coin, err)
 		}
 		// An amount the fee takes all of, or a dust one, is refused: core
 		// would send an output below zero, or dust.
@@ -87,24 +92,31 @@ func TestCoinPageSend(t *testing.T) {
 			atoms    uint64
 			subtract bool
 		}{{fee, true}, {100, false}} {
-			if _, err := h.mgr.TradingCoinSend(coin, dest, c.atoms, c.subtract, hStartup); !errors.Is(err, ErrTradingAmountTooSmall) {
+			if _, err := h.mgr.TradingCoinSend(coin, dest, c.atoms, c.subtract, rate, hStartup); !errors.Is(err, ErrTradingAmountTooSmall) {
 				t.Errorf("%s: send of %d, subtract %v: %v, want too small", coin, c.atoms, c.subtract, err)
 			}
 		}
-		if _, err := h.mgr.TradingCoinSend(coin, "not an address", w.Available, true, hStartup); err == nil || err.Error() != utils.ErrInvalidAddress {
+		if _, err := h.mgr.TradingCoinSend(coin, "not an address", w.Available, true, rate, hStartup); err == nil || err.Error() != utils.ErrInvalidAddress {
 			t.Errorf("%s: send to a bad address: %v, want it invalid", coin, err)
 		}
-		if _, err := h.mgr.TradingCoinSend(coin, dest, w.Available, true, ""); !errors.Is(err, ErrStartupPassphraseRequired) {
+		if _, err := h.mgr.TradingCoinSend(coin, dest, w.Available, true, rate, ""); !errors.Is(err, ErrStartupPassphraseRequired) {
 			t.Errorf("%s: send with no startup passphrase: %v, want refused", coin, err)
 		}
-		if _, err := h.mgr.TradingCoinSend(coin, dest, w.Available, true, "wrong"); err == nil {
+		if _, err := h.mgr.TradingCoinSend(coin, dest, w.Available, true, rate, "wrong"); err == nil {
 			t.Errorf("%s: send with a wrong startup passphrase passed", coin)
 		}
-		txid, err := h.mgr.TradingCoinSend(coin, dest, w.Available, true, hStartup)
+		// At a rate the estimate did not give, as if the wallet's had moved
+		// since: the send pays the one it is given.
+		all := w.Available
+		txid, err := h.mgr.TradingCoinSend(coin, dest, all, true, 3*rate, hStartup)
 		if err != nil || txid == "" {
 			t.Fatalf("%s: send of all of it: %q, %v", coin, txid, err)
 		}
 		nativeCtl(t, chain, "mine-alpha", "1")
+		got, err := strconv.ParseFloat(strings.TrimSpace(nativeCtl(t, chain, "alpha", "getreceivedbyaddress", dest)), 64)
+		if want := all - 3*fee; err != nil || uint64(math.Round(got*1e8)) != want {
+			t.Errorf("%s: send of %d at 3 times the rate of a fee of %d: the recipient got %v, %v; want %d", coin, all, fee, got, err, want)
+		}
 		waitFor(t, coin+" empty after the send, synced", time.Minute, func() bool {
 			w, err = h.mgr.TradingCoinWallet(coin)
 			return err == nil && w.Total() == 0 && w.Synced

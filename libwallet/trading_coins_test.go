@@ -37,7 +37,7 @@ func TestTradingCoinsNoCore(t *testing.T) {
 	if err := try(func() error { _, err := mgr.TradingCoinWallet("BTC"); return err }); !errors.Is(err, ErrTradingNotRunning) {
 		t.Errorf("no core: wallet read %v, want not running", err)
 	}
-	if err := try(func() error { _, err := mgr.TradingCoinSend("BTC", "addr", 1, false, "pass"); return err }); !errors.Is(err, ErrTradingNotRunning) {
+	if err := try(func() error { _, err := mgr.TradingCoinSend("BTC", "addr", 1, false, 1, "pass"); return err }); !errors.Is(err, ErrTradingNotRunning) {
 		t.Errorf("no core: send %v, want not running", err)
 	}
 	if err := try(func() error { _, err := mgr.TradingCoinWallet("VAR"); return err }); !errors.Is(err, ErrTradingNotAvailable) {
@@ -112,30 +112,6 @@ func TestCoinWalletTotal(t *testing.T) {
 	}
 }
 
-// TestSendRefusal: core's BTC and LTC wallets would send, with the fee taken
-// from the amount, an output below zero when the fee is as large as the
-// amount; the send is refused then, and on the estimate's dust refusal.
-func TestSendRefusal(t *testing.T) {
-	other := errors.New("insufficient funds")
-	for _, c := range []struct {
-		name         string
-		atoms, fee   uint64
-		subtract     bool
-		estErr, want error
-	}{
-		{"fee below the amount", 1000, 999, true, nil, nil},
-		{"fee as large as the amount", 1000, 1000, true, nil, ErrTradingAmountTooSmall},
-		{"fee above the amount", 500, 2000, true, nil, ErrTradingAmountTooSmall},
-		{"fee on top", 500, 2000, false, nil, nil},
-		{"dust", 100, 0, false, errors.New("output value is dust"), ErrTradingAmountTooSmall},
-		{"another estimate error", 100, 0, false, other, other},
-	} {
-		if got := sendRefusal(c.atoms, c.fee, c.subtract, c.estErr); !errors.Is(got, c.want) || (c.want == nil) != (got == nil) {
-			t.Errorf("%s: %v, want %v", c.name, got, c.want)
-		}
-	}
-}
-
 // TestCoreRefusal: core's refusals of an amount too small to send, from the
 // estimate or from Send (dust after the fee, or a fee that takes it all),
 // read as ErrTradingAmountTooSmall; any other error passes through.
@@ -152,6 +128,7 @@ func TestCoreRefusal(t *testing.T) {
 		{errors.New("output value is dust"), ErrTradingAmountTooSmall},
 		{errors.New("output value 300 is dust"), ErrTradingAmountTooSmall},
 		{errors.New("fees of 500 leave nothing of 400 to send"), ErrTradingAmountTooSmall},
+		{asset.ErrInsufficientBalance, ErrTradingInsufficientFunds},
 		{other, other},
 		{dustPath, dustPath},
 		{peerReject, peerReject},
