@@ -313,7 +313,7 @@ func (pg *CoinPage) handleSend(gtx C) {
 		pg.address.SetError("")
 		addrErr, amountErr = "", "" // of the form before the change
 		pg.estimateFee(addr, false)
-	} else if !feeWait && !younger(pg.feeAsked, feeAge) { // core can take a minute to answer
+	} else if !sending && !feeWait && !younger(pg.feeAsked, feeAge) { // core can take a minute to answer
 		pg.estimateFee(addr, true)
 	}
 	if startup := pg.startup.Editor.Text(); startup != pg.lastStartup {

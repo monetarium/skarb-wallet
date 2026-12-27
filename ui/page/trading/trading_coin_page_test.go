@@ -514,6 +514,31 @@ func TestCoinPageDrawnFee(t *testing.T) {
 	}
 }
 
+// TestCoinPageNoRefreshSending: a fee that turns a minute old during a send is
+// asked for again only after it: the coins the send took would read as funds
+// short.
+func TestCoinPageNoRefreshSending(t *testing.T) {
+	f := &fakeCoins{running: true, sendErr: errors.New("refused"), sendGate: make(chan struct{})}
+	pg := testPage(t, f, values.StrSend)
+	pg.address.Editor.SetText("addr")
+	pg.amount.Editor.SetText("0.01")
+	pg.startup.Editor.SetText("pass")
+	frame(pg)
+	waitFor(t, "no fee shown", func() bool { return feeLine(pg) != "" })
+	pg.send.Click()
+	frame(pg)
+	waitFor(t, "nothing sent", func() bool { return len(f.sent()) == 1 })
+	pg.feeAsked = time.Now().Add(-feeAge)
+	frame(pg)
+	time.Sleep(50 * time.Millisecond) // an estimate runs off the frame
+	if n := f.askCount(); n != 1 {
+		t.Errorf("a fee a minute old during a send: asked for %d times, want 1", n)
+	}
+	close(f.sendGate)
+	settle(t, pg)
+	waitFor(t, "after the send: not asked for again", func() bool { return f.askCount() == 2 })
+}
+
 // TestCoinPageRefreshClearsErr: funds short, then a deposit: the refreshed fee
 // takes the error under the amount away.
 func TestCoinPageRefreshClearsErr(t *testing.T) {
