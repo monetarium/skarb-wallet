@@ -16,6 +16,7 @@ import (
 	"decred.org/dcrdex/client/asset/mon"
 	"decred.org/dcrdex/client/core"
 	"decred.org/dcrdex/client/db"
+	"decred.org/dcrdex/dex"
 	"decred.org/dcrdex/server/account"
 	"github.com/asdine/storm"
 
@@ -221,12 +222,13 @@ func TestDiscoverWaitsForRecord(t *testing.T) {
 // of the seed, gets none, as discovery leaves the bond asset BTC's.
 func TestRenewalOn(t *testing.T) {
 	r := &renewals{bonds: []*db.Bond{{AssetID: ltc.BipID, LockTime: 100}}}
-	renewalOn(r, r.bonds, "host")
-	if len(r.forms) != 1 || *r.forms[0].BondAssetID != ltc.BipID || *r.forms[0].TargetTier != 1 || r.forms[0].Host != "host" {
-		t.Errorf("renewal for an LTC bond: %+v", r.forms)
+	renewalOn(r, foundAccount(r.bonds), "host")
+	if len(r.forms) != 1 || *r.forms[0].BondAssetID != ltc.BipID || *r.forms[0].TargetTier != 1 || r.forms[0].Host != "host" ||
+		r.forms[0].MaxBondedAmt != nil {
+		t.Errorf("renewal for an LTC bond, the server's config without LTC: %+v", r.forms)
 	}
 	r = &renewals{bonds: []*db.Bond{{AssetID: mon.BipID, LockTime: 100}, {AssetID: account.PrepaidBondID, LockTime: 200}}}
-	renewalOn(r, r.bonds, "host")
+	renewalOn(r, foundAccount(r.bonds), "host")
 	if len(r.forms) != 1 || *r.forms[0].BondAssetID != mon.BipID || *r.forms[0].TargetTier != 1 {
 		t.Errorf("renewal for a VAR bond and a later prepaid one: %+v", r.forms)
 	}
@@ -235,9 +237,47 @@ func TestRenewalOn(t *testing.T) {
 		"keyless only": {{AssetID: ltc.BipID, LockTime: 100, KeyIndex: math.MaxUint32}},
 	} {
 		r := &renewals{bonds: bonds}
-		renewalOn(r, r.bonds, "host")
+		renewalOn(r, foundAccount(r.bonds), "host")
 		if len(r.forms) != 0 {
 			t.Errorf("%s: renewal turned on: tier %d in %d", what, *r.forms[0].TargetTier, *r.forms[0].BondAssetID)
+		}
+	}
+}
+
+// foundAccount is core's view of an account discovery found with these bonds.
+func foundAccount(bonds []*db.Bond) *core.Exchange {
+	return &core.Exchange{Auth: core.ExchangeAuth{LiveBonds: bonds}}
+}
+
+// TestRenewalOnCap: renewal goes on with the Bond page's limit: 4 bonds at the
+// server's amount, or, with a bond from before the server lowered it, what
+// that one holds and one more. An amount the Bond page does not offer, or a
+// coin the server gives another ID, sends no limit.
+func TestRenewalOnCap(t *testing.T) {
+	for _, c := range []struct {
+		name      string
+		id        uint32
+		amt, held uint64
+		penalties uint16
+		want      uint64 // 0 for no limit sent
+	}{
+		{"the server's amount", ltc.BipID, 2e8, 2e8, 0, 8e8},
+		{"lowered since", ltc.BipID, 2e8, 10e8, 0, 12e8},
+		{"lowered since, a penalty covered", ltc.BipID, 2e8, 22e8, 1, 26e8},
+		{"no amount", ltc.BipID, 0, 2e8, 0, 0},
+		{"an amount past any bond", ltc.BipID, maxBondAtoms + 1, 2e8, 0, 0},
+		{"another coin's ID", mon.BipID, 2e8, 2e8, 0, 0},
+	} {
+		r := &renewals{}
+		x := foundAccount([]*db.Bond{{AssetID: ltc.BipID, LockTime: 100, Amount: c.held, Strength: 1}})
+		x.Auth.PenaltyComps = c.penalties
+		x.BondAssets = map[string]*core.BondAsset{dex.BipIDSymbol(ltc.BipID): {ID: c.id, Amt: c.amt}}
+		renewalOn(r, x, "host")
+		if len(r.forms) != 1 {
+			t.Fatalf("%s: renewal set %d times, want once", c.name, len(r.forms))
+		}
+		if got := r.forms[0].MaxBondedAmt; (got == nil) != (c.want == 0) || got != nil && *got != c.want {
+			t.Errorf("%s: limit %v, want %d", c.name, got, c.want)
 		}
 	}
 }
