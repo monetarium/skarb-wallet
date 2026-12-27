@@ -408,6 +408,71 @@ func TestOrderDialogCopy(t *testing.T) {
 	}
 }
 
+// TestFiguresAfterOrder: once core returns from an order, placed or refused,
+// Create Order opens nothing until the most lots and the fees are read again,
+// and an answer to a question asked before the order does not count.
+func TestFiguresAfterOrder(t *testing.T) {
+	for _, refusal := range []error{nil, errors.New("order exceeds the limit")} {
+		f := formMarkets()
+		pg, win := formPage(t, f)
+		create := func() int {
+			pg.form.create().Click()
+			formFrame(pg)
+			return len(win.shown)
+		}
+		pg.form.lots.Editor.SetText("3")
+		formSettle(t, pg)
+		if create() != 1 {
+			t.Fatal("no dialog")
+		}
+		// A question put before the order, still out when it is placed.
+		before, after := make(chan struct{}), make(chan struct{})
+		f.omu.Lock()
+		f.hold = before
+		f.omu.Unlock()
+		n := f.asks()
+		pg.mu.Lock()
+		pg.form.askedAt = time.Now().Add(-feeAge - time.Second)
+		pg.mu.Unlock()
+		waitFor(t, "no question before the order", func() bool { formFrame(pg); return f.asks() == n+1 })
+
+		f.omu.Lock()
+		f.hold, f.placing = after, func() error { return refusal }
+		f.omu.Unlock()
+		m := win.shown[0].(*orderModal)
+		m.OnAttachedToNavigator(win)
+		m.startup.Editor.SetText("pass")
+		m.Handle(layout.Context{Ops: new(op.Ops)})
+		m.btnConfirm.Click()
+		m.Handle(layout.Context{Ops: new(op.Ops)})
+		waitFor(t, "no answer to the order", func() bool { m.mu.Lock(); defer m.mu.Unlock(); return !m.busy })
+
+		if create() != 1 {
+			t.Errorf("refusal %v: a dialog on the figures of before the order", refusal)
+		}
+		waitFor(t, "no question after the order", func() bool { formFrame(pg); return f.asks() == n+2 })
+		close(before)
+		time.Sleep(20 * time.Millisecond) // for the old answer, which nothing marks
+		if swap, _ := pg.feesShown(); swap != 0 || create() != 1 {
+			t.Errorf("refusal %v: the answer from before the order counts: fee %d", refusal, swap)
+		}
+		f.omu.Lock()
+		f.most.Lots = 2 // the order took the rest
+		f.omu.Unlock()
+		pg.orderAnswered()
+		close(after)
+		formSettle(t, pg)
+		if create() != 1 || pg.form.create().Enabled() {
+			t.Errorf("refusal %v: 3 lots of the 2 left: a dialog, or the button on", refusal)
+		}
+		// The form is still the order's, so its end still shows.
+		f.noMatch()
+		if !pg.form.ended {
+			t.Errorf("refusal %v: nothing matched: no line", refusal)
+		}
+	}
+}
+
 // TestOrderDialog: Confirm needs a password and sends once; the dialog is
 // locked until the answer, or until an answer is long overdue; a refusal shows
 // in it, in core's words.
@@ -419,7 +484,7 @@ func TestOrderDialog(t *testing.T) {
 	f.placing = func() error { return <-answer }
 	open := func() (*orderModal, *modalWindow) {
 		win := new(modalWindow)
-		m := newOrderModal(pg.Load, f, terms, nil)
+		m := newOrderModal(pg.Load, f, terms, nil, func() {})
 		m.OnAttachedToNavigator(win)
 		return m, win
 	}
@@ -631,7 +696,8 @@ func TestFormBlock(t *testing.T) {
 		{"an expired bond only", libwallet.BondStatus{Account: true, Expired: live}, nil, 0, "Post a bond to trade", "", true},
 		{"bond pending", libwallet.BondStatus{Account: true, Pending: pending}, nil, libwallet.WalletSyncing, "Bond waiting for confirmations", "1 of 6", false},
 		{"pending, but in tier", libwallet.BondStatus{Account: true, EffectiveTier: 1, Live: live, Pending: pending}, nil, 0, "", "", false},
-		{"penalties and a pending bond", libwallet.BondStatus{Account: true, Penalties: 1, Live: live, Pending: pending}, nil, 0, "VARDEX account suspended", "An extra bond for each penalty lets you trade again.", true},
+		{"penalties and a pending bond", libwallet.BondStatus{Account: true, Penalties: 1, Live: live, Pending: pending}, nil, 0, "Bond waiting for confirmations", "1 of 6", false},
+		{"penalties", libwallet.BondStatus{Account: true, Penalties: 1, Live: live}, nil, libwallet.WalletSyncing, "VARDEX account suspended", "An extra bond for each penalty lets you trade again.", true},
 		{"a login not accepted", libwallet.BondStatus{Account: true, Live: live}, nil, 0, "", "", false}, // 0 lots allowed
 		{"syncing", libwallet.BondStatus{Account: true, EffectiveTier: 1, Live: live}, nil, libwallet.WalletSyncing, "LTC wallet is syncing", "42%", false},
 		{"sync off", libwallet.BondStatus{Account: true, EffectiveTier: 1, Live: live}, nil, libwallet.WalletSyncOff, "Swaps do not progress while sync is off.", "", false},

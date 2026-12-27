@@ -6,6 +6,7 @@ import (
 	"math/bits"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -219,11 +220,13 @@ type TradingOrder struct {
 	Filled, Settled string // percent, as core has them
 	Status          OrderStatus
 	Settling        bool // a match is active
+	Past            bool // core does not run it, whatever its status
 	Matches         []TradingMatch
 }
 
-// Cancelable: only a booked order with no cancel under way.
-func (o *TradingOrder) Cancelable() bool { return o.Status == OrderBooked }
+// Cancelable: only a booked order with no cancel under way. A past one still
+// on record as booked is of a wallet core did not open: core refuses its cancel.
+func (o *TradingOrder) Cancelable() bool { return o.Status == OrderBooked && !o.Past }
 
 // TradingMatch is a match of an order. The last five are transactions, empty
 // until sent.
@@ -366,8 +369,8 @@ func (m *TradingMatch) State(notes OrderNotes) MatchState {
 	return MatchYourSwap
 }
 
-// started is when this run of Skarb began.
-var started = time.Now()
+// coreStarted is when the DEX client last started, in ms.
+var coreStarted atomic.Int64
 
 // Lines are the topics to show on the order, each while it applies. Core's
 // notes name no match, so one can stand for another match of the order.
@@ -377,9 +380,9 @@ func (o *TradingOrder) Lines(notes OrderNotes, now time.Time) (lines []OrderTopi
 		applies func(m *TradingMatch) bool // on any match
 	}{
 		// Core does not redeem or swap for the match until the next start, whose
-		// check may pass: only this run's note counts.
+		// check may pass: only a note since its last start counts.
 		{NoteMatchRecoveryError, func(m *TradingMatch) bool {
-			return m.Active && m.CounterSwap != "" && m.Redeem == "" && m.Refund == "" && notes.last(NoteMatchRecoveryError).After(started)
+			return m.Active && m.CounterSwap != "" && m.Redeem == "" && m.Refund == "" && notes.last(NoteMatchRecoveryError).UnixMilli() >= coreStarted.Load()
 		}},
 		{NoteRedemptionError, func(m *TradingMatch) bool {
 			if !m.Active || m.Redeem != "" {

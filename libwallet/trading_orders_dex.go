@@ -230,7 +230,11 @@ func pastOrders(c orderCore, net dex.Network, host string) ([]TradingOrder, erro
 	if err != nil {
 		return nil, err
 	}
-	return tradingOrders(net, all, open), nil
+	past := tradingOrders(net, all, open)
+	for i := range past {
+		past[i].Past = true
+	}
+	return past, nil
 }
 
 // tradingOrders maps core's orders, but for those in without, newest first.

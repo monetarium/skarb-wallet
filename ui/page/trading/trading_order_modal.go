@@ -33,10 +33,11 @@ type orderModal struct {
 	*load.Load
 	*cryptomaterial.Modal
 
-	be      placeBackend
-	terms   orderTerms
-	noMatch func()
-	wait    time.Duration
+	be       placeBackend
+	terms    orderTerms
+	noMatch  func()
+	answered func() // runs off the frame once core returns from the order
+	wait     time.Duration
 
 	startup               cryptomaterial.Editor
 	lastStartup           string
@@ -55,13 +56,14 @@ type orderModal struct {
 	startupErr string
 }
 
-func newOrderModal(l *load.Load, be placeBackend, t orderTerms, noMatch func()) *orderModal {
+func newOrderModal(l *load.Load, be placeBackend, t orderTerms, noMatch, answered func()) *orderModal {
 	m := &orderModal{
 		Load:       l,
 		Modal:      l.Theme.ModalFloatTitle("trading_order_modal", l.IsMobileView(), nil),
 		be:         be,
 		terms:      t,
 		noMatch:    noMatch,
+		answered:   answered,
 		wait:       answerWait,
 		startup:    l.Theme.EditorPassword(new(widget.Editor), values.String(values.StrStartupPassword)),
 		btnCancel:  l.Theme.OutlineButton(values.String(values.StrCancel)),
@@ -138,6 +140,7 @@ func (m *orderModal) place(pass string) {
 		err := m.be.VerifyStartupPassphrase(pass)
 		if err == nil {
 			_, err = m.be.TradingPlaceOrder(m.terms.quote.Order, pass, m.noMatch)
+			m.answered()
 		}
 		switch {
 		case err == nil:

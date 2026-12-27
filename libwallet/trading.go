@@ -128,6 +128,8 @@ type dexState struct {
 
 	// open is the last read of the open trades, for when core is busy.
 	open atomic.Pointer[openTrades]
+	// oldPenalty is the last search of all of core's notes for a penalty.
+	oldPenalty atomic.Pointer[oldPenalty]
 
 	mu     sync.RWMutex
 	core   *core.Core
@@ -1019,6 +1021,7 @@ func (mgr *AssetsManager) startDEX() (*core.Core, error) {
 	if err := os.MkdirAll(mgr.dexDir(), 0o700); err != nil {
 		return nil, err
 	}
+	coreStarted.Store(time.Now().UnixMilli())
 	c, err := core.New(&core.Config{
 		DBPath:        filepath.Join(mgr.dexDir(), "dexc.db"),
 		Net:           dexNets[mgr.NetType()],

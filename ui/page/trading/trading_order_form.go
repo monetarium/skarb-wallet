@@ -157,7 +157,7 @@ func (pg *MarketsPage) handleForm(gtx C) {
 		return
 	}
 	if t := pg.followForm(f.create().Clicked(gtx) && f.create().Enabled()); t != nil {
-		pg.ParentWindow().ShowModal(newOrderModal(pg.Load, pg.be, *t, pg.nothingMatched()))
+		pg.ParentWindow().ShowModal(newOrderModal(pg.Load, pg.be, *t, pg.nothingMatched(), pg.orderAnswered))
 	}
 }
 
@@ -298,6 +298,21 @@ func (pg *MarketsPage) nothingMatched() func() {
 	}
 }
 
+// orderAnswered drops the form's figures once core returns from an order,
+// placed or refused: either way it can have changed the wallet's coins, and a
+// placed one takes from the server's limit. The next frame asks for them again,
+// and until then no dialog opens. The answer to a question asked before is
+// dropped with them.
+func (pg *MarketsPage) orderAnswered() {
+	pg.mu.Lock()
+	f := pg.form
+	f.most, f.fees, f.failed = nil, nil, ""
+	f.question++
+	f.asking, f.askedFor = false, ""
+	pg.mu.Unlock()
+	pg.reload()
+}
+
 // giveUSD is the USD value of what the order gives: of the quote coin on
 // either side, as the VAR a sell gives is worth it at the order's price.
 func (pg *MarketsPage) giveUSD(o libwallet.OrderForm, q libwallet.OrderQuote) string {
@@ -347,7 +362,7 @@ func (pg *MarketsPage) readBlock(m *libwallet.TradingMarket, marketErr error) *f
 
 // blockOf is the first that applies, nil with none.
 func blockOf(st *libwallet.BondStatus, marketErr error, wait libwallet.WalletWait) *formBlock {
-	noTier := st.EffectiveTier < 1 && st.Penalties == 0
+	noTier := st.EffectiveTier < 1
 	switch {
 	case st.Disabled:
 		return &formBlock{title: values.String(values.StrVARDEXAccountDisabled), bond: true}

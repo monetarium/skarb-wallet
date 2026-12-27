@@ -31,7 +31,7 @@ type openTrades struct {
 // last read's answer, and one order where that had none: core is busy with it.
 func (mgr *AssetsManager) OpenTrades() (matches []ActiveMatch, orders int) {
 	c := mgr.runningCore()
-	if c == nil {
+	if c == nil || mgr.TradingWalletID() < 0 { // a reset check with trading off keeps a client
 		return nil, 0
 	}
 	return mgr.dex.openTradesWithin(openTradesWait, func() openTrades { return mgr.readOpenTrades(c) })

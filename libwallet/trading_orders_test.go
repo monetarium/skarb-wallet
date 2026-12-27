@@ -375,6 +375,7 @@ func TestOrderNotes(t *testing.T) {
 		return TradingMatch{ID: matchID.String(), Maker: maker, Active: active, Revoked: revoked, Swap: swap, CounterSwap: counter,
 			Redeem: redeem, CounterRedeem: counterRedeem, Refund: refundCoin, RedeemBy: at.Add(20 * time.Hour), RefundFrom: at.Add(8 * time.Hour)}
 	}
+	coreStarted.Store(time.Now().UnixMilli())
 	waits := mk(false, true, true, "s", "c", "", "", "")
 	ahead := mk(true, true, false, "s", "c", "", "", "")
 	ahead.RedeemBy = time.Now().Add(time.Hour)
@@ -419,8 +420,8 @@ func TestOrderNotes(t *testing.T) {
 		}
 	}
 
-	stuck := TradingOrder{Matches: []TradingMatch{mk(false, true, true, "s", "c", "", "cr", "")}}
 	now := time.Now()
+	stuck := TradingOrder{Matches: []TradingMatch{mk(false, true, true, "s", "c", "", "cr", "")}}
 	recovery := orderNotes([]*db.Notification{coreNote(t, core.TopicMatchRecoveryError, now.Add(time.Minute), texts(id)[NoteMatchRecoveryError]...)}, id)
 	if got := stuck.Lines(recovery, now); !slices.Equal(got, []OrderTopic{NoteMatchRecoveryError}) {
 		t.Errorf("not found again in this run: %v", got)
@@ -524,6 +525,11 @@ func TestOrderLists(t *testing.T) {
 	past, err := pastOrders(stub, dex.Mainnet, "host")
 	if err != nil || !slices.Equal(ids(past), wantPast) {
 		t.Errorf("past %v %v, want %v", ids(past), err, wantPast)
+	}
+	// Booked on record, with a wallet core did not open: no cancel.
+	lone := &orderCoreStub{all: []*core.Order{cases[1].o}}
+	if past, err = pastOrders(lone, dex.Mainnet, "host"); err != nil || len(past) != 1 || past[0].Status != OrderBooked || past[0].Cancelable() {
+		t.Errorf("booked, not run by core: %+v %v, want it with no cancel", past, err)
 	}
 	if f := stub.filter; f.N != 0 || !slices.Equal(f.Hosts, []string{"host"}) || len(f.Statuses) != 0 {
 		t.Errorf("history asked with %+v, want every order of the host", f)

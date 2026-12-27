@@ -173,8 +173,17 @@ func TestShutdownStopsDEX(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	coreStarted.Store(0)
 	if _, err := mgr.startDEX(); err != nil {
 		t.Fatal(err)
+	}
+	if coreStarted.Load() == 0 {
+		t.Error("the DEX client's start is not kept")
+	}
+	// A client that runs with trading off has nothing the user could cancel.
+	mgr.dex.placing.Store(true)
+	if n := openOrderCount(mgr); n != 0 {
+		t.Errorf("%d open orders with trading off", n)
 	}
 	done := mgr.dex.done
 	mgr.Shutdown()

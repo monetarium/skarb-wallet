@@ -354,6 +354,23 @@ func TestOrderKinds(t *testing.T) {
 		t.Errorf("after Skarb's lock: status %v, %d open", o.Status, openOrderCount(h.mgr))
 	}
 	h.cancel(t, id)
+
+	// An order of all VARDEX allows: read again at once, no lots are left, so
+	// the form lets no second one out to pay for a split and be refused.
+	f := OrderForm{Price: 500_000}
+	most, err := h.mgr.TradingMostLots(m, f, nil)
+	if err != nil || most.Lots == 0 || !most.ByVARDEX {
+		t.Fatalf("most lots %+v, %v, want VARDEX's limit", most, err)
+	}
+	f.Lots = most.Lots
+	if id, err = h.mgr.TradingPlaceOrder(r.quote(f, nil), hStartup, nil); err != nil {
+		t.Fatalf("%d lots: %v", f.Lots, err)
+	}
+	if most, err = h.mgr.TradingMostLots(m, f, nil); err != nil || most.Lots != 0 || !most.ByVARDEX {
+		t.Errorf("after an order of the most lots: %+v, %v, want none by VARDEX", most, err)
+	}
+	h.pastEpoch(t, id)
+	h.cancel(t, id)
 	for _, id := range left {
 		cancelBooked(t, r.cp, id)
 	}
