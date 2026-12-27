@@ -20,7 +20,7 @@ const (
 	// tier and each penalty covered.
 	maxBondedBonds = 4
 	// penaltyNotes is how many of core's last notifications are searched for
-	// the last penalty.
+	// the last penalty before all of them are: core sorts what it reads.
 	penaltyNotes = 500
 	// maxBondAtoms is a million coins: a server's bond amount above it is not
 	// offered. A cap for thousands of penalties can still overflow a uint64;
@@ -66,11 +66,9 @@ func (mgr *AssetsManager) TradingBondStatus() (*BondStatus, error) {
 		return nil, err
 	}
 	if st.Suspended() {
-		notes, _, err := c.Notifications(penaltyNotes)
-		if err != nil {
+		if st.LastPenalty, err = findPenalty(c.Notifications); err != nil {
 			return nil, err
 		}
-		st.LastPenalty = lastPenalty(notes)
 	}
 	return st, nil
 }
@@ -196,6 +194,21 @@ func bondsDue(auth *core.ExchangeAuth) (due, own int64) {
 	penalized := auth.LiveStrength - auth.Rep.EffectiveTier()
 	own = max(0, -past)
 	return own + max(0, min(penalized, int64(auth.PenaltyComps)-max(0, past))), own
+}
+
+// findPenalty is the last penalty in core's notifications. A refund that keeps
+// failing alone stores hundreds a day, so it can be older than the newest.
+func findPenalty(read func(n int) (notes, pokes []*db.Notification, err error)) (*Penalty, error) {
+	for _, n := range []int{penaltyNotes, 0} { // 0: all of them
+		notes, _, err := read(n)
+		if err != nil {
+			return nil, err
+		}
+		if p := lastPenalty(notes); p != nil {
+			return p, nil
+		}
+	}
+	return nil, nil
 }
 
 // lastPenalty is the newest penalty among core's notifications, newest first.

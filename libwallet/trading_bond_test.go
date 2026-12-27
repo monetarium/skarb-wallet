@@ -7,6 +7,7 @@ import (
 	"math"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"testing"
 	"time"
 
@@ -384,6 +385,35 @@ func TestLastPenalty(t *testing.T) {
 	}
 	if got := lastPenalty(nil); got != nil {
 		t.Errorf("no penalty: %+v", got)
+	}
+
+	// Under 1,000 later notes of a refund that keeps failing it is found too;
+	// all are read only then.
+	var reads []int
+	stored := func(later int) func(int) ([]*db.Notification, []*db.Notification, error) {
+		reads = nil
+		all := make([]*db.Notification, 0, later+1)
+		for i := range later {
+			all = append(all, note(core.TopicRefundFailure, "no", uint64(9000-i)))
+		}
+		all = append(all, note(core.TopicPenalized, "FailureToAct", 7000))
+		return func(n int) ([]*db.Notification, []*db.Notification, error) {
+			reads = append(reads, n)
+			if n == 0 || n > len(all) {
+				n = len(all)
+			}
+			return all[:n], nil, nil
+		}
+	}
+	for later, want := range map[int][]int{10: {penaltyNotes}, 1000: {penaltyNotes, 0}} {
+		p, err := findPenalty(stored(later))
+		if err != nil || p == nil || p.Rule != "FailureToAct" || !slices.Equal(reads, want) {
+			t.Errorf("%d later notes: %+v %v after reads of %v, want %v", later, p, err, reads, want)
+		}
+	}
+	failed := errors.New("db closed")
+	if _, err := findPenalty(func(int) ([]*db.Notification, []*db.Notification, error) { return nil, nil, failed }); !errors.Is(err, failed) {
+		t.Errorf("a failed read: %v", err)
 	}
 }
 
