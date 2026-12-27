@@ -210,9 +210,13 @@ func mostMarketBuy(asks []BookOrder, lotSize uint64, funded func(rate uint64) (u
 // OrderFees is an order's fees as core estimates them, at its worst case: one
 // swap and one redeem transaction per lot at today's rates.
 type OrderFees struct {
-	Order  NewOrder // the order they are for, with Split as it must go out
-	Swap   uint64   // in the coin given
-	Redeem uint64   // in the coin got
+	Order NewOrder // the order they are for, with Split as it must go out
+	Swap  uint64   // in the coin given
+	// SwapHigh is Swap at the highest rate the server may give a match. No
+	// upper bound: change too small to keep goes to the fee too, and other
+	// coins than the estimate's can fund the order.
+	SwapHigh uint64
+	Redeem   uint64 // in the coin got
 }
 
 // OrderStatus is an order's status in My orders.

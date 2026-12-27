@@ -156,10 +156,12 @@ func (pg *MarketsPage) current() *libwallet.TradingMarket {
 }
 
 // refresh reads the markets, then has the order book of the one shown opened:
-// off the reads, as the open waits for the server, up to a minute.
+// off the reads, as the open waits for the server, up to a minute. What stands
+// in place of the form comes last, as it asks core's wallets.
 func (pg *MarketsPage) refresh() {
 	pg.readMarkets()
 	go pg.syncBook()
+	pg.readForm()
 }
 
 func (pg *MarketsPage) readMarkets() {
@@ -194,18 +196,35 @@ func (pg *MarketsPage) readMarkets() {
 			price = m.Spot.Rate
 		}
 		rate, show := pg.be.TradingUSDRate(m.Quote)
-		var block *formBlock
-		if running {
-			block = pg.readBlock(m, err)
-		}
 		pg.mu.Lock()
 		if pg.current().Name() == m.Name() { // not picked away meanwhile
 			pg.usd, pg.usdRate, pg.usdShow = usdLine(price, rate, show), rate, show
-			pg.block, pg.blockRead = block, true
 		}
 		pg.mu.Unlock()
 	}
 	pg.reads.Unlock()
+	pg.reload()
+}
+
+// readForm reads what stands in place of the form of the market shown.
+func (pg *MarketsPage) readForm() {
+	pg.reads.Lock()
+	defer pg.reads.Unlock()
+	pg.mu.Lock()
+	m, running, marketErr := pg.current(), pg.running, pg.err
+	pg.mu.Unlock()
+	if m == nil {
+		return
+	}
+	var block *formBlock
+	if running {
+		block = pg.readBlock(m, marketErr)
+	}
+	pg.mu.Lock()
+	if cur := pg.current(); cur != nil && cur.Name() == m.Name() { // not picked away meanwhile
+		pg.block, pg.blockRead = block, true
+	}
+	pg.mu.Unlock()
 	pg.reload()
 }
 

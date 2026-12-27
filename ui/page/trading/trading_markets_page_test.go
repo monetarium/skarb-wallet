@@ -123,6 +123,7 @@ func shownOrders(pg *MarketsPage) (rates [2]uint64) {
 func refreshed(pg *MarketsPage) {
 	pg.readMarkets()
 	pg.syncBook()
+	pg.readForm()
 }
 
 func marketsPage(t *testing.T, f *fakeMarkets) *MarketsPage {
@@ -482,6 +483,33 @@ func TestMarketsPageMarketsGone(t *testing.T) {
 	pg.readMarkets()
 	if pg.current() == nil {
 		t.Error("opened with the server out of reach: the markets last known do not show")
+	}
+}
+
+// TestMarketsPageSlowForm: the price's USD line and the book do not wait for
+// what the form asks of core's wallets.
+func TestMarketsPageSlowForm(t *testing.T) {
+	f := formMarkets()
+	entered, answer := make(chan struct{}), make(chan struct{})
+	f.statusRead = func() { close(entered); <-answer }
+	f.show = true
+	pg := marketsPage(t, f)
+	pg.shown = true
+	read := make(chan struct{})
+	go func() { pg.refresh(); close(read) }()
+	<-entered
+	waitFor(t, "the book or the USD line waits for the form", func() bool {
+		pg.mu.Lock()
+		defer pg.mu.Unlock()
+		return pg.book != nil && pg.usd != ""
+	})
+	if pg.blockRead {
+		t.Error("the form shows before its read")
+	}
+	close(answer)
+	<-read
+	if !pg.blockRead {
+		t.Error("the form was not read")
 	}
 }
 

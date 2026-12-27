@@ -430,31 +430,41 @@ func (t *orderTerms) feeLines() []orderLine {
 	if t.form.Sell {
 		swap, redeem = redeem, swap
 	}
+	var high string
+	if t.fees.SwapHigh > t.fees.Swap {
+		high = values.StringF(values.StrSwapFeeHigh, coinAmount(t.fees.SwapHigh, swap))
+	}
 	return []orderLine{
-		{label: values.String(values.StrEstSwapFee), value: coinAmount(t.fees.Swap, swap)},
+		{label: values.String(values.StrEstSwapFee), value: coinAmount(t.fees.Swap, swap), under: high},
 		{label: values.String(values.StrEstRedeemFee), value: coinAmount(t.fees.Redeem, redeem)},
 	}
 }
 
-// layoutOrderLine draws the label at the left, the figures at the right.
+// layoutOrderLine draws the label at the left, the figures at the right, the
+// small line under both, as it can be long.
 func layoutOrderLine(th *cryptomaterial.Theme, l orderLine) layout.Widget {
 	return func(gtx C) D {
-		small := func(text string) layout.FlexChild {
-			c := th.Caption(text)
-			c.Color = th.Color.GrayText2
+		small := func(line string) layout.FlexChild {
+			c := th.Caption(line)
+			c.Color, c.Alignment = th.Color.GrayText2, text.End
 			return layout.Rigid(func(gtx C) D {
-				if text == "" {
+				if line == "" {
 					return D{}
 				}
 				return c.Layout(gtx)
 			})
 		}
-		return layout.Flex{}.Layout(gtx,
-			layout.Flexed(1, th.Body2(l.label).Layout),
+		return layout.Flex{Axis: layout.Vertical, Alignment: layout.End}.Layout(gtx,
 			layout.Rigid(func(gtx C) D {
-				return layout.Flex{Axis: layout.Vertical, Alignment: layout.End}.Layout(gtx,
-					layout.Rigid(th.Body2(l.value).Layout), small(l.usd), small(l.under))
+				return layout.Flex{}.Layout(gtx,
+					layout.Flexed(1, th.Body2(l.label).Layout),
+					layout.Rigid(func(gtx C) D {
+						return layout.Flex{Axis: layout.Vertical, Alignment: layout.End}.Layout(gtx,
+							layout.Rigid(th.Body2(l.value).Layout), small(l.usd))
+					}),
+				)
 			}),
+			small(l.under),
 		)
 	}
 }

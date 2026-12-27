@@ -296,14 +296,14 @@ func TestOrderFeesCore(t *testing.T) {
 	form := &core.TradeForm{Host: "host", IsLimit: true, Base: mon.BipID, Quote: btc.BipID, Qty: 3 * lot, Rate: 124, TifNow: true}
 
 	got, err := orderFees(answer(full), "host", o)
-	if want := (OrderFees{o, 7, 3}); err != nil || got != want || len(asked) != 1 || !reflect.DeepEqual(asked[0], form) {
+	if want := (OrderFees{o, 7, 9, 3}); err != nil || got != want || len(asked) != 1 || !reflect.DeepEqual(asked[0], form) {
 		t.Errorf("%+v %v, asked %+v", got, err, asked)
 	}
 
 	split := o
 	split.Split = true
 	got, err = orderFees(answer(empty, full), "host", o)
-	if want := (OrderFees{split, 7, 3}); err != nil || got != want || asked[1].Options["swapsplit"] != "true" {
+	if want := (OrderFees{split, 7, 9, 3}); err != nil || got != want || asked[1].Options["swapsplit"] != "true" {
 		t.Errorf("empty, then with a split: %+v %v", got, err)
 	}
 	var placed *core.TradeForm

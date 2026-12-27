@@ -1253,6 +1253,7 @@ const EN = `
 "atMost" = "at most %s"
 "atLeastFilled" = "at least %s if filled in full"
 "estSwapFee" = "Est. swap fee"
+"swapFeeHigh" = "about %s at the highest network fee VARDEX allows"
 "estRedeemFee" = "Est. redeem fee"
 "nothingMatched" = "Nothing matched at your price. The order has ended and its coins are free again."
 "priceLimit" = "Price limit"

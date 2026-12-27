@@ -1374,6 +1374,7 @@ const (
 	StrAtLeastFilled          = "atLeastFilled"
 	StrEstSwapFee             = "estSwapFee"
 	StrEstRedeemFee           = "estRedeemFee"
+	StrSwapFeeHigh            = "swapFeeHigh"
 	StrNothingMatched         = "nothingMatched"
 	StrPriceLimit             = "priceLimit"
 	StrMarketOrderMoves       = "marketOrderMoves"

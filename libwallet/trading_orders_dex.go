@@ -116,7 +116,7 @@ func orderFees(c orderCore, host string, o NewOrder) (OrderFees, error) {
 			return OrderFees{}, coreRefusal(err)
 		}
 		if est.Swap != nil && est.Swap.Estimate != nil && est.Redeem != nil && est.Redeem.Estimate != nil {
-			return OrderFees{Order: o, Swap: est.Swap.Estimate.RealisticWorstCase, Redeem: est.Redeem.Estimate.RealisticWorstCase}, nil
+			return OrderFees{Order: o, Swap: est.Swap.Estimate.RealisticWorstCase, SwapHigh: est.Swap.Estimate.MaxFees, Redeem: est.Redeem.Estimate.RealisticWorstCase}, nil
 		}
 		if o.Split {
 			return OrderFees{}, ErrTradingInsufficientFunds // the one way core's estimate fails with no error

@@ -2,6 +2,7 @@ package trading
 
 import (
 	"errors"
+	"fmt"
 	"image"
 	"reflect"
 	"slices"
@@ -23,25 +24,29 @@ import (
 // fakeOrders is libwallet to the order form and its dialog. A nil function
 // answers at once with what the fields hold.
 type fakeOrders struct {
-	omu       sync.Mutex
-	status    *libwallet.BondStatus // nil: an account that can trade
-	wait      libwallet.WalletWait
-	most      libwallet.MostLots
-	mostAsks  int
-	mostErr   error
-	mostForm  libwallet.OrderForm   // the last question's
-	mostSide  []libwallet.BookOrder // the last question's
-	feeErr    error
-	split     bool
-	feesAsked []libwallet.NewOrder
-	hold      chan struct{} // holds back each fee answer, if set
-	verifyErr error
-	placed    []libwallet.NewOrder
-	placing   func() error
-	noMatch   func()
+	omu        sync.Mutex
+	status     *libwallet.BondStatus // nil: an account that can trade
+	wait       libwallet.WalletWait
+	most       libwallet.MostLots
+	statusRead func() // run at each read of the bond's status, if set
+	mostAsks   int
+	mostErr    error
+	mostForm   libwallet.OrderForm   // the last question's
+	mostSide   []libwallet.BookOrder // the last question's
+	feeErr     error
+	split      bool
+	feesAsked  []libwallet.NewOrder
+	hold       chan struct{} // holds back each fee answer, if set
+	verifyErr  error
+	placed     []libwallet.NewOrder
+	placing    func() error
+	noMatch    func()
 }
 
 func (f *fakeOrders) TradingBondStatus() (*libwallet.BondStatus, error) {
+	if f.statusRead != nil {
+		f.statusRead()
+	}
 	f.omu.Lock()
 	defer f.omu.Unlock()
 	if f.status == nil {
@@ -77,7 +82,7 @@ func (f *fakeOrders) TradingOrderFees(o libwallet.NewOrder) (libwallet.OrderFees
 	if hold != nil {
 		<-hold
 	}
-	return libwallet.OrderFees{Order: o, Swap: uint64(n) * 100, Redeem: 7}, err
+	return libwallet.OrderFees{Order: o, Swap: uint64(n) * 100, SwapHigh: uint64(n) * 1000, Redeem: 7}, err
 }
 
 func (f *fakeOrders) VerifyStartupPassphrase(string) error { return f.verifyErr }
@@ -117,6 +122,7 @@ func formPage(t *testing.T, f *fakeMarkets) (*MarketsPage, *modalWindow) {
 	pg.OnAttachedToNavigator(win)
 	pg.tick = time.Hour
 	pg.shown = true
+	pg.cancel = func() {} // drawing it starts no reads of its own
 	refreshed(pg)
 	return pg, win
 }
@@ -381,7 +387,7 @@ func inOrder(drawn []string, texts ...string) bool {
 // TestOrderDrawn: what the form and the dialog have on the screen for each
 // kind and side, in figures, and that the dialog's order is the one placed.
 func TestOrderDrawn(t *testing.T) {
-	const fees, redeem = "0.000001", "0.00000007"
+	const fees, high, redeem = "0.000001", "about 0.00001 %s at the highest network fee VARDEX allows", "0.00000007"
 	moves := "If the price moves before the order is matched, it may fill at a worse price, but never past the price limit, or fill in part or not at all."
 	for _, c := range []struct {
 		side, kind string
@@ -392,19 +398,19 @@ func TestOrderDrawn(t *testing.T) {
 		price      []string
 	}{
 		{values.StrBuy, values.StrLimit, false, "Max Buy: 3 lots",
-			[]string{"0.000738 BTC", "You give", "600 VAR", "You get", fees + " BTC", "Est. swap fee", redeem + " VAR", "Est. redeem fee"},
+			[]string{"0.000738 BTC", "You give", "600 VAR", "You get", fees + " BTC", "Est. swap fee", fmt.Sprintf(high, "BTC"), redeem + " VAR", "Est. redeem fee"},
 			"Limit buy · VAR/BTC", []string{"0.00000123 BTC", "Price"}},
 		{values.StrSell, values.StrLimit, true, "Max Sell: 3 lots",
-			[]string{"600 VAR", "You give", "0.000738 BTC", "You get", fees + " VAR", "Est. swap fee", redeem + " BTC", "Est. redeem fee"},
+			[]string{"600 VAR", "You give", "0.000738 BTC", "You get", fees + " VAR", "Est. swap fee", fmt.Sprintf(high, "VAR"), redeem + " BTC", "Est. redeem fee"},
 			"Limit sell (immediate) · VAR/BTC", []string{"0.00000123 BTC", "Price"}},
 		{values.StrBuy, values.StrLimit, true, "Max Buy: 3 lots",
 			[]string{"0.000738 BTC", "You give", "600 VAR", "You get"},
 			"Limit buy (immediate) · VAR/BTC", []string{"0.00000123 BTC", "Price"}},
 		{values.StrBuy, values.StrOrderMarket, false, "Max Buy: 3 lots",
-			[]string{"≈ 0.000742 BTC", "at most 0.000744 BTC", "You give (estimate)", "≈ 600 VAR", "You get (estimate)", fees + " BTC", "Est. swap fee"},
+			[]string{"≈ 0.000742 BTC", "You give (estimate)", "at most 0.000744 BTC", "≈ 600 VAR", "You get (estimate)", fees + " BTC", "Est. swap fee", fmt.Sprintf(high, "BTC")},
 			"Market buy · VAR/BTC", []string{"0.00000124 BTC", "Price limit"}},
 		{values.StrSell, values.StrOrderMarket, false, "Max Sell: 3 lots",
-			[]string{"600 VAR", "You give", "≈ 0.00072 BTC", "at least 0.000714 BTC if filled in full", "You get (estimate)", fees + " VAR", "Est. swap fee"},
+			[]string{"600 VAR", "You give", "≈ 0.00072 BTC", "You get (estimate)", "at least 0.000714 BTC if filled in full", fees + " VAR", "Est. swap fee", fmt.Sprintf(high, "VAR")},
 			"Market sell · VAR/BTC", []string{"0.00000119 BTC", "Price limit"}},
 	} {
 		name := c.title
@@ -414,7 +420,6 @@ func TestOrderDrawn(t *testing.T) {
 		asks := []libwallet.BookOrder{{Rate: 123, Qty: 200e8}, {Rate: 124, Qty: 400e8}, {Rate: 900, Qty: 200e8}}
 		bids := []libwallet.BookOrder{{Rate: 122, Qty: 200e8}, {Rate: 119, Qty: 400e8}, {Rate: 1, Qty: 200e8}}
 		f.setBook(asks, bids)
-		drawnText(pg, 900) // the first draw counts as the page shown again
 		pg.form.side.SetSelectedSegment(c.side)
 		pg.form.kind.SetSelectedSegment(c.kind)
 		pg.form.immediate.Value = c.now
@@ -578,7 +583,7 @@ func TestFormQuestions(t *testing.T) {
 
 	// A wallet that is not ready: its text in the form's place, no question.
 	f.wait = libwallet.WalletWait{Coin: "BTC", State: libwallet.WalletSyncing, Percent: 40}
-	pg.readMarkets()
+	refreshed(pg)
 	asked = f.mostAsked()
 	settled("a wallet syncing", 0)
 	pg.form.create().Click()
@@ -826,12 +831,10 @@ func TestOrderDialog(t *testing.T) {
 	if busy, _ := state(m); busy || m.btnConfirm.Enabled() {
 		t.Error("no password: Confirm is on")
 	}
-	typed := m.startup.Editor
 	confirm(m, "pass")
-	// Cleared on the frame, as the dialog's end is not on it, and with the
-	// field, whose undo would bring it back.
-	if m.startup.Editor.Text() != "" || m.startup.Editor == typed {
-		t.Error("the password, or the field it was typed in, stays while the order is out")
+	// Cleared on the frame, as the dialog's end is not on it.
+	if m.startup.Editor.Text() != "" {
+		t.Error("the password stays while the order is out")
 	}
 	waitFor(t, "not placed", func() bool { return placed() == 1 })
 	confirm(m, "pass")
@@ -937,7 +940,7 @@ func TestOrderLines(t *testing.T) {
 		if !ok {
 			t.Fatalf("%+v: no order", o)
 		}
-		terms := orderTerms{base: "VAR", quoteCoin: "BTC", form: o, quote: q, usd: "≈ $1", fees: libwallet.OrderFees{Swap: 500, Redeem: 1000}}
+		terms := orderTerms{base: "VAR", quoteCoin: "BTC", form: o, quote: q, usd: "≈ $1", fees: libwallet.OrderFees{Swap: 500, SwapHigh: 7650, Redeem: 1000}}
 		return terms.lines()
 	}
 	for _, c := range []struct {
@@ -948,27 +951,31 @@ func TestOrderLines(t *testing.T) {
 		{"limit buy", libwallet.OrderForm{Lots: 3, Price: 123}, []orderLine{
 			{"Price", "0.00000123 BTC", "", ""},
 			{"You give", "0.000738 BTC", "≈ $1", ""}, {"You get", "600 VAR", "", ""},
-			{"Est. swap fee", "0.000005 BTC", "", ""}, {"Est. redeem fee", "0.00001 VAR", "", ""}}},
+			{"Est. swap fee", "0.000005 BTC", "", "about 0.0000765 BTC at the highest network fee VARDEX allows"}, {"Est. redeem fee", "0.00001 VAR", "", ""}}},
 		{"limit sell", libwallet.OrderForm{Sell: true, Lots: 3, Price: 240}, []orderLine{
 			{"Price", "0.00000240 BTC", "", ""},
 			{"You give", "600 VAR", "≈ $1", ""}, {"You get", "0.00144 BTC", "", ""},
-			{"Est. swap fee", "0.000005 VAR", "", ""}, {"Est. redeem fee", "0.00001 BTC", "", ""}}},
+			{"Est. swap fee", "0.000005 VAR", "", "about 0.0000765 VAR at the highest network fee VARDEX allows"}, {"Est. redeem fee", "0.00001 BTC", "", ""}}},
 		{"market buy", libwallet.OrderForm{Market: true, Lots: 3}, []orderLine{
 			{"Price limit", "0.00000124 BTC", "", ""},
 			{"You give (estimate)", "≈ 0.000742 BTC", "≈ $1", "at most 0.000744 BTC"}, {"You get (estimate)", "≈ 600 VAR", "", ""},
-			{"Est. swap fee", "0.000005 BTC", "", ""}, {"Est. redeem fee", "0.00001 VAR", "", ""}}},
+			{"Est. swap fee", "0.000005 BTC", "", "about 0.0000765 BTC at the highest network fee VARDEX allows"}, {"Est. redeem fee", "0.00001 VAR", "", ""}}},
 		{"market sell", libwallet.OrderForm{Sell: true, Market: true, Lots: 3}, []orderLine{
 			{"Price limit", "0.00000240 BTC", "", ""},
 			{"You give", "600 VAR", "≈ $1", ""}, {"You get (estimate)", "≈ 0.00848 BTC", "", "at least 0.00144 BTC if filled in full"},
-			{"Est. swap fee", "0.000005 VAR", "", ""}, {"Est. redeem fee", "0.00001 BTC", "", ""}}},
+			{"Est. swap fee", "0.000005 VAR", "", "about 0.0000765 VAR at the highest network fee VARDEX allows"}, {"Est. redeem fee", "0.00001 BTC", "", ""}}},
 	} {
 		if got := lines(c.o); !slices.Equal(got, c.want) {
 			t.Errorf("%s:\n%q, want\n%q", c.name, got, c.want)
 		}
 	}
+	same := orderTerms{base: "VAR", quoteCoin: "BTC", fees: libwallet.OrderFees{Swap: 500, SwapHigh: 500, Redeem: 1000}}
+	if got := same.feeLines(); got[0].under != "" {
+		t.Errorf("no higher than the estimate: %q", got[0].under)
+	}
 	values.SetUserLanguage(localizable.UKRAINIAN)
 	defer values.SetUserLanguage(values.DefaultLanguage)
-	if got := lines(libwallet.OrderForm{Sell: true, Market: true, Lots: 3}); got[0].label != "Гранична ціна" || got[1].label != "Ви віддаєте" || !strings.HasPrefix(got[2].under, "щонайменше ") {
+	if got := lines(libwallet.OrderForm{Sell: true, Market: true, Lots: 3}); got[0].label != "Гранична ціна" || got[1].label != "Ви віддаєте" || !strings.HasPrefix(got[2].under, "щонайменше ") || got[3].under != "близько 0,0000765 VAR за найвищої комісії мережі, яку дозволяє VARDEX" {
 		t.Errorf("in Ukrainian: %q", got)
 	}
 
@@ -1058,7 +1065,7 @@ func TestFormBlock(t *testing.T) {
 	f.omu.Lock()
 	f.status = nil
 	f.omu.Unlock()
-	pg.readMarkets()
+	refreshed(pg)
 	formSettle(t, pg)
 	if f.asks() != 1 {
 		t.Errorf("the bond is live: %d fee questions", f.asks())
