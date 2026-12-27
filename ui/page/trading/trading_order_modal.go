@@ -52,8 +52,7 @@ type orderModal struct {
 	gone bool // closed
 	err  string
 	// Set off the frame, applied on it.
-	startupErr   string
-	clearStartup bool
+	startupErr string
 }
 
 func newOrderModal(l *load.Load, be placeBackend, t orderTerms, noMatch func()) *orderModal {
@@ -74,20 +73,24 @@ func newOrderModal(l *load.Load, be placeBackend, t orderTerms, noMatch func()) 
 	return m
 }
 
-func (m *orderModal) OnResume()  {}
-func (m *orderModal) OnDismiss() { m.startup.Editor.SetText("") }
+func (m *orderModal) OnResume() {}
+
+// OnDismiss leaves the password alone: it runs off the frame once an order is
+// placed, and an editor shares its text shaper with the frame.
+func (m *orderModal) OnDismiss() {}
+
+func (m *orderModal) clearStartup() {
+	m.startup.Editor.SetText("")
+	m.lastStartup = ""
+}
 
 func (m *orderModal) Handle(gtx C) {
 	m.mu.Lock()
-	busy, late, gone, startupErr, clear := m.busy, m.late, m.gone, m.startupErr, m.clearStartup
-	m.startupErr, m.clearStartup = "", false
+	busy, late, gone, startupErr := m.busy, m.late, m.gone, m.startupErr
+	m.startupErr = ""
 	m.mu.Unlock()
 	if gone { // placed, and about to close
 		return
-	}
-	if clear {
-		m.startup.Editor.SetText("")
-		m.lastStartup = ""
 	}
 	pass := m.startup.Editor.Text()
 	if pass != m.lastStartup {
@@ -104,6 +107,7 @@ func (m *orderModal) Handle(gtx C) {
 		m.btnCancel.Text = values.String(values.StrClose)
 	}
 	if m.btnConfirm.Clicked(gtx) && !busy && !late && pass != "" {
+		m.clearStartup()
 		m.place(pass)
 		return
 	}
@@ -111,6 +115,7 @@ func (m *orderModal) Handle(gtx C) {
 		m.mu.Lock()
 		m.gone = true
 		m.mu.Unlock()
+		m.clearStartup()
 		m.Dismiss()
 	}
 }
@@ -145,17 +150,16 @@ func (m *orderModal) place(pass string) {
 		m.mu.Lock()
 		gone := m.gone
 		m.busy, m.late, m.err = false, errors.Is(err, libwallet.ErrTradingOrderOut), line
-		m.startupErr, m.clearStartup = startupErr, true
+		m.startupErr = startupErr
 		m.gone = gone || err == nil
 		m.mu.Unlock()
 		switch {
 		case !gone && err == nil:
 			m.Dismiss()
 		case gone && line != "": // closed unanswered: the dialog cannot say it
-			m.Toast.NotifyError(line)
-		default:
-			m.reload()
+			m.Toast.NotifyError(line, true)
 		}
+		m.reload()
 	}()
 }
 

@@ -379,8 +379,19 @@ func TestOrderDialogCopy(t *testing.T) {
 		t.Errorf("placed %+v, want %+v", f.placed, want)
 	}
 
-	// Core's note that nothing matched shows while the page does.
+	// Core's note that nothing matched shows on the form its order came from:
+	// not on one changed since, nor past another order's dialog.
 	f.noMatch()
+	if pg.form.ended {
+		t.Error("nothing matched: the line shows on a changed form")
+	}
+	first := pg.nothingMatched()
+	last := pg.nothingMatched()
+	first()
+	if pg.form.ended {
+		t.Error("nothing matched: the line of an order before the last")
+	}
+	last()
 	if !pg.form.ended {
 		t.Error("nothing matched: no line")
 	}
@@ -389,8 +400,9 @@ func TestOrderDialogCopy(t *testing.T) {
 	if pg.form.ended {
 		t.Error("the form changed: the line stays")
 	}
+	ended := pg.nothingMatched()
 	pg.OnNavigatedFrom()
-	f.noMatch()
+	ended()
 	if pg.form.ended {
 		t.Error("the page left: the line is kept for its return")
 	}
@@ -433,6 +445,10 @@ func TestOrderDialog(t *testing.T) {
 		t.Error("no password: Confirm is on")
 	}
 	confirm(m, "pass")
+	// Cleared on the frame, as the dialog's end is not on it.
+	if m.startup.Editor.Text() != "" {
+		t.Error("the password stays while the order is out")
+	}
 	waitFor(t, "not placed", func() bool { return placed() == 1 })
 	confirm(m, "pass")
 	cancel(m)
@@ -445,12 +461,9 @@ func TestOrderDialog(t *testing.T) {
 		return !busy && strings.HasPrefix(line, "new order request failed")
 	})
 	handle(m)
-	if m.startup.Editor.Text() != "" {
-		t.Error("the password stays after a refusal")
-	}
 	cancel(m)
-	if closed(win) != 1 {
-		t.Error("after the answer it cannot be closed")
+	if closed(win) != 1 || m.startup.Editor.Text() != "" {
+		t.Errorf("after the answer: closed %d times, password %q", closed(win), m.startup.Editor.Text())
 	}
 
 	// A wrong password is the field's error, and nothing is placed.
@@ -483,6 +496,15 @@ func TestOrderDialog(t *testing.T) {
 		t.Error("closed twice")
 	}
 
+	// A refusal after the dialog was closed shows as a toast.
+	m, _ = open()
+	m.wait = time.Millisecond
+	confirm(m, "pass")
+	waitFor(t, "still locked", func() bool { _, line := state(m); return line == values.String(values.StrOrderNoAnswer) })
+	cancel(m)
+	answer <- errors.New("refused late")
+	waitFor(t, "a refusal after the close is lost", func() bool { msg, ok := pg.Toast.Message(); return msg == "refused late" && !ok })
+
 	// Another order while core has not returned from the last.
 	f.placing = func() error { return libwallet.ErrTradingOrderOut }
 	m, win = open()
@@ -509,8 +531,6 @@ func TestOrderDialog(t *testing.T) {
 	waitFor(t, "still locked", func() bool { _, line := state(m); return line == values.String(values.StrOrderNoAnswer) })
 	answer <- errors.New("refused")
 	waitFor(t, "the late refusal does not show", func() bool { _, line := state(m); return line == "refused" })
-	m.startup.Editor.SetText("pass")
-	handle(m) // clears the password sent
 	m.startup.Editor.SetText("pass")
 	handle(m)
 	if !m.btnConfirm.Enabled() || m.btnCancel.Text != "Cancel" {

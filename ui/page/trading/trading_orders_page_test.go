@@ -242,6 +242,37 @@ func TestOrdersPageHistory(t *testing.T) {
 	}
 }
 
+// TestOrdersPageEmpty: a tab says it has no orders only once they were read.
+func TestOrdersPageEmpty(t *testing.T) {
+	f := &fakeMyOrders{err: errors.New("no")}
+	pg := ordersPage(t, f)
+	check := func(when, want string) {
+		t.Helper()
+		pg.mu.Lock()
+		defer pg.mu.Unlock()
+		if got := pg.emptyText(); got != want {
+			t.Errorf("%s: %q, want %q", when, got, want)
+		}
+	}
+	for _, c := range []struct{ tab, want string }{
+		{values.StrOpenOrdersTab, values.StrNoOpenOrders}, {values.StrHistory, values.StrNoPastOrders},
+	} {
+		f.mu.Lock()
+		f.err = errors.New("no")
+		f.mu.Unlock()
+		pg.tab.SetSelectedSegment(c.tab)
+		ordersFrame(pg)
+		check(c.tab+", not read", "")
+		pg.refresh()
+		check(c.tab+", a failed read", "")
+		f.mu.Lock()
+		f.err = nil
+		f.mu.Unlock()
+		pg.refresh()
+		check(c.tab+", read", c.want)
+	}
+}
+
 // TestOrderRows: an order's row in both languages.
 func TestOrderRows(t *testing.T) {
 	open, past := myOrders()

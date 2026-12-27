@@ -16,10 +16,6 @@ func (mgr *AssetsManager) TradingPlaceOrder(o NewOrder, startupPass string, noMa
 
 func (mgr *AssetsManager) TradingCancelOrder(id string) error { return ErrTradingNotAvailable }
 
-func (mgr *AssetsManager) TradingOrder(id string) (*TradingOrder, error) {
-	return nil, ErrTradingNotAvailable
-}
-
 func (mgr *AssetsManager) TradingOpenOrders() ([]TradingOrder, error) {
 	return nil, ErrTradingNotAvailable
 }
@@ -35,8 +31,6 @@ func (mgr *AssetsManager) TradingOrderNotes(id string) (OrderNotes, error) {
 func (mgr *AssetsManager) WatchTradingOrderNotes(id string, changed func()) (stop func(), err error) {
 	return nil, ErrTradingNotAvailable
 }
-
-func (mgr *AssetsManager) OpenTradingOrders() int { return 0 }
 
 func (mgr *AssetsManager) TradingWalletsReady(*TradingMarket) (WalletWait, error) {
 	return WalletWait{}, ErrTradingNotAvailable

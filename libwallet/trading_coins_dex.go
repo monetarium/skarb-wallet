@@ -18,10 +18,10 @@ import (
 // busy starting or stopping counts as none: stopCore holds the lock until the
 // client exits, which a page must not wait on.
 func (mgr *AssetsManager) runningCore() *core.Core {
-	if !mgr.dex.mu.TryLock() {
+	if !mgr.dex.mu.TryRLock() {
 		return nil
 	}
-	defer mgr.dex.mu.Unlock()
+	defer mgr.dex.mu.RUnlock()
 	return mgr.dex.core
 }
 

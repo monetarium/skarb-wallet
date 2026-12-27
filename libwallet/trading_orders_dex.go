@@ -193,24 +193,6 @@ func (mgr *AssetsManager) TradingCancelOrder(id string) error {
 	return c.Cancel(oid)
 }
 
-// TradingOrder reads one order, running or past.
-func (mgr *AssetsManager) TradingOrder(id string) (*TradingOrder, error) {
-	c := mgr.runningCore()
-	if c == nil {
-		return nil, ErrTradingNotRunning
-	}
-	oid, err := hex.DecodeString(id)
-	if err != nil {
-		return nil, err
-	}
-	o, err := c.Order(oid)
-	if err != nil {
-		return nil, err
-	}
-	t := tradingOrder(dexNets[mgr.NetType()], o)
-	return &t, nil
-}
-
 // TradingOpenOrders lists the orders in an epoch, booked or with an active
 // match, newest first.
 func (mgr *AssetsManager) TradingOpenOrders() ([]TradingOrder, error) {
@@ -370,36 +352,6 @@ func watchNotes(feed <-chan core.Notification, done <-chan struct{}, id string, 
 			}
 		}
 	}
-}
-
-// OpenTradingOrders is how many orders the server can still match: those in an
-// epoch or booked, and one still being placed. Like ActiveMatches, it counts none while a DEX client is
-// starting or stopping.
-func (mgr *AssetsManager) OpenTradingOrders() (n int) {
-	c := mgr.runningCore()
-	if c == nil {
-		return 0
-	}
-	if mgr.dex.placing.Load() { // before the read, or it could end in between and count nowhere
-		n++
-	}
-	active, _, err := c.ActiveOrders()
-	if err != nil {
-		log.Errorf("Reading the DEX's active orders: %v", err)
-		return n
-	}
-	return n + matchableOrders(active)
-}
-
-func matchableOrders(orders map[string][]*core.Order) (n int) {
-	for _, ords := range orders {
-		for _, o := range ords {
-			if o.Status == order.OrderStatusEpoch || o.Status == order.OrderStatusBooked {
-				n++
-			}
-		}
-	}
-	return n
 }
 
 // Side is every order an order of the user's can match, best first: the asks

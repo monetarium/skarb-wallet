@@ -64,6 +64,7 @@ type orderForm struct {
 	feesAt  time.Time            // when it was asked for
 	failed  string               // the last question's error
 	ended   bool                 // the last order placed matched nothing
+	orders  int                  // dialogs opened, so ended is of the last
 	// The last question put to core.
 	question int
 	asking   bool
@@ -156,7 +157,7 @@ func (pg *MarketsPage) handleForm(gtx C) {
 		return
 	}
 	if t := pg.followForm(f.create().Clicked(gtx) && f.create().Enabled()); t != nil {
-		pg.ParentWindow().ShowModal(newOrderModal(pg.Load, pg.be, *t, pg.nothingMatched))
+		pg.ParentWindow().ShowModal(newOrderModal(pg.Load, pg.be, *t, pg.nothingMatched()))
 	}
 }
 
@@ -277,13 +278,24 @@ func (pg *MarketsPage) ask(m libwallet.TradingMarket, o libwallet.OrderForm, sid
 	pg.reload()
 }
 
-// nothingMatched shows that the last order placed ended so, while the page
-// still shows.
-func (pg *MarketsPage) nothingMatched() {
+// nothingMatched is for the order about to be confirmed: it shows that the
+// order ended so, while the form is still the one it came from, with no order
+// after it.
+func (pg *MarketsPage) nothingMatched() func() {
 	pg.mu.Lock()
-	pg.form.ended = pg.shown
-	pg.mu.Unlock()
-	pg.reload()
+	defer pg.mu.Unlock()
+	f := pg.form
+	f.orders++
+	seq, order := f.seq, f.orders
+	f.ended = false
+	return func() {
+		pg.mu.Lock()
+		if pg.shown && seq == f.seq && order == f.orders {
+			f.ended = true
+		}
+		pg.mu.Unlock()
+		pg.reload()
+	}
 }
 
 // giveUSD is the USD value of what the order gives: of the quote coin on

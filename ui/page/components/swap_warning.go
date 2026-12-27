@@ -41,7 +41,7 @@ var swapWarnButtons = map[SwapWarning][2]string{
 // user confirms. With neither it shows nothing, returns nil and leaves proceed to the caller. newNet is the
 // network a switch goes to.
 func ShowSwapWarning(l *load.Load, nav app.WindowNavigator, kind SwapWarning, newNet libutils.NetworkType, proceed func()) app.Modal {
-	matches, orders := l.AssetsManager.ActiveMatches(), l.AssetsManager.OpenTradingOrders()
+	matches, orders := l.AssetsManager.OpenTrades()
 	if len(matches) == 0 && orders == 0 {
 		return nil
 	}

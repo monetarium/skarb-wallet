@@ -204,7 +204,7 @@ func findPenalty(read func(n int) (notes, pokes []*db.Notification, err error)) 
 		if err != nil {
 			return nil, err
 		}
-		if p := lastPenalty(notes); p != nil {
+		if p := lastPenalty(notes); p != nil || len(notes) < n { // the last, or all read
 			return p, nil
 		}
 	}

@@ -11,27 +11,75 @@ import (
 	"decred.org/dcrdex/dex/order"
 )
 
-// ActiveMatches lists the running DEX client's active matches; none with
-// trading off or not logged in, when no swap progresses anyway. It never
-// starts a client and never waits on one starting or stopping.
-func (mgr *AssetsManager) ActiveMatches() []ActiveMatch {
-	// shortcut: a client busy starting or stopping counts as none; stopCore
-	// holds the lock until the client exits, which a quit must not wait on.
-	if !mgr.dex.mu.TryLock() {
-		return nil
+// openTradesWait is how long OpenTrades waits for a busy core: it runs on the
+// frame and on the main thread.
+const openTradesWait = time.Second
+
+// openTrades is what core has open at a time.
+type openTrades struct {
+	matches []ActiveMatch
+	orders  int
+}
+
+// OpenTrades is what leaving core would leave waiting: its active matches, and
+// how many orders the server can still match, those in an epoch or booked and
+// one still being placed. None with trading off, or with a client starting or
+// stopping, which a quit must not wait on.
+//
+// Core holds an order's lock through a swap's wallet call and through a
+// cancel's request to the server, up to a minute. Past openTradesWait it is the
+// last read's answer, and one order where that had none: core is busy with it.
+func (mgr *AssetsManager) OpenTrades() (matches []ActiveMatch, orders int) {
+	c := mgr.runningCore()
+	if c == nil {
+		return nil, 0
 	}
-	c := mgr.dex.core
-	mgr.dex.mu.Unlock()
-	if c == nil || !c.Active() {
-		return nil
+	return mgr.dex.openTradesWithin(openTradesWait, func() openTrades { return mgr.readOpenTrades(c) })
+}
+
+func (d *dexState) openTradesWithin(wait time.Duration, read func() openTrades) ([]ActiveMatch, int) {
+	done := make(chan openTrades, 1)
+	go func() {
+		t := read()
+		d.open.Store(&t)
+		done <- t
+	}()
+	select {
+	case t := <-done:
+		return t.matches, t.orders
+	case <-time.After(wait):
 	}
-	// Logged in, core lists its orders from memory, with no error.
-	orders, _, err := c.ActiveOrders()
+	if t := d.open.Load(); t != nil && (len(t.matches) > 0 || t.orders > 0) {
+		return t.matches, t.orders
+	}
+	return nil, 1
+}
+
+func (mgr *AssetsManager) readOpenTrades(c *core.Core) (t openTrades) {
+	if mgr.dex.placing.Load() { // before the read, or it could end in between and count nowhere
+		t.orders++
+	}
+	active, _, err := c.ActiveOrders()
 	if err != nil {
 		log.Errorf("Reading the DEX's active orders: %v", err)
-		return nil
+		return t
 	}
-	return activeMatchRows(dexNets[mgr.NetType()], orders, time.Now())
+	t.orders += matchableOrders(active)
+	if c.Active() { // else not logged in, when no swap progresses anyway
+		t.matches = activeMatchRows(dexNets[mgr.NetType()], active, time.Now())
+	}
+	return t
+}
+
+func matchableOrders(orders map[string][]*core.Order) (n int) {
+	for _, ords := range orders {
+		for _, o := range ords {
+			if o.Status == order.OrderStatusEpoch || o.Status == order.OrderStatusBooked {
+				n++
+			}
+		}
+	}
+	return n
 }
 
 func activeMatchRows(net dex.Network, orders map[string][]*core.Order, now time.Time) (rows []ActiveMatch) {

@@ -126,7 +126,10 @@ type dexState struct {
 	// Held under turnOn.
 	resetCancelEnd time.Time
 
-	mu     sync.Mutex
+	// open is the last read of the open trades, for when core is busy.
+	open atomic.Pointer[openTrades]
+
+	mu     sync.RWMutex
 	core   *core.Core
 	stop   context.CancelFunc
 	done   chan struct{}

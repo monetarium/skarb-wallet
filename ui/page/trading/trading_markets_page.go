@@ -62,17 +62,18 @@ type MarketsPage struct {
 	form   *orderForm
 	toBond func() // opens the Bond page
 
-	reads   sync.Mutex // one read at a time, so an older one never lands last
-	opens   sync.Mutex // one opening or closing of an order book at a time
-	mu      sync.Mutex
-	shown   bool
-	running bool
-	markets []libwallet.TradingMarket
-	err     error
-	picked  string
-	usd     string // the price's USD line
-	usdRate float64
-	usdShow bool
+	reads     sync.Mutex // one read at a time, so an older one never lands last
+	opens     sync.Mutex // one opening or closing of an order book at a time
+	bookReads sync.Mutex // one read of the book at a time, as reads
+	mu        sync.Mutex
+	shown     bool
+	running   bool
+	markets   []libwallet.TradingMarket
+	err       error
+	picked    string
+	usd       string // the price's USD line
+	usdRate   float64
+	usdShow   bool
 	// block is what stands in place of the form, nil with nothing;
 	// blockRead: it was read for the market shown.
 	block     *formBlock
@@ -178,10 +179,14 @@ func (pg *MarketsPage) readMarkets() {
 		pg.dropOrders()
 		pg.bookErr = nil
 	}
+	before := pg.current()
 	if err == nil || len(markets) > 0 {
 		pg.markets = markets
 	}
 	m := pg.current()
+	if before != nil && m != nil && before.Name() != m.Name() { // the server dropped it
+		pg.dropMarket()
+	}
 	pg.mu.Unlock()
 	if m != nil {
 		var price uint64
@@ -256,16 +261,23 @@ func (pg *MarketsPage) syncBook() {
 // picked since it opened. One core closed is dropped: the next refresh opens
 // it again.
 func (pg *MarketsPage) readBook() {
+	pg.bookReads.Lock()
+	defer pg.bookReads.Unlock()
 	pg.mu.Lock()
 	book := pg.book
-	if m := pg.current(); book != nil && m != nil && m.Name() == pg.bookOf {
-		asks, bids, err := book.Best(bookDepth)
-		var sides [2][]libwallet.BookOrder
-		for i := range sides {
-			if err == nil {
-				sides[i], err = book.Side(i == 1)
-			}
+	pg.mu.Unlock()
+	if book == nil {
+		return
+	}
+	asks, bids, err := book.Best(bookDepth)
+	var sides [2][]libwallet.BookOrder
+	for i := range sides {
+		if err == nil {
+			sides[i], err = book.Side(i == 1)
 		}
+	}
+	pg.mu.Lock()
+	if m := pg.current(); pg.book == book && m != nil && m.Name() == pg.bookOf { // still the one shown
 		if err != nil {
 			pg.book, pg.bookOf = nil, ""
 			pg.dropOrders()
@@ -303,11 +315,17 @@ func (pg *MarketsPage) HandleUserInteractions(gtx C) {
 // pick shows another market.
 func (pg *MarketsPage) pick(name string) {
 	pg.mu.Lock()
-	pg.picked, pg.usd = name, ""
-	pg.block, pg.blockRead, pg.bookErr = nil, false, nil
-	pg.dropOrders()
+	pg.picked = name
+	pg.dropMarket()
 	pg.mu.Unlock()
 	pg.refreshSoon()
+}
+
+// dropMarket forgets what was read for the market shown before; pg.mu held.
+func (pg *MarketsPage) dropMarket() {
+	pg.usd = ""
+	pg.block, pg.blockRead, pg.bookErr = nil, false, nil
+	pg.dropOrders()
 }
 
 // Layout draws the page.

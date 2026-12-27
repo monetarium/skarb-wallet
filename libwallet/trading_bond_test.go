@@ -411,6 +411,13 @@ func TestLastPenalty(t *testing.T) {
 			t.Errorf("%d later notes: %+v %v after reads of %v, want %v", later, p, err, reads, want)
 		}
 	}
+	reads = nil
+	if p, err := findPenalty(func(n int) ([]*db.Notification, []*db.Notification, error) {
+		reads = append(reads, n)
+		return make([]*db.Notification, 0), nil, nil
+	}); p != nil || err != nil || !slices.Equal(reads, []int{penaltyNotes}) {
+		t.Errorf("no notes: %+v %v after reads of %v", p, err, reads)
+	}
 	failed := errors.New("db closed")
 	if _, err := findPenalty(func(int) ([]*db.Notification, []*db.Notification, error) { return nil, nil, failed }); !errors.Is(err, failed) {
 		t.Errorf("a failed read: %v", err)

@@ -458,6 +458,10 @@ func TestMarketsPageMarketsGone(t *testing.T) {
 	pg.shown = true
 	refreshed(pg)
 	f.markets, f.openErr = twoMarkets()[1:], errors.New("no")
+	pg.readMarkets()
+	if pg.hasBook {
+		t.Error("VAR/BTC gone: its book counts as VAR/LTC's until the next one opens")
+	}
 	refreshed(pg)
 	if got := shownOrders(pg); got != [2]uint64{} {
 		t.Errorf("VAR/BTC gone: its orders %v under VAR/LTC", got)

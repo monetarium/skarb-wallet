@@ -3,6 +3,7 @@
 package libwallet
 
 import (
+	"encoding/hex"
 	"slices"
 	"testing"
 	"time"
@@ -33,7 +34,7 @@ func (h *tradingHarness) pastEpoch(t *testing.T, id string) *TradingOrder {
 	var o *TradingOrder
 	waitFor(t, "the end of the order's epoch", time.Minute, func() bool {
 		var err error
-		if o, err = h.mgr.TradingOrder(id); err != nil {
+		if o, err = h.order(id); err != nil {
 			t.Fatal(err)
 		}
 		return o.Status != OrderPending
@@ -48,7 +49,7 @@ func (h *tradingHarness) cancel(t *testing.T, id string) {
 		t.Fatal(err)
 	}
 	waitFor(t, "the cancel", 2*time.Minute, func() bool {
-		o, err := h.mgr.TradingOrder(id)
+		o, err := h.order(id)
 		return err == nil && o.Status == OrderCanceled
 	})
 }
@@ -349,11 +350,29 @@ func TestOrderKinds(t *testing.T) {
 	if err != nil {
 		t.Fatalf("after Skarb's lock: %v", err)
 	}
-	if o := h.pastEpoch(t, id); o.Status != OrderBooked || h.mgr.OpenTradingOrders() != 1 {
-		t.Errorf("after Skarb's lock: status %v, %d open", o.Status, h.mgr.OpenTradingOrders())
+	if o := h.pastEpoch(t, id); o.Status != OrderBooked || openOrderCount(h.mgr) != 1 {
+		t.Errorf("after Skarb's lock: status %v, %d open", o.Status, openOrderCount(h.mgr))
 	}
 	h.cancel(t, id)
 	for _, id := range left {
 		cancelBooked(t, r.cp, id)
 	}
+}
+
+// order reads one order, running or past.
+func (h *tradingHarness) order(id string) (*TradingOrder, error) {
+	c := h.mgr.runningCore()
+	if c == nil {
+		return nil, ErrTradingNotRunning
+	}
+	oid, err := hex.DecodeString(id)
+	if err != nil {
+		return nil, err
+	}
+	o, err := c.Order(oid)
+	if err != nil {
+		return nil, err
+	}
+	t := tradingOrder(dexNets[h.mgr.NetType()], o)
+	return &t, nil
 }

@@ -2,5 +2,5 @@
 
 package libwallet
 
-// ActiveMatches lists none: a mobile build has no DEX client.
-func (mgr *AssetsManager) ActiveMatches() []ActiveMatch { return nil }
+// OpenTrades is none: a mobile build has no DEX client.
+func (mgr *AssetsManager) OpenTrades() ([]ActiveMatch, int) { return nil, 0 }

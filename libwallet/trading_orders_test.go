@@ -549,7 +549,6 @@ func TestOrdersNoCore(t *testing.T) {
 		"fees":      func() error { _, err := mgr.TradingOrderFees(NewOrder{}); return err },
 		"place":     func() error { _, err := mgr.TradingPlaceOrder(NewOrder{}, "pass", nil); return err },
 		"cancel":    func() error { return mgr.TradingCancelOrder("00") },
-		"order":     func() error { _, err := mgr.TradingOrder("00"); return err },
 		"open":      func() error { _, err := mgr.TradingOpenOrders(); return err },
 		"past":      func() error { _, err := mgr.TradingPastOrders(); return err },
 		"notes":     func() error { _, err := mgr.TradingOrderNotes("00"); return err },
@@ -562,7 +561,7 @@ func TestOrdersNoCore(t *testing.T) {
 				t.Errorf("%s, %s: %v", when, name, err)
 			}
 		}
-		if n := mgr.OpenTradingOrders(); n != 0 {
+		if n := openOrderCount(mgr); n != 0 {
 			t.Errorf("%s: %d open orders", when, n)
 		}
 	}

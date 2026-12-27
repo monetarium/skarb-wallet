@@ -1664,7 +1664,7 @@ func TestSwapsAfterSend(t *testing.T) {
 		}
 		return !notes.last(NoteMatchesRefunded).IsZero()
 	})
-	o, err := h.mgr.TradingOrder(id.String())
+	o, err := h.order(id.String())
 	if err != nil {
 		t.Fatal(err)
 	}

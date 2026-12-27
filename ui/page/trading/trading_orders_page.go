@@ -55,6 +55,7 @@ type OrdersPage struct {
 	running    bool
 	err        error
 	open, past []libwallet.TradingOrder
+	openRead   bool      // open was read, so none means none
 	pastRead   time.Time // when past was read
 	pastFor    string    // the open orders then, by ID
 	canceling  map[string]bool
@@ -129,7 +130,7 @@ func (pg *OrdersPage) refresh() {
 	pg.mu.Lock()
 	pg.running, pg.err = running && !errors.Is(err, libwallet.ErrTradingNotRunning), err
 	if err == nil { // a failed read keeps the last ones under its error
-		pg.open = open
+		pg.open, pg.openRead = open, true
 		if readPast {
 			pg.past, pg.pastFor, pg.pastRead = past, ids.String(), time.Now()
 		}
@@ -258,6 +259,18 @@ func (pg *OrdersPage) shownOrders() []libwallet.TradingOrder {
 		return pg.past
 	}
 	return pg.open
+}
+
+// emptyText is the key of the tab's line for no orders, empty before they were
+// read; pg.mu held.
+func (pg *OrdersPage) emptyText() string {
+	switch {
+	case pg.history && !pg.pastRead.IsZero():
+		return values.StrNoPastOrders
+	case !pg.history && pg.openRead:
+		return values.StrNoOpenOrders
+	}
+	return ""
 }
 
 func (pg *OrdersPage) rowClick(id string) *cryptomaterial.Clickable {
@@ -486,8 +499,8 @@ func (pg *OrdersPage) Layout(gtx C) D {
 		pg.show()
 	}
 	pg.mu.Lock()
-	running, history, opened, notes := pg.running, pg.history, pg.opened, pg.notes
-	orders := pg.shownOrders()
+	running, opened, notes := pg.running, pg.opened, pg.notes
+	orders, empty := pg.shownOrders(), pg.emptyText()
 	failed := pg.cancelErr
 	if pg.err != nil {
 		failed = orderErrLine(pg.err)
@@ -507,14 +520,10 @@ func (pg *OrdersPage) Layout(gtx C) D {
 				l.Color = pg.Theme.Color.Danger
 				rows = append(rows, l.Layout)
 			}
-			if len(orders) == 0 {
-				key := values.StrNoOpenOrders
-				if history {
-					key = values.StrNoPastOrders
-				}
-				rows = append(rows, pg.Theme.Body1(values.String(key)).Layout)
-			} else {
+			if len(orders) > 0 {
 				rows = append(rows, func(gtx C) D { return pg.header(gtx, widths) })
+			} else if empty != "" {
+				rows = append(rows, pg.Theme.Body1(values.String(empty)).Layout)
 			}
 			head := len(rows)
 			return cryptomaterial.LinearLayout{
