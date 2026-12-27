@@ -444,7 +444,12 @@ func (pg *Page) initModalWalletSelector(wallet sharedW.Asset) {
 		SetChangedCallback(func(w sharedW.Asset) {
 			pg.selectedWallet = w
 			if pg.accountDropdown != nil {
-				pg.accountDropdown.Setup(w, pg.sourceAccount)
+				// A new block calls this too: keep the account picked.
+				account := pg.accountDropdown.SelectedAccount()
+				if account == nil || account.WalletID != w.GetWalletID() {
+					account = pg.sourceAccount
+				}
+				pg.accountDropdown.Setup(w, account)
 				go pg.feeRateSelector.UpdatedFeeRate(pg.selectedWallet)
 				pg.setAssetTypeForRecipients()
 			}

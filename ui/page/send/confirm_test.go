@@ -33,6 +33,8 @@ type draftWallet struct {
 	// middle of building it.
 	added func()
 	sent  chan map[string]int64
+	// listeners hear of transactions and blocks.
+	listeners []*sharedW.TxAndBlockNotificationListener
 }
 
 func (w *draftWallet) GetAssetType() libutils.AssetType               { return libutils.DCRWalletAsset }
@@ -46,7 +48,8 @@ func (w *draftWallet) ReadInt32ConfigValueForKey(string, int32) int32 { return -
 func (w *draftWallet) ToAmount(v int64) sharedW.AssetAmount           { return dcr.Amount(v) }
 func (w *draftWallet) CurrentAddress(int32) (string, error)           { return "", errors.New("no address") }
 func (w *draftWallet) RemoveTxAndBlockNotificationListener(string)    {}
-func (w *draftWallet) AddTxAndBlockNotificationListener(*sharedW.TxAndBlockNotificationListener, string) error {
+func (w *draftWallet) AddTxAndBlockNotificationListener(l *sharedW.TxAndBlockNotificationListener, _ string) error {
+	w.listeners = append(w.listeners, l)
 	return nil
 }
 func (w *draftWallet) GetAccount(n int32) (*sharedW.Account, error) {
@@ -186,5 +189,27 @@ func TestNoConfirmWithoutRecipient(t *testing.T) {
 	}
 	if pg.recipients[1].amount.amountErrorText == "" {
 		t.Error("the page does not say why")
+	}
+}
+
+// TestSourceAccountKept: a new block leaves the source account the user picked,
+// also if nothing has been built from it yet.
+func TestSourceAccountKept(t *testing.T) {
+	w := &draftWallet{}
+	pg := draftPage(t, w)
+	accounts, _ := w.GetAccountsRaw()
+	pg.accountDropdown.Setup(w, accounts.Accounts[1])
+	frame(pg) // the page starts to listen
+	if len(w.listeners) == 0 {
+		t.Fatal("no listener")
+	}
+	for _, l := range w.listeners {
+		if l.OnBlockAttached != nil {
+			l.OnBlockAttached(1, 1)
+		}
+	}
+	frame(pg)
+	if got := pg.accountDropdown.SelectedAccount().Name; got != "savings" {
+		t.Errorf("the source account is %q after a block, want %q", got, "savings")
 	}
 }
