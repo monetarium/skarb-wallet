@@ -1020,6 +1020,7 @@ const EN = `
 "swapWarnMarketSell" = "Market sell"
 "swapWarnRow" = "%s · %s/%s, %s %s"
 "swapWarnRedeemBy" = "Redeem by %s"
+"swapWarnRefundSent" = "Refund sent, waiting for its confirmation"
 "swapWarnStrike" = "Your swap or redeem is still due. If you quit now, the match can fail and your VARDEX account can get a strike."
 "swapWarnStrikeSyncOff" = "Your swap or redeem is still due. If sync stays off, the match can fail and your VARDEX account can get a strike."
 "swapWarnKeepRunning" = "Keep Skarb running"

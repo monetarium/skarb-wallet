@@ -32,6 +32,12 @@ func TestSwapWarningText(t *testing.T) {
 		t.Errorf("strike, network or sync line with none due:\n%s", got)
 	}
 
+	refund := libwallet.ActiveMatch{Base: "VAR", Quote: "BTC", Qty: 1e8, RedeemBy: at, RefundSent: true}
+	got = swapWarningText([]libwallet.ActiveMatch{refund}, WarnQuit, "", "")
+	if want := "Market buy · VAR/BTC, 1 VAR\n" + values.String(values.StrSwapWarnRefundSent); got != want {
+		t.Errorf("a refund not confirmed yet: %q, want %q, with no redeem deadline", got, want)
+	}
+
 	sell.OwnStepDue = true
 	got = swapWarningText([]libwallet.ActiveMatch{sell, buy}, WarnNetworkSwitch, libutils.Mainnet.Display(), libutils.Testnet.Display())
 	for _, want := range []string{"Swaps on Mainnet do not progress while Skarb is on Testnet.", "If you quit now"} {

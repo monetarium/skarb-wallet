@@ -70,8 +70,8 @@ func (swapWarningModal) KeysToHandle() []event.Filter {
 
 // swapWarningText is the warning's body: first the network line for a switch
 // or the sync line at a start with sync off; then a row per match with its
-// redeem deadline; then the strike line while a match waits on the user's own
-// swap or redeem.
+// redeem deadline, or its refund's wait; then the strike line while a match
+// waits on the user's own swap or redeem.
 func swapWarningText(matches []libwallet.ActiveMatch, kind SwapWarning, curNet, newNet string) string {
 	var paras []string
 	switch kind {
@@ -85,8 +85,11 @@ func swapWarningText(matches []libwallet.ActiveMatch, kind SwapWarning, curNet, 
 		// shortcut: 8 decimals, as VAR, BTC and LTC, Skarb's only DEX coins; a base
 		// coin of another scale needs asset.UnitInfo in activeMatchRows.
 		qty := strconv.FormatFloat(dcrutil.Amount(m.Qty).ToCoin(), 'f', -1, 64)
-		paras = append(paras, values.StringF(values.StrSwapWarnRow, orderTypeLabel(m), m.Base, m.Quote, qty, m.Base)+
-			"\n"+values.StringF(values.StrSwapWarnRedeemBy, m.RedeemBy.Local().Format("2006-01-02 15:04")))
+		next := values.StringF(values.StrSwapWarnRedeemBy, m.RedeemBy.Local().Format("2006-01-02 15:04"))
+		if m.RefundSent {
+			next = values.String(values.StrSwapWarnRefundSent)
+		}
+		paras = append(paras, values.StringF(values.StrSwapWarnRow, orderTypeLabel(m), m.Base, m.Quote, qty, m.Base)+"\n"+next)
 		due = due || m.OwnStepDue
 	}
 	if due {

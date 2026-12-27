@@ -49,6 +49,7 @@ func activeMatchRows(net dex.Network, orders map[string][]*core.Order) (rows []A
 					Qty:        m.Qty,
 					RedeemBy:   redeemBy(net, m.Side, m.Stamp),
 					OwnStepDue: ownStepDue(m),
+					RefundSent: m.Refund != nil,
 				})
 			}
 		}

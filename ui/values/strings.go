@@ -1123,6 +1123,7 @@ const (
 	StrSwapWarnMarketSell                    = "swapWarnMarketSell"
 	StrSwapWarnRow                           = "swapWarnRow"
 	StrSwapWarnRedeemBy                      = "swapWarnRedeemBy"
+	StrSwapWarnRefundSent                    = "swapWarnRefundSent"
 	StrSwapWarnStrike                        = "swapWarnStrike"
 	StrSwapWarnStrikeSyncOff                 = "swapWarnStrikeSyncOff"
 	StrSwapWarnKeepRunning                   = "swapWarnKeepRunning"
