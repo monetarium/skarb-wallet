@@ -66,7 +66,7 @@ func mostLots(c orderCore, host string, m *TradingMarket, f OrderForm, side []Bo
 	case f.Market:
 		wallet, err = mostMarketBuy(side, m.LotSize, maxBuy)
 	default:
-		wallet, err = maxBuy(m.roundRate(f.Price))
+		wallet, err = maxBuy(m.roundRate(f.Price, false))
 	}
 	if err != nil {
 		return MostLots{}, err

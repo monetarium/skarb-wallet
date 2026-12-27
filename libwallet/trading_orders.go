@@ -52,7 +52,7 @@ func (m *TradingMarket) OrderQuote(f OrderForm, side []BookOrder) (q OrderQuote,
 	if qty == 0 || hi > 0 || qty > math.MaxInt64 {
 		return q, false
 	}
-	rate, estimate := m.roundRate(f.Price), uint64(0)
+	rate, estimate := m.roundRate(f.Price, f.Sell), uint64(0)
 	if f.Market {
 		var held uint64
 		if rate, estimate, held = fill(side, qty); held < qty {
@@ -87,29 +87,36 @@ func (m *TradingMarket) OrderQuote(f OrderForm, side []BookOrder) (q OrderQuote,
 // below the market's lowest, which core and the server refuse. The book's can
 // be: the server keeps the orders booked before its lowest price went up.
 func (m *TradingMarket) PriceTooLow(f OrderForm, q OrderQuote) bool {
-	rate := f.Price
 	if f.Market {
-		rate = q.Order.Rate
+		return q.Order.Rate > 0 && q.Order.Rate < m.MinPrice
 	}
-	return rate > 0 && rate < m.MinPrice
+	return f.Price > 0 && f.Price < m.MinPrice && m.roundRate(f.Price, f.Sell) < m.MinPrice
 }
 
-// roundRate is the price rounded down to the market's rate step.
-func (m *TradingMarket) roundRate(rate uint64) uint64 {
-	if m.RateStep == 0 {
+// roundRate is the price on the market's rate step, never worse for the user: a
+// sell's rounded up, a buy's down. 0 if none is that high.
+func (m *TradingMarket) roundRate(rate uint64, sell bool) uint64 {
+	if m.RateStep == 0 || rate%m.RateStep == 0 {
 		return rate
 	}
-	return rate - rate%m.RateStep
+	down := rate - rate%m.RateStep
+	if !sell {
+		return down
+	}
+	if down > math.MaxUint64-m.RateStep {
+		return 0
+	}
+	return down + m.RateStep
 }
 
 // FirstPrice is the price the form starts from: the best of the other side,
 // else the last trade's, else 0.
-func (m *TradingMarket) FirstPrice(side []BookOrder) uint64 {
+func (m *TradingMarket) FirstPrice(sell bool, side []BookOrder) uint64 {
 	switch {
 	case len(side) > 0:
-		return m.roundRate(side[0].Rate)
+		return m.roundRate(side[0].Rate, sell)
 	case m.Spot != nil:
-		return m.roundRate(m.Spot.Rate)
+		return m.roundRate(m.Spot.Rate, sell)
 	}
 	return 0
 }
@@ -154,7 +161,7 @@ func (m *TradingMarket) CountsTwice(f OrderForm, side []BookOrder) bool {
 	if f.Market || f.Immediate {
 		return true
 	}
-	price := m.roundRate(f.Price)
+	price := m.roundRate(f.Price, f.Sell)
 	if price == 0 || len(side) == 0 {
 		return false
 	}

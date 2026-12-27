@@ -199,7 +199,7 @@ func (pg *MarketsPage) followForm(clicked bool) *orderTerms {
 	}
 	if f.pricePending && pg.hasBook {
 		f.pricePending = false
-		if rate := m.FirstPrice(side); rate > 0 {
+		if rate := m.FirstPrice(f.selling(), side); rate > 0 {
 			f.setPrice(rateText(rate))
 		}
 	}

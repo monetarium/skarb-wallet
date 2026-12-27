@@ -430,6 +430,7 @@ func TestLowestPrice(t *testing.T) {
 		{"buy, a step below", values.DefaultLanguage, values.StrBuy, values.StrLimit, 120, 110, false, "The lowest price on this market is 0.00000120 BTC."},
 		{"an atom below", values.DefaultLanguage, values.StrBuy, values.StrLimit, 120, 119, false, "The lowest price on this market is 0.00000120 BTC."},
 		{"sell, immediate", localizable.UKRAINIAN, values.StrSell, values.StrLimit, 120, 110, true, "Найнижча ціна на цьому ринку: 0,00000120 BTC."},
+		{"sell, rounded up to it", values.DefaultLanguage, values.StrSell, values.StrLimit, 120, 111, false, ""},
 		{"at it", values.DefaultLanguage, values.StrBuy, values.StrLimit, 120, 120, false, ""},
 		{"none known", values.DefaultLanguage, values.StrBuy, values.StrLimit, 0, step, false, ""},
 		{"market, an old order below it", values.DefaultLanguage, values.StrBuy, values.StrOrderMarket, 120, 110, false, "The lowest price on this market is 0.00000120 BTC."},

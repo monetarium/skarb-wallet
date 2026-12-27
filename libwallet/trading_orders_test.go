@@ -94,6 +94,8 @@ func TestOrderFormAmounts(t *testing.T) {
 			OrderQuote{Order: ord(false, false, 120), Give: 72000, Get: 3 * lot}, true},
 		{"limit sell, immediate", OrderForm{Sell: true, Immediate: true, Lots: 3, Price: 240}, 1, bids,
 			OrderQuote{Order: ord(true, true, 240), Give: 3 * lot, Get: 144000}, true},
+		{"limit sell, rate step 10", OrderForm{Sell: true, Lots: 3, Price: 231}, 10, bids,
+			OrderQuote{Order: ord(true, false, 240), Give: 3 * lot, Get: 144000}, true},
 		{"market buy", OrderForm{Market: true, Lots: 3}, 1, asks,
 			OrderQuote{Order: ord(false, true, 124), Give: 74200, GiveMost: 74400, Get: 3 * lot}, true},
 		{"market sell", OrderForm{Sell: true, Market: true, Lots: 3}, 1, bids,
@@ -164,19 +166,68 @@ func TestOrderFormAmounts(t *testing.T) {
 }
 
 // TestLimitFirstPrice: the best price of the other side, else the last
-// trade's, else none; on the market's rate step.
+// trade's, else none; on the market's rate step, a sell's rounded up.
 func TestLimitFirstPrice(t *testing.T) {
 	m := varBTC()
 	m.RateStep = 10
-	if got := m.FirstPrice(nil); got != 0 {
+	if got := m.FirstPrice(false, nil); got != 0 {
 		t.Errorf("no book, no trades: %d", got)
 	}
 	m.Spot = &TradingSpot{Rate: 1234}
-	if got := m.FirstPrice(nil); got != 1230 {
-		t.Errorf("the last trade's: %d, want 1230", got)
+	for sell, want := range map[bool]uint64{false: 1230, true: 1240} {
+		if got := m.FirstPrice(sell, nil); got != want {
+			t.Errorf("the last trade's, sell %v: %d, want %d", sell, got, want)
+		}
+		if got := m.FirstPrice(sell, []BookOrder{{1250, lot}, {1260, lot}}); got != 1250 {
+			t.Errorf("the best, sell %v: %d, want 1250", sell, got)
+		}
 	}
-	if got := m.FirstPrice([]BookOrder{{1250, lot}, {1260, lot}}); got != 1250 {
-		t.Errorf("the best: %d, want 1250", got)
+}
+
+// TestRoundRate: an order is never worse than the price typed: a sell's goes up
+// to the rate step, a buy's down; and the lowest price is held against that.
+func TestRoundRate(t *testing.T) {
+	const top = math.MaxUint64
+	for _, c := range []struct{ step, price, buy, sell uint64 }{
+		{1000, 100_999, 100_000, 101_000},
+		{1000, 100_001, 100_000, 101_000},
+		{1000, 101_000, 101_000, 101_000},
+		{1000, 999, 0, 1000},
+		{1000, 0, 0, 0},
+		{0, 1234, 1234, 1234},
+		{1, 1234, 1234, 1234},
+		{1000, top, top - 615, 0}, // no step above it
+		{1000, top - 1615, top - 1615, top - 1615},
+		{1000, top - 1000, top - 1615, top - 615},
+	} {
+		m := &TradingMarket{RateStep: c.step}
+		if buy, sell := m.roundRate(c.price, false), m.roundRate(c.price, true); buy != c.buy || sell != c.sell {
+			t.Errorf("%d at step %d: buy %d, sell %d; want %d and %d", c.price, c.step, buy, sell, c.buy, c.sell)
+		}
+	}
+
+	m := &TradingMarket{RateStep: 1000, MinPrice: 2000}
+	for _, c := range []struct {
+		price     uint64
+		sell, low bool
+	}{
+		{1800, true, false}, {1800, false, true},
+		{1000, true, true}, {999, false, true}, {999, true, true},
+		{2000, true, false}, {2000, false, false}, {2999, false, false},
+		{0, true, false}, {0, false, false}, {top, true, false},
+	} {
+		if got := m.PriceTooLow(OrderForm{Sell: c.sell, Price: c.price}, OrderQuote{}); got != c.low {
+			t.Errorf("%d, sell %v: too low %v", c.price, c.sell, got)
+		}
+	}
+
+	// A sell typed over the best bid goes out a step above it, and does not fill.
+	m = &TradingMarket{RateStep: 1000}
+	bids := []BookOrder{{Rate: 5000, Qty: lot}}
+	for price, want := range map[uint64]bool{4001: true, 5000: true, 5001: false} {
+		if got := m.CountsTwice(OrderForm{Sell: true, Price: price}, bids); got != want {
+			t.Errorf("a sell at %d against a bid at 5000: counted twice %v", price, got)
+		}
 	}
 }
 
