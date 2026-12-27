@@ -26,6 +26,7 @@ type fakeOrders struct {
 	status    *libwallet.BondStatus // nil: an account that can trade
 	wait      libwallet.WalletWait
 	most      libwallet.MostLots
+	mostAsks  int
 	feeErr    error
 	split     bool
 	feesAsked []libwallet.NewOrder
@@ -52,7 +53,14 @@ func (f *fakeOrders) TradingWalletsReady(*libwallet.TradingMarket) (libwallet.Wa
 func (f *fakeOrders) TradingMostLots(*libwallet.TradingMarket, libwallet.OrderForm, []libwallet.BookOrder) (libwallet.MostLots, error) {
 	f.omu.Lock()
 	defer f.omu.Unlock()
+	f.mostAsks++
 	return f.most, nil
+}
+
+func (f *fakeOrders) mostAsked() int {
+	f.omu.Lock()
+	defer f.omu.Unlock()
+	return f.mostAsks
 }
 
 func (f *fakeOrders) TradingOrderFees(o libwallet.NewOrder) (libwallet.OrderFees, error) {
@@ -405,6 +413,70 @@ func TestOrderDialogCopy(t *testing.T) {
 	ended()
 	if pg.form.ended {
 		t.Error("the page left: the line is kept for its return")
+	}
+}
+
+// TestLowestPrice: below the market's lowest price the form says so, asks core
+// for nothing and opens no dialog; at it, or with none known, the order goes.
+func TestLowestPrice(t *testing.T) {
+	defer values.SetUserLanguage(values.DefaultLanguage)
+	const step = 10
+	for _, c := range []struct {
+		name, lang, side, kind string
+		min, price             uint64 // of a market order, the book's
+		immediate              bool
+		line                   string // empty: the order goes
+	}{
+		{"buy, a step below", values.DefaultLanguage, values.StrBuy, values.StrLimit, 120, 110, false, "The lowest price on this market is 0.00000120 BTC."},
+		{"an atom below", values.DefaultLanguage, values.StrBuy, values.StrLimit, 120, 119, false, "The lowest price on this market is 0.00000120 BTC."},
+		{"sell, immediate", localizable.UKRAINIAN, values.StrSell, values.StrLimit, 120, 110, true, "Найнижча ціна на цьому ринку: 0,00000120 BTC."},
+		{"at it", values.DefaultLanguage, values.StrBuy, values.StrLimit, 120, 120, false, ""},
+		{"none known", values.DefaultLanguage, values.StrBuy, values.StrLimit, 0, step, false, ""},
+		{"market, an old order below it", values.DefaultLanguage, values.StrBuy, values.StrOrderMarket, 120, 110, false, "The lowest price on this market is 0.00000120 BTC."},
+		{"market, at it", values.DefaultLanguage, values.StrSell, values.StrOrderMarket, 120, 120, false, ""},
+	} {
+		values.SetUserLanguage(c.lang)
+		f := formMarkets()
+		for i := range f.markets {
+			f.markets[i].RateStep, f.markets[i].MinPrice = step, c.min
+		}
+		pg, win := formPage(t, f)
+		book := []libwallet.BookOrder{{Rate: c.price, Qty: 600e8}}
+		f.setBook(book, book)
+		pg.form.side.SetSelectedSegment(c.side)
+		pg.form.kind.SetSelectedSegment(c.kind)
+		formFrame(pg)
+		formSettle(t, pg)
+		asked := f.mostAsked()
+		pg.form.immediate.Value = c.immediate
+		pg.form.price.Editor.SetText(rateText(c.price))
+		pg.form.lots.Editor.SetText("2")
+		formSettle(t, pg)
+		pg.form.create().Click()
+		formFrame(pg)
+		if c.line == "" {
+			if shown := c.kind == values.StrLimit && pg.form.price.HasError(); shown || len(win.shown) != 1 {
+				t.Errorf("%s: %d dialogs, field error %v", c.name, len(win.shown), shown)
+			}
+			continue
+		}
+		pg.mu.Lock()
+		m := *pg.current()
+		pg.mu.Unlock()
+		if got := lowestPrice(&m); got != c.line || !pg.form.price.HasError() {
+			t.Errorf("%s: %q, want %q; shown %v", c.name, got, c.line, pg.form.price.HasError())
+		}
+		if n := f.mostAsked() - asked; n != 0 || f.asks() != 0 || len(win.shown) != 0 || pg.form.create().Enabled() {
+			t.Errorf("%s: asked for the lots %d times, the fees %d; %d dialogs, Create on %v", c.name, n, f.asks(), len(win.shown), pg.form.create().Enabled())
+		}
+		// Raised to it, the line goes and the figures are asked for.
+		if c.kind == values.StrLimit {
+			pg.form.price.Editor.SetText(rateText(c.min))
+			formSettle(t, pg)
+			if pg.form.price.HasError() || f.asks() != 1 || !pg.form.create().Enabled() {
+				t.Errorf("%s, then at it: field error %v, fees asked %d times", c.name, pg.form.price.HasError(), f.asks())
+			}
+		}
 	}
 }
 

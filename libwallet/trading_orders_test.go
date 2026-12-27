@@ -150,6 +150,11 @@ func TestOrderFormAmounts(t *testing.T) {
 			t.Errorf("most lots, %s: %+v %v, want %+v", c.name, got, err, want)
 		}
 	}
+	for _, none := range []string{`var wallet MaxOrder error: error parsing unspent outputs: insufficient funds. 0 VAR available to spend in account "trading"`, "var wallet MaxOrder error: no funds available"} {
+		if got, err := mostLots(&orderCoreStub{err: errors.New(none), limit: 2}, "host", m, OrderForm{Sell: true, Price: 1}, bids); err != nil || got != (MostLots{}) {
+			t.Errorf("a sell with no VAR to spend: %+v %v, want 0 lots by the wallet", got, err)
+		}
+	}
 	failed := errors.New("no fee rate")
 	for _, f := range []OrderForm{{Market: true}, {Price: 1}, {Sell: true}} {
 		if _, err := mostLots(&orderCoreStub{err: failed}, "host", m, f, asks); !errors.Is(err, failed) {

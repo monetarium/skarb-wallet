@@ -16,6 +16,7 @@ type TradingMarket struct {
 	BaseID, QuoteID   uint32
 	LotSize, RateStep uint64
 	ParcelSize        uint32       // lots of a parcel, the server's unit for an account's limit
+	MinPrice          uint64       // the lowest price of an order, a multiple of RateStep; 0: unknown
 	Spot              *TradingSpot // nil: no trades yet
 }
 

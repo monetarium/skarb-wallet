@@ -83,6 +83,17 @@ func (m *TradingMarket) OrderQuote(f OrderForm, side []BookOrder) (q OrderQuote,
 	return q, true
 }
 
+// PriceTooLow is whether the form's price, or a market order's price limit, is
+// below the market's lowest, which core and the server refuse. The book's can
+// be: the server keeps the orders booked before its lowest price went up.
+func (m *TradingMarket) PriceTooLow(f OrderForm, q OrderQuote) bool {
+	rate := f.Price
+	if f.Market {
+		rate = q.Order.Rate
+	}
+	return rate > 0 && rate < m.MinPrice
+}
+
 // roundRate is the price rounded down to the market's rate step.
 func (m *TradingMarket) roundRate(rate uint64) uint64 {
 	if m.RateStep == 0 {

@@ -132,6 +132,11 @@ func (f *orderForm) shownFees() *libwallet.OrderFees {
 	return f.fees
 }
 
+// lowestPrice says that no order goes below the market's lowest price.
+func lowestPrice(m *libwallet.TradingMarket) string {
+	return values.StringF(values.StrLowestPrice, rateText(m.MinPrice)+" "+m.Quote)
+}
+
 // change drops what core answered for the form as it was; the page's mu is
 // held.
 func (f *orderForm) change() {
@@ -212,15 +217,19 @@ func (pg *MarketsPage) followForm(clicked bool) *orderTerms {
 			e.SetError("")
 		}
 	}
+	q, ok := m.OrderQuote(o, side)
+	low := m.PriceTooLow(o, q)
+	ok = ok && !low && (!o.Market || pg.hasBook)
 	fieldErr(&f.price, o.Price == 0 && f.lastPrice != "")
+	if low {
+		f.price.SetError(lowestPrice(&m))
+	}
 	fieldErr(&f.lots, o.Lots == 0 && f.lots.Editor.Text() != "")
 
-	q, ok := m.OrderQuote(o, side)
-	ok = ok && (!o.Market || pg.hasBook)
 	defer func() {
 		f.create().SetEnabled(!blocked && ok && (f.most == nil || o.Lots <= f.most.Lots))
 	}()
-	if blocked || o.Market && !pg.hasBook {
+	if blocked || low || o.Market && !pg.hasBook {
 		return nil
 	}
 	fees := f.shownFees()
@@ -555,7 +564,8 @@ func (pg *MarketsPage) formCard(m *libwallet.TradingMarket) layout.Widget {
 		side = pg.sides[1]
 	}
 	q, ok := m.OrderQuote(o, side)
-	ok = ok && (!o.Market || pg.hasBook)
+	low := m.PriceTooLow(o, q)
+	ok = ok && !low && (!o.Market || pg.hasBook)
 	t := orderTerms{base: m.Base, quoteCoin: m.Quote, form: o, quote: q, usd: pg.giveUSD(o, q)}
 
 	add(wrapRow(f.side.GroupTileLayout, f.kind.GroupTileLayout))
@@ -585,6 +595,9 @@ func (pg *MarketsPage) formCard(m *libwallet.TradingMarket) layout.Widget {
 			key = values.StrLotsBidFor
 		}
 		line(values.StringF(key, q.OnOffer), true)
+	}
+	if low && o.Market && pg.hasBook { // a limit order's price field says it
+		line(lowestPrice(m), true)
 	}
 	if !o.Market {
 		add(th.CheckBox(&f.immediate, values.String(values.StrImmediate)).Layout)

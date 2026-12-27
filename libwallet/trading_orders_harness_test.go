@@ -89,6 +89,12 @@ func TestOrderOneCoin(t *testing.T) {
 	})
 
 	m := h.varBTCMarket(t)
+	if none, err := h.mgr.TradingMostLots(m, OrderForm{Sell: true, Price: 500_000}, nil); err != nil || none != (MostLots{}) {
+		t.Errorf("a sell with no VAR: most lots %+v, %v, want 0 by the wallet", none, err)
+	}
+	if m.MinPrice == 0 || m.MinPrice%m.RateStep != 0 {
+		t.Errorf("lowest price %d with a rate step of %d", m.MinPrice, m.RateStep)
+	}
 	f := OrderForm{Price: 500_000}
 	most, err := h.mgr.TradingMostLots(m, f, nil)
 	if err != nil {

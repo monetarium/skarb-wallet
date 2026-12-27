@@ -1364,6 +1364,7 @@ const (
 	StrLimitOrderInfo         = "limitOrderInfo"
 	StrVARDEXAllowsLots       = "vardexAllowsLots"
 	StrLotsOnOffer            = "lotsOnOffer"
+	StrLowestPrice            = "lowestPrice"
 	StrLotsBidFor             = "lotsBidFor"
 	StrYouGive                = "youGive"
 	StrYouGet                 = "youGet"

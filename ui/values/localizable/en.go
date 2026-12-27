@@ -1243,6 +1243,7 @@ const EN = `
 "immediateInfo" = "Fill now at this price or better; the rest is not booked."
 "limitOrderInfo" = "A limit order stays in the book only while Skarb runs and is connected to VARDEX. Once Skarb has been disconnected for longer than the server's timeout, the server removes the order."
 "vardexAllowsLots" = "With your bond and open orders, VARDEX allows %d more lots now."
+"lowestPrice" = "The lowest price on this market is %s."
 "lotsOnOffer" = "Only %d lots are on offer."
 "lotsBidFor" = "There are bids for only %d lots."
 "youGive" = "You give"

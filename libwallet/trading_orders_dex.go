@@ -47,6 +47,11 @@ func (mgr *AssetsManager) TradingMostLots(m *TradingMarket, f OrderForm, side []
 
 func mostLots(c orderCore, host string, m *TradingMarket, f OrderForm, side []BookOrder) (MostLots, error) {
 	lots := func(est *core.MaxOrderEstimate, err error) (uint64, error) {
+		// shortcut: core's words, as its VAR wallet has no error value for an
+		// account with no coin to spend; its BTC and LTC ones answer 0 lots.
+		if err != nil && (strings.Contains(err.Error(), "0 VAR available to spend") || strings.Contains(err.Error(), "no funds available")) {
+			return 0, nil
+		}
 		if err != nil {
 			return 0, err
 		}

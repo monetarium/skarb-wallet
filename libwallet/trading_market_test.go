@@ -24,13 +24,14 @@ import (
 )
 
 // TestTradingMarkets: the server's markets between coins held, VAR's first;
-// the volume in the quote coin at the last rate; a market with no trades has
+// the volume in the quote coin at the last rate; the
+// lowest price rounded up to the rate step; a market with no trades has
 // no spot.
 func TestTradingMarkets(t *testing.T) {
 	x := &core.Exchange{Markets: map[string]*core.Market{
-		"a": {BaseID: btc.BipID, QuoteID: ltc.BipID, LotSize: 5},
+		"a": {BaseID: btc.BipID, QuoteID: ltc.BipID, LotSize: 5, MinimumRate: 7},
 		"b": {BaseID: mon.BipID, QuoteID: ltc.BipID, SpotPrice: &msgjson.Spot{}},
-		"c": {BaseID: mon.BipID, QuoteID: btc.BipID, LotSize: 200e8, RateStep: 10, ParcelSize: 4, SpotPrice: &msgjson.Spot{
+		"c": {BaseID: mon.BipID, QuoteID: btc.BipID, LotSize: 200e8, RateStep: 10, ParcelSize: 4, MinimumRate: 118, SpotPrice: &msgjson.Spot{
 			Stamp: 1500, Rate: 2100, Change24: 0.05, Vol24: 1000e8, High24: 2200, Low24: 1900, BookVolume: 7,
 		}},
 		"d": {BaseID: mon.BipID, QuoteID: 60},
@@ -38,11 +39,11 @@ func TestTradingMarkets(t *testing.T) {
 	}}
 	held := func(id uint32) bool { return id == mon.BipID || id == btc.BipID || id == ltc.BipID }
 	want := []TradingMarket{
-		{Base: "VAR", Quote: "BTC", BaseID: mon.BipID, QuoteID: btc.BipID, LotSize: 200e8, RateStep: 10, ParcelSize: 4, Spot: &TradingSpot{
+		{Base: "VAR", Quote: "BTC", BaseID: mon.BipID, QuoteID: btc.BipID, LotSize: 200e8, RateStep: 10, ParcelSize: 4, MinPrice: 120, Spot: &TradingSpot{
 			Rate: 2100, High24: 2200, Low24: 1900, Vol24: 1000e8, QuoteVol24: 2_100_000, Change24: 0.05, Stamp: time.UnixMilli(1500),
 		}},
 		{Base: "VAR", Quote: "LTC", BaseID: mon.BipID, QuoteID: ltc.BipID},
-		{Base: "BTC", Quote: "LTC", BaseID: btc.BipID, QuoteID: ltc.BipID, LotSize: 5},
+		{Base: "BTC", Quote: "LTC", BaseID: btc.BipID, QuoteID: ltc.BipID, LotSize: 5, MinPrice: 7},
 	}
 	if got := tradingMarkets(x, held); !reflect.DeepEqual(got, want) {
 		t.Errorf("%+v, want %+v", got, want)
