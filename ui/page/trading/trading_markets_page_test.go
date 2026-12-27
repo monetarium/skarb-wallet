@@ -77,6 +77,14 @@ func (f *fakeMarkets) TradingUSDRate(symbol string) (float64, bool) {
 	return map[string]float64{"BTC": 60_000, "LTC": 80}[symbol], f.show
 }
 
+func (b *fakeBook) Side(sell bool) ([]libwallet.BookOrder, error) {
+	asks, bids, err := b.Best(1000)
+	if sell {
+		return bids, err
+	}
+	return asks, err
+}
+
 func (b *fakeBook) Best(n int) ([]libwallet.BookOrder, []libwallet.BookOrder, error) {
 	b.f.mu.Lock()
 	defer b.f.mu.Unlock()

@@ -15,6 +15,7 @@ type TradingMarket struct {
 	Base, Quote       string
 	BaseID, QuoteID   uint32
 	LotSize, RateStep uint64
+	ParcelSize        uint32       // lots of a parcel, the server's unit for an account's limit
 	Spot              *TradingSpot // nil: no trades yet
 }
 
@@ -40,5 +41,8 @@ type BookOrder struct {
 type TradingBook interface {
 	// Best is the n best orders of each side, best first.
 	Best(n int) (asks, bids []BookOrder, err error)
+	// Side is every order the user's order can match, best first: the asks for
+	// a buy, the bids for a sell.
+	Side(sell bool) ([]BookOrder, error)
 	Close()
 }

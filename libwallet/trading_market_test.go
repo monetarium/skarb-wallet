@@ -30,7 +30,7 @@ func TestTradingMarkets(t *testing.T) {
 	x := &core.Exchange{Markets: map[string]*core.Market{
 		"a": {BaseID: btc.BipID, QuoteID: ltc.BipID, LotSize: 5},
 		"b": {BaseID: mon.BipID, QuoteID: ltc.BipID, SpotPrice: &msgjson.Spot{}},
-		"c": {BaseID: mon.BipID, QuoteID: btc.BipID, LotSize: 200e8, RateStep: 10, SpotPrice: &msgjson.Spot{
+		"c": {BaseID: mon.BipID, QuoteID: btc.BipID, LotSize: 200e8, RateStep: 10, ParcelSize: 4, SpotPrice: &msgjson.Spot{
 			Stamp: 1500, Rate: 2100, Change24: 0.05, Vol24: 1000e8, High24: 2200, Low24: 1900, BookVolume: 7,
 		}},
 		"d": {BaseID: mon.BipID, QuoteID: 60},
@@ -38,7 +38,7 @@ func TestTradingMarkets(t *testing.T) {
 	}}
 	held := func(id uint32) bool { return id == mon.BipID || id == btc.BipID || id == ltc.BipID }
 	want := []TradingMarket{
-		{Base: "VAR", Quote: "BTC", BaseID: mon.BipID, QuoteID: btc.BipID, LotSize: 200e8, RateStep: 10, Spot: &TradingSpot{
+		{Base: "VAR", Quote: "BTC", BaseID: mon.BipID, QuoteID: btc.BipID, LotSize: 200e8, RateStep: 10, ParcelSize: 4, Spot: &TradingSpot{
 			Rate: 2100, High24: 2200, Low24: 1900, Vol24: 1000e8, QuoteVol24: 2_100_000, Change24: 0.05, Stamp: time.UnixMilli(1500),
 		}},
 		{Base: "VAR", Quote: "LTC", BaseID: mon.BipID, QuoteID: ltc.BipID},
@@ -122,12 +122,20 @@ func TestTradingBook(t *testing.T) {
 	if want := []BookOrder{{99, 99}, {98, 98}, {97, 97}}; err != nil || !reflect.DeepEqual(asks, wantAsks) || !reflect.DeepEqual(bids, want) {
 		t.Errorf("asks %v, bids %v, %v; want %v and %v", asks, bids, err, wantAsks, want)
 	}
+	buy, err := b.Side(false)
+	sell, err2 := b.Side(true)
+	if err != nil || err2 != nil || len(buy) != 12 || buy[0].Rate != 100 || buy[11].Rate != 111 || !reflect.DeepEqual(sell, bids) {
+		t.Errorf("a buy can match %v (%v), a sell %v (%v)", buy, err, sell, err2)
+	}
 	feed.c <- &core.BookUpdate{}
 	told(changed)
 	close(feed.c)
 	told(changed)
 	if _, _, err := b.Best(9); !errors.Is(err, ErrTradingBookClosed) {
 		t.Errorf("after core closed the feed: %v", err)
+	}
+	if _, err := b.Side(true); !errors.Is(err, ErrTradingBookClosed) {
+		t.Errorf("a side after core closed the feed: %v", err)
 	}
 	told(ended)
 
@@ -145,6 +153,9 @@ func TestTradingBook(t *testing.T) {
 	b.ob = orderbook.NewOrderBook(dex.NewLogger("T", slog.LevelOff, nil))
 	if _, _, err := b.Best(9); err == nil {
 		t.Error("a book core has not filled yet: no error")
+	}
+	if _, err := b.Side(false); err == nil {
+		t.Error("a side of a book core has not filled yet: no error")
 	}
 }
 

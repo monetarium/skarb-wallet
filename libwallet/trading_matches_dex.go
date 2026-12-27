@@ -31,23 +31,26 @@ func (mgr *AssetsManager) ActiveMatches() []ActiveMatch {
 		log.Errorf("Reading the DEX's active orders: %v", err)
 		return nil
 	}
-	return activeMatchRows(dexNets[mgr.NetType()], orders)
+	return activeMatchRows(dexNets[mgr.NetType()], orders, time.Now())
 }
 
-func activeMatchRows(net dex.Network, orders map[string][]*core.Order) (rows []ActiveMatch) {
+func activeMatchRows(net dex.Network, orders map[string][]*core.Order, now time.Time) (rows []ActiveMatch) {
 	for _, ords := range orders {
 		for _, o := range ords {
 			for _, m := range o.Matches {
 				if !m.Active || m.IsCancel {
 					continue
 				}
+				tm := tradingMatch(net, m)
+				redeemBy, refundFrom := tm.Times(now)
 				rows = append(rows, ActiveMatch{
 					Base:       strings.ToUpper(o.BaseSymbol),
 					Quote:      strings.ToUpper(o.QuoteSymbol),
 					Limit:      o.Type == order.LimitOrderType,
 					Sell:       o.Sell,
 					Qty:        m.Qty,
-					RedeemBy:   redeemBy(net, m.Side, m.Stamp),
+					RedeemBy:   redeemBy,
+					RefundFrom: refundFrom,
 					OwnStepDue: ownStepDue(m),
 					RefundSent: m.Refund != nil,
 				})
@@ -67,6 +70,16 @@ func redeemBy(net dex.Network, side order.MatchSide, stamp uint64) time.Time {
 		return matched.Add(taker - taker/8)
 	}
 	return matched.Add(dex.LockTimeMaker(net))
+}
+
+// refundFrom is from when the user's own swap can be refunded: its lock time,
+// from the match time.
+func refundFrom(net dex.Network, side order.MatchSide, stamp uint64) time.Time {
+	matched := time.UnixMilli(int64(stamp)).UTC()
+	if side == order.Maker {
+		return matched.Add(dex.LockTimeMaker(net))
+	}
+	return matched.Add(dex.LockTimeTaker(net))
 }
 
 // ownStepDue is whether the match waits on the user's own swap or redeem,

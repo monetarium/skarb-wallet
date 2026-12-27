@@ -72,21 +72,26 @@ func TestActiveMatchRows(t *testing.T) {
 		{BaseSymbol: "var", QuoteSymbol: "btc", Type: order.LimitOrderType, Matches: []*core.Match{
 			{Active: true, Side: order.Taker, Status: order.MakerSwapCast, Qty: 100e8, Stamp: stamp},
 		}},
+		// The user's swap is out: it can be refunded from its lock time on.
+		{BaseSymbol: "var", QuoteSymbol: "btc", Type: order.LimitOrderType, Matches: []*core.Match{
+			{Active: true, Side: order.Maker, Status: order.MakerSwapCast, Qty: 700e8, Stamp: stamp, Swap: &core.Coin{StringID: "s"}},
+		}},
 		// The taker refunded, and the maker's redemption can still beat it.
 		{BaseSymbol: "var", QuoteSymbol: "btc", Type: order.LimitOrderType, Matches: []*core.Match{
-			{Active: true, Side: order.Taker, Status: order.TakerSwapCast, Qty: 300e8, Stamp: stamp, Refund: &core.Coin{}},
+			{Active: true, Side: order.Taker, Status: order.TakerSwapCast, Qty: 300e8, Stamp: stamp, Refund: &core.Coin{StringID: "r"}},
 		}},
 		// The maker's redemption beat the refund: core cleared it, to redeem.
 		{BaseSymbol: "var", QuoteSymbol: "btc", Type: order.LimitOrderType, Matches: []*core.Match{
-			{Active: true, Side: order.Taker, Status: order.MakerRedeemed, Revoked: true, Qty: 500e8, Stamp: stamp},
+			{Active: true, Side: order.Taker, Status: order.MakerRedeemed, Revoked: true, Qty: 500e8, Stamp: stamp, CounterSwap: &core.Coin{StringID: "c"}},
 		}},
 		{BaseSymbol: "var", QuoteSymbol: "btc", Type: order.LimitOrderType}, // booked, no match
 	}}
-	got := activeMatchRows(dex.Mainnet, orders)
+	got := activeMatchRows(dex.Mainnet, orders, at)
 	want := []ActiveMatch{
 		{Base: "VAR", Quote: "BTC", Limit: true, Sell: true, Qty: 200e8, RedeemBy: at.Add(7 * time.Hour), OwnStepDue: true},
 		{Base: "VAR", Quote: "LTC", Qty: 800e8, RedeemBy: at.Add(20 * time.Hour)},
 		{Base: "VAR", Quote: "BTC", Limit: true, Qty: 100e8, RedeemBy: at.Add(20 * time.Hour), OwnStepDue: true},
+		{Base: "VAR", Quote: "BTC", Limit: true, Qty: 700e8, RedeemBy: at.Add(7 * time.Hour), RefundFrom: at.Add(20 * time.Hour)},
 		{Base: "VAR", Quote: "BTC", Limit: true, Qty: 300e8, RedeemBy: at.Add(20 * time.Hour), RefundSent: true},
 		{Base: "VAR", Quote: "BTC", Limit: true, Qty: 500e8, RedeemBy: at.Add(20 * time.Hour)},
 	}

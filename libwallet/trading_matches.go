@@ -9,7 +9,8 @@ type ActiveMatch struct {
 	Limit       bool   // a limit order's match, else a market order's
 	Sell        bool
 	Qty         uint64    // atoms of the base coin
-	RedeemBy    time.Time // by when Skarb must redeem the counterparty's contract
+	RedeemBy    time.Time // by when Skarb must redeem the counterparty's contract; as RefundFrom, zero when it does not apply
+	RefundFrom  time.Time // from when Skarb can refund the user's own swap
 	// OwnStepDue is whether the user's own swap or redeem is the next step:
 	// a quit now can fail the match and draw a strike.
 	OwnStepDue bool
