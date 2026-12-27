@@ -383,11 +383,12 @@ func (mgr *AssetsManager) discover(c accountFinder, appPW []byte, progress func(
 	}
 	if found && !held {
 		// shortcut: a stop between the discovery and this leaves renewal
-		// off, as a later start finds the account held; the Bond screen's
-		// renewal switch turns it on. The live bonds discovery lists for the
-		// account, which a found one holds: core's database, and its expired
-		// list, can also hold the bonds of a key it skipped, whose coin is not
-		// this account's.
+		// off, as a later start finds the account held; so does a server that
+		// raises its bond amount in between, as core then refuses the limit.
+		// The Bond screen's renewal switch turns it on. The live bonds
+		// discovery lists for the account, which a found one holds: core's
+		// database, and its expired list, can also hold the bonds of a key it
+		// skipped, whose coin is not this account's.
 		renewalOn(c, x, host)
 	}
 	if err := mgr.params.DB.Set(appConfigBucketName, tradingDiscoveredKey, true); err != nil {

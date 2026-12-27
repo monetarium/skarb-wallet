@@ -138,12 +138,12 @@ func (mgr *AssetsManager) resetTrading(startupPass string, del bool) (dust []Tra
 			// Core's login sends the server a blind cancel, again if one
 			// before it failed, if the server is connected then. A kept core's
 			// login does that too since dex #120, so the new core started here
-			// is no longer needed for it. Not inside two epochs of the last logout, while the kept core
-			// may still owe its cancel's preimage: checks closer together than
-			// that keep it. Core's database lists the order after the server
-			// unbooks it too, so each check past that restarts core until
-			// trading is turned on. Not for a wrong passphrase either: the kept
-			// core's wallets go on syncing.
+			// is no longer needed for it. Not inside two epochs of the last
+			// logout, while the kept core may still owe its cancel's preimage:
+			// checks closer together than that keep it. Core's database lists
+			// the order after the server unbooks it too, so each check past
+			// that restarts core until trading is turned on. Not for a wrong
+			// passphrase either: the kept core's wallets go on syncing.
 			listed = blocked.Booked || len(blocked.NotOpened) > 0
 			if kept && listed && time.Since(mgr.dex.resetLogout) >= 2*longestEpoch(c.Exchanges()) &&
 				mgr.VerifyStartupPassphrase(startupPass) == nil {
