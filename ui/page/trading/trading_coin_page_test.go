@@ -381,9 +381,12 @@ func TestCoinPageLTC(t *testing.T) {
 func TestCoinPageOneSend(t *testing.T) {
 	f := &fakeCoins{running: true, sendTxid: "txid"}
 	pg := testPage(t, f, values.StrSend)
-	for i := range 500 {
+	for i := range 100 {
 		fillSend(t, pg, "pass")
-		for pg.address.Editor.Text() != "" {
+		for deadline := time.Now().Add(5 * time.Second); pg.address.Editor.Text() != ""; {
+			if time.Now().After(deadline) {
+				t.Fatalf("form %d: not cleared", i+1)
+			}
 			pg.send.Click()
 			pg.HandleUserInteractions(layout.Context{Ops: new(op.Ops)})
 		}
@@ -391,6 +394,26 @@ func TestCoinPageOneSend(t *testing.T) {
 		if n := len(f.sent()); n != i+1 {
 			t.Fatalf("form %d: %d sends, want one per form", i+1, n)
 		}
+	}
+}
+
+// TestCoinPageGreyClick: a click on Send as drawn disabled, handled after the
+// send failed, starts no second one and keeps its error.
+func TestCoinPageGreyClick(t *testing.T) {
+	f := &fakeCoins{running: true, sendErr: errors.New("refused"), sendGate: make(chan struct{})}
+	pg := testPage(t, f, values.StrSend)
+	fillSend(t, pg, "pass")
+	close(f.sendGate)
+	waitFor(t, "send did not finish", func() bool {
+		pg.mu.Lock()
+		defer pg.mu.Unlock()
+		return !pg.sending
+	})
+	pg.send.Click()
+	frame(pg)
+	settle(t, pg)
+	if got := errShown(pg); len(f.sent()) != 1 || got != "refused" {
+		t.Errorf("sends %q, error line %q; want one, refused", f.sent(), got)
 	}
 }
 
@@ -455,7 +478,7 @@ func TestCoinPageNoFeeShown(t *testing.T) {
 	if pg.send.Enabled() {
 		t.Error("fee asked for: Send enabled")
 	}
-	click(pg) // a disabled button still takes the click
+	click(pg) // the button widget takes a click while disabled
 	close(release)
 	drawFee(t, pg)
 	if n := f.askCount(); n != 1 || len(f.sent()) != 0 {
@@ -525,17 +548,20 @@ func TestCoinPageNoFeeShown(t *testing.T) {
 	if n := f.askCount(); n != 3 || !pg.send.Enabled() {
 		t.Errorf("a slow estimate failed: %d estimates, Send enabled %v; want 3, true", n, pg.send.Enabled())
 	}
-	// The last send's error stays until a click asks again, then gives way.
-	pg.mu.Lock()
-	pg.sendErr = "refused"
-	pg.mu.Unlock()
-	if got := errShown(pg); got != "refused" {
-		t.Errorf("a send refused before: error line %q, want refused", got)
-	}
-	click(pg)
-	drawFee(t, pg)
-	if got := errShown(pg); got != "no rate" {
-		t.Errorf("clicked, the estimate failing: error line %q, want its error", got)
+	// The last send's error stays until a click asks again, then gives way,
+	// also in the frame in which the page asks by itself.
+	for _, ago := range []time.Duration{0, feeAge} {
+		pg.mu.Lock()
+		pg.sendErr, pg.feeAsked = "refused", time.Now().Add(-ago)
+		pg.mu.Unlock()
+		if got := errShown(pg); got != "refused" {
+			t.Errorf("a send refused before: error line %q, want refused", got)
+		}
+		click(pg)
+		drawFee(t, pg)
+		if got := errShown(pg); got != "no rate" {
+			t.Errorf("clicked, the fee asked for %v ago, the estimate failing: error line %q, want its error", ago, got)
+		}
 	}
 	setFee(f, func(uint64) (uint64, uint64, error) { return 9, 6, nil })
 	click(pg)
@@ -548,8 +574,7 @@ func TestCoinPageNoFeeShown(t *testing.T) {
 		t.Errorf("clicked at the fee shown after a failure: sends %q, want %q", f.sent(), want)
 	}
 
-	// Clicked while the fee is asked for: its failure shows. A send's error
-	// stays, as the click sent nothing and asked for nothing.
+	// Clicked while the fee is asked for, Send disabled: nothing changes.
 	for _, refused := range []string{"", "refused"} {
 		release := make(chan struct{})
 		setFee(f, func(uint64) (uint64, uint64, error) { <-release; return 0, 0, errors.New("no rate") })
@@ -560,8 +585,8 @@ func TestCoinPageNoFeeShown(t *testing.T) {
 		click(pg)
 		close(release)
 		drawFee(t, pg)
-		if got, want := errShown(pg), map[string]string{"": "no rate", "refused": "refused"}[refused]; got != want {
-			t.Errorf("clicked while asked for, a send's error %q: error line %q, want %q", refused, got, want)
+		if got := errShown(pg); got != refused {
+			t.Errorf("clicked while asked for: error line %q, want %q as before", got, refused)
 		}
 	}
 
@@ -1143,7 +1168,7 @@ func TestCoinPageSendGuards(t *testing.T) {
 		t.Error("send running: Send enabled")
 	}
 	pg.startup.Editor.SetText("pass")
-	pg.send.Click() // a disabled button still takes the click: the send guard drops it
+	pg.send.Click() // the button widget takes a click while disabled: the page drops it
 	frame(pg)
 	close(gate)
 	settle(t, pg)

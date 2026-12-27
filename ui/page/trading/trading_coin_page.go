@@ -342,7 +342,9 @@ func (pg *CoinPage) handleSend(gtx C) {
 	if startupErr != "" {
 		pg.startup.SetError(startupErr)
 	}
-	if !pg.send.Clicked(gtx) {
+	// Clicked as drawn disabled, it does nothing: a send that ended since has
+	// yet to clear the form or show its error.
+	if !pg.send.Clicked(gtx) || !pg.send.Enabled() {
 		return
 	}
 	atoms, err := parseCoinAmount(pg.amount.Editor.Text())
@@ -356,20 +358,16 @@ func (pg *CoinPage) handleSend(gtx C) {
 	}
 	startup := pg.startup.Editor.Text()
 	subtract := pg.subtract.Value
-	if sending { // as the frame began: a send ended since has yet to clear the form
-		return
-	}
 	pg.mu.Lock()
 	// No fee was on the screen, or it was replaced since the last frame or is
 	// too old: nothing is sent. This frame shows the fee there is, or asks for
 	// one, for another click.
 	quote, d := pg.shownFee(), pg.drawn
 	if quote == nil || d == nil || quote.line != d.line || quote.rate != d.rate {
-		pg.feeClicked = quote == nil
-		ask := quote == nil && !pg.feeWait
-		if ask {
-			pg.sendErr = ""
+		if quote == nil {
+			pg.feeClicked, pg.sendErr = true, ""
 		}
+		ask := quote == nil && !pg.feeWait
 		pg.mu.Unlock()
 		if ask {
 			pg.estimateFee(addr, true)
