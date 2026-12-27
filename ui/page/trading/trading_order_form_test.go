@@ -227,6 +227,18 @@ func TestLimitPrefill(t *testing.T) {
 	want("another market", "")
 	waitFor(t, "the other market's best bid not set", func() bool { return price() == "0.00000029" })
 
+	// A price typed before the book is there stays when it comes.
+	f = formMarkets()
+	f.openErr = errors.New("not yet")
+	pg, _ = formPage(t, f)
+	want("no book yet", "")
+	pg.form.price.Editor.SetText("0.5")
+	want("typed before the book", "0.5")
+	f.openErr = nil
+	pg.bookErr = nil
+	pg.syncBook()
+	want("typed, then the book", "0.5")
+
 	// No orders on the other side and no trades: nothing.
 	f = formMarkets()
 	f.markets[0].Spot = nil

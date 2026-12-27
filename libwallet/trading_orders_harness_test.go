@@ -126,6 +126,9 @@ func TestOrderOneCoin(t *testing.T) {
 	if o := h.pastEpoch(t, id); o.Status != OrderBooked {
 		t.Errorf("status %v, want booked", o.Status)
 	}
+	if open, err := h.mgr.TradingOpenOrders(); err != nil || len(open) != 1 || open[0].ID != id {
+		t.Errorf("Orders lists %+v, %v, want the booked order", open, err)
+	}
 	h.cancel(t, id)
 }
 

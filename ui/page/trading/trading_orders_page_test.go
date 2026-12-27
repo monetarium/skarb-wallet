@@ -139,6 +139,10 @@ func TestOrdersPageCancel(t *testing.T) {
 		defer pg.mu.Unlock()
 		return len(pg.canceling) == 0 && pg.cancelErr == "no"
 	})
+	defer pg.OnNavigatedFrom()
+	if got := drawnText(pg, 900); !slices.Contains(got, "no") {
+		t.Errorf("the refusal is not drawn: %q", got)
+	}
 	pg.cancelButton("booked").Click()
 	ordersFrame(pg)
 	waitFor(t, "no second try after a refusal", func() bool { return len(asked()) == 3 })
@@ -434,13 +438,15 @@ func TestMatchRows(t *testing.T) {
 }
 
 // TestOrderOpened: an order opened shows, in the coin of the user's swap, the
-// lines its notes give and, on the match a note names, that state.
+// lines its notes give, every match with its times and, on the match a note
+// names, that state.
 func TestOrderOpened(t *testing.T) {
-	past := time.Now().Add(-time.Hour)
+	past, later := time.Now().Add(-time.Hour), time.Now().Add(5*time.Hour)
+	redeems := libwallet.TradingMatch{ID: "cccccccccc", Active: true, Rate: 123, Qty: 200e8, CounterSwap: "c", RedeemBy: later}
 	refund := libwallet.TradingMatch{ID: "aaaaaaaaaa", Revoked: true, Rate: 123, Qty: 200e8, Swap: "s", Refund: "refund:1", RefundFrom: past}
 	waits := libwallet.TradingMatch{ID: "bbbbbbbbbb", Active: true, Revoked: true, Rate: 123, Qty: 200e8, Swap: "s", RefundFrom: past}
 	const unconfirmed, failed = "Refund not confirmed. Check your BTC wallet.", "The refund failed. Keep Skarb running: it tries again by itself."
-	f := &fakeMyOrders{open: []libwallet.TradingOrder{{ID: "one", Base: "VAR", Quote: "BTC", Rate: 123, Qty: 400e8, Matches: []libwallet.TradingMatch{refund, waits}}}}
+	f := &fakeMyOrders{open: []libwallet.TradingOrder{{ID: "one", Base: "VAR", Quote: "BTC", Rate: 123, Qty: 600e8, Matches: []libwallet.TradingMatch{redeems, refund, waits}}}}
 	pg := ordersPage(t, f)
 	defer pg.OnNavigatedFrom()
 	pg.refresh()
@@ -449,6 +455,8 @@ func TestOrderOpened(t *testing.T) {
 	pg.rowClick("one").Click()
 	if got := drawn(); slices.Contains(got, unconfirmed) || slices.Contains(got, failed) {
 		t.Errorf("no notes: %q", got)
+	} else if !inOrder(got, "MATCH 1 OF 3", "Redeem by", later.Local().Format("2006-01-02 15:04"), "MATCH 2 OF 3", "MATCH 3 OF 3") {
+		t.Errorf("the matches and their times: %q", got)
 	}
 	waitFor(t, "not watched", func() bool { _, w := f.noteState(); return len(w) == 1 })
 	f.mu.Lock()
