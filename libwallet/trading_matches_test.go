@@ -76,6 +76,10 @@ func TestActiveMatchRows(t *testing.T) {
 		{BaseSymbol: "var", QuoteSymbol: "btc", Type: order.LimitOrderType, Matches: []*core.Match{
 			{Active: true, Side: order.Taker, Status: order.TakerSwapCast, Qty: 300e8, Stamp: stamp, Refund: &core.Coin{}},
 		}},
+		// The maker's redemption beat the refund: core cleared it, to redeem.
+		{BaseSymbol: "var", QuoteSymbol: "btc", Type: order.LimitOrderType, Matches: []*core.Match{
+			{Active: true, Side: order.Taker, Status: order.MakerRedeemed, Revoked: true, Qty: 500e8, Stamp: stamp},
+		}},
 		{BaseSymbol: "var", QuoteSymbol: "btc", Type: order.LimitOrderType}, // booked, no match
 	}}
 	got := activeMatchRows(dex.Mainnet, orders)
@@ -84,6 +88,7 @@ func TestActiveMatchRows(t *testing.T) {
 		{Base: "VAR", Quote: "LTC", Qty: 800e8, RedeemBy: at.Add(20 * time.Hour)},
 		{Base: "VAR", Quote: "BTC", Limit: true, Qty: 100e8, RedeemBy: at.Add(20 * time.Hour), OwnStepDue: true},
 		{Base: "VAR", Quote: "BTC", Limit: true, Qty: 300e8, RedeemBy: at.Add(20 * time.Hour), RefundSent: true},
+		{Base: "VAR", Quote: "BTC", Limit: true, Qty: 500e8, RedeemBy: at.Add(20 * time.Hour)},
 	}
 	if len(got) != len(want) {
 		t.Fatalf("got %d rows, want %d: %+v", len(got), len(want), got)

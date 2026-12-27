@@ -32,10 +32,27 @@ func TestSwapWarningText(t *testing.T) {
 		t.Errorf("strike, network or sync line with none due:\n%s", got)
 	}
 
-	refund := libwallet.ActiveMatch{Base: "VAR", Quote: "BTC", Qty: 1e8, RedeemBy: at, RefundSent: true}
-	got = swapWarningText([]libwallet.ActiveMatch{refund}, WarnQuit, "", "")
-	if want := "Market buy · VAR/BTC, 1 VAR\n" + values.String(values.StrSwapWarnRefundSent); got != want {
-		t.Errorf("a refund not confirmed yet: %q, want %q, with no redeem deadline", got, want)
+	// A refund not confirmed yet keeps the deadline, for the counterparty's
+	// redeem beating it, while that is ahead. Without a refund, as once it has
+	// lost, the deadline stands alone, past or not.
+	const row, sent = "Market buy · VAR/BTC, 1 VAR", "\nRefund sent, waiting for confirmation"
+	ahead, past := time.Now().Add(time.Hour), time.Now().Add(-time.Minute)
+	by := func(at time.Time) string { return "\nRedeem by " + at.Format("2006-01-02 15:04") }
+	for _, c := range []struct {
+		name   string
+		by     time.Time
+		refund bool
+		want   string
+	}{
+		{"refund sent, deadline ahead", ahead, true, row + sent + by(ahead)},
+		{"refund sent, deadline past", past, true, row + sent},
+		{"refund lost, deadline ahead", ahead, false, row + by(ahead)},
+		{"refund lost, deadline past", past, false, row + by(past)},
+	} {
+		m := libwallet.ActiveMatch{Base: "VAR", Quote: "BTC", Qty: 1e8, RedeemBy: c.by, RefundSent: c.refund}
+		if got := swapWarningText([]libwallet.ActiveMatch{m}, WarnQuit, "", ""); got != c.want {
+			t.Errorf("%s: %q, want %q", c.name, got, c.want)
+		}
 	}
 
 	sell.OwnStepDue = true
