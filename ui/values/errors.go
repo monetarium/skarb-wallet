@@ -30,6 +30,9 @@ func TranslateErr(errStr string) string {
 	case utils.ErrCoinInUse:
 		return String(StrCoinInUse)
 
+	case utils.ErrChosenCoinInUse:
+		return String(StrChosenCoinInUse)
+
 	case utils.ErrTradingAccountTickets:
 		return String(StrTradingAccountTickets)
 

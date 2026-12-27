@@ -339,27 +339,35 @@ func atoms(s string) *big.Int { a, _ := new(big.Int).SetString(s, 10); return a 
 // TestSendRefusesLockedCoin: a coin locked after the send was confirmed is
 // refused, and the wallet publishes nothing.
 func TestSendRefusesLockedCoin(t *testing.T) {
-	c := draftCases[0]
-	asset, n := newSendAsset(t)
-	addrs, _ := payees(t, asset, 2)
-	c.author(t, asset, coins(t, asset, c.ct, c.in), addrs, 4)
-	send := prepareSend(t, asset)
-	op := asset.TxAuthoredInfo.utxos[0]
-	coin, err := parseOutPoint(op)
-	if err != nil {
-		t.Fatal(err)
-	}
-	asset.Internal().DCR.LockOutpoint(&coin.Hash, coin.Index)
-	if _, err := send(); err == nil || err.Error() != utils.ErrCoinInUse {
-		t.Errorf("send of a locked coin: %v, want %s", err, utils.ErrCoinInUse)
-	}
-	if len(n.published) != 0 {
-		t.Error("a transaction was published")
-	}
-	// The same confirmation goes through once the coin is free.
-	asset.Internal().DCR.UnlockOutpoint(&coin.Hash, coin.Index)
-	if _, err := send(); err != nil {
-		t.Errorf("send once the coin is free: %v", err)
+	for want, picked := range map[string]bool{utils.ErrCoinInUse: true, utils.ErrChosenCoinInUse: false} {
+		t.Run(want, func(t *testing.T) {
+			c := draftCases[0]
+			asset, n := newSendAsset(t)
+			asset.SaveUserConfigValue(sharedW.SpendUnconfirmedConfigKey, true) // the test's coin is not mined
+			addrs, _ := payees(t, asset, 2)
+			utxos := coins(t, asset, c.ct, c.in)
+			coin, err := parseOutPoint(utxos[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !picked {
+				utxos = nil
+			}
+			c.author(t, asset, utxos, addrs, 4)
+			send := prepareSend(t, asset)
+			asset.Internal().DCR.LockOutpoint(&coin.Hash, coin.Index)
+			if _, err := send(); err == nil || err.Error() != want {
+				t.Errorf("send of a locked coin: %v, want %s", err, want)
+			}
+			if len(n.published) != 0 {
+				t.Error("a transaction was published")
+			}
+			// The same confirmation goes through once the coin is free.
+			asset.Internal().DCR.UnlockOutpoint(&coin.Hash, coin.Index)
+			if _, err := send(); err != nil {
+				t.Errorf("send once the coin is free: %v", err)
+			}
+		})
 	}
 }
 

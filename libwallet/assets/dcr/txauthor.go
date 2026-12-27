@@ -578,13 +578,17 @@ func (asset *Asset) broadcast(draft *TxAuthor, privatePassphrase, transactionLab
 	}
 
 	unsignedTx := draft.unsignedTx
+	errCoinInUse := errors.New(utils.ErrCoinInUse)
+	if len(draft.utxos) == 0 { // no coins picked by hand
+		errCoinInUse = errors.New(utils.ErrChosenCoinInUse)
+	}
 	dcrw := asset.Internal().DCR
 	// A coin locked since the send was confirmed is refused before the
 	// guard, whose available VAR leaves that coin out and would refuse it for
 	// the amount instead.
 	for _, in := range unsignedTx.Tx.TxIn {
 		if dcrw.LockedOutpoint(&in.PreviousOutPoint.Hash, in.PreviousOutPoint.Index) {
-			return "", errors.New(utils.ErrCoinInUse)
+			return "", errCoinInUse
 		}
 	}
 	srcAcct := draft.sourceAccountNumber
@@ -617,12 +621,12 @@ func (asset *Asset) broadcast(draft *TxAuthor, privatePassphrase, transactionLab
 		op := in.PreviousOutPoint
 		// The publish misses a coin that a mined transaction has spent.
 		if _, err := dcrw.UnspentOutput(ctx, op, true); errors.Is(err, errors.NotExist) {
-			return "", errors.New(utils.ErrCoinInUse)
+			return "", errCoinInUse
 		} else if err != nil {
 			return "", err
 		}
 		if dcrw.LockedOutpoint(&op.Hash, op.Index) {
-			return "", errors.New(utils.ErrCoinInUse)
+			return "", errCoinInUse
 		}
 		dcrw.LockOutpoint(&op.Hash, op.Index)
 		defer dcrw.UnlockOutpoint(&op.Hash, op.Index)
@@ -727,7 +731,7 @@ func (asset *Asset) broadcast(draft *TxAuthor, privatePassphrase, transactionLab
 		// An input spent since the build, as by the DEX client's split
 		// funding an order: refused as a locked pick is.
 		if errors.Is(err, errors.DoubleSpend) {
-			return "", errors.New(utils.ErrCoinInUse)
+			return "", errCoinInUse
 		}
 		return "", utils.TranslateError(err)
 	}

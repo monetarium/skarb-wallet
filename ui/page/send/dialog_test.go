@@ -316,3 +316,26 @@ func TestDialogIsSent(t *testing.T) {
 		}
 	}
 }
+
+// TestSendOfCoinSpentMeanwhile: a coin that a mined transaction has spent since
+// Next is refused. Published, the send would be dropped by the network and
+// shown as sent.
+func TestSendOfCoinSpentMeanwhile(t *testing.T) {
+	w, n, mine := newChainWallet(t)
+	funding := payment(t, w, 0, "1000000000")
+	mine(funding)
+	pg := newPage(t, w)
+	pg.recipients[0].sendDestination.destinationAddressEditor.Editor.SetText(to(t, 0))
+	pg.recipients[0].amount.amountEditor.Editor.SetText("1")
+	dialog := next(pg)
+	if dialog == nil {
+		t.Fatal("no confirm dialog")
+	}
+	spend := wire.NewMsgTx()
+	spend.AddTxIn(wire.NewTxIn(&wire.OutPoint{Hash: funding.TxHash()}, 1000000000, []byte{0}))
+	spend.AddTxOut(wire.NewTxOut(999990000, scriptOf(t, to(t, 1))))
+	mine(spend)
+	if _, err := dialog.broadcast("pass", ""); err == nil || err.Error() != libutils.ErrChosenCoinInUse || n.last != nil {
+		t.Errorf("%v, sent %v, want %s and nothing sent", err, n.last != nil, libutils.ErrChosenCoinInUse)
+	}
+}
