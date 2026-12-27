@@ -645,16 +645,19 @@ func (pg *Page) fetchExchangeRate() {
 	pg.ParentWindow().Reload()
 }
 
-func (pg *Page) validateAndConstructTx() {
+// validateAndConstructTx builds the wallet's draft and the page's numbers from
+// the form. It returns false if there is nothing to send: the draft is then
+// unfinished and the page shows why.
+func (pg *Page) validateAndConstructTx() bool {
 	// delete all the previous errors set earlier.
 	pg.cleanAllRecipientErrors()
 
 	if pg.isAllRecipientValidated() {
-		pg.constructTx()
-	} else {
-		pg.clearEstimates()
-		pg.showBalanceAfterSend()
+		return pg.constructTx()
 	}
+	pg.clearEstimates()
+	pg.showBalanceAfterSend()
+	return false
 }
 
 // manualSelectionFor returns the user's hand-picked UTXOs when they belong to
@@ -683,13 +686,13 @@ func (pg *Page) manualSelectionFor(sourceAccount *sharedW.Account) []*sharedW.Un
 	return pg.selectedUTXOs.selectedUTXOs
 }
 
-func (pg *Page) constructTx() {
+func (pg *Page) constructTx() bool {
 	if pg.accountDropdown == nil {
-		return
+		return false
 	}
 	sourceAccount := pg.accountDropdown.SelectedAccount()
 	if sourceAccount == nil {
-		return
+		return false
 	}
 	selectedUTXOs := pg.manualSelectionFor(sourceAccount)
 
@@ -697,7 +700,7 @@ func (pg *Page) constructTx() {
 	if err != nil {
 		pg.setRecipientsAmountErr(err)
 		pg.clearEstimates()
-		return
+		return false
 	}
 
 	// Tag the in-progress transaction with the selected coin type. SetTxCoinType
@@ -707,7 +710,7 @@ func (pg *Page) constructTx() {
 		if err := dcrAsset.SetTxCoinType(ct); err != nil {
 			pg.setRecipientsAmountErr(err)
 			pg.clearEstimates()
-			return
+			return false
 		}
 		// Defensive re-sync: the AccountDropdown's coin type ought to
 		// have been switched by applyCoinType when the asset selector
@@ -752,14 +755,14 @@ func (pg *Page) constructTx() {
 
 	totalCost, balanceAfterSend, totalAmount, err := pg.addSendDestination()
 	if err != nil {
-		return
+		return false
 	}
 
 	feeAndSize, err := pg.selectedWallet.EstimateFeeAndSize()
 	if err != nil {
 		pg.setRecipientsAmountErr(err)
 		pg.clearEstimates()
-		return
+		return false
 	}
 
 	feeAtom := feeAndSize.Fee.UnitValue
@@ -821,75 +824,7 @@ func (pg *Page) constructTx() {
 		pg.sendAmountUSD = ""
 	}
 
-	pg.checkAssetCoverage(sourceAccount, totalAmount, feeAtom, feeAndSize.Fee.UnitValueBig, pg.totalSendAmountBig)
-}
-
-// checkAssetCoverage validates that the selected CoinType has enough balance to
-// cover (amount + fee) on the source account. Monetarium pays the fee in the
-// SAME asset as the transfer, so a SKA-1 transfer with no SKA-1 in the wallet
-// fails even when the user has plenty of VAR.
-func (pg *Page) checkAssetCoverage(sourceAccount *sharedW.Account, totalAmount, feeAtom int64, feeBigStr, totalAmountBigStr string) {
-	dcrAsset, ok := pg.selectedWallet.(*dcr.Asset)
-	if !ok || pg.coinTypeDropdown == nil {
-		return
-	}
-	ct := pg.coinTypeDropdown.Selected()
-	if ct.IsVAR() {
-		// Existing account.Balance.Spendable already reflects VAR; the form's
-		// per-recipient amount validation handles the over-spend case.
-		return
-	}
-	bal, err := dcrAsset.GetCoinBalance(sourceAccount.Number, ct)
-	if err != nil {
-		log.Errorf("checkAssetCoverage: GetCoinBalance(%s): %v", ct, err)
-		return
-	}
-	// Fee component: prefer the lossless big-string. A high custom SKA fee
-	// rate (≳33 SKA1/KB) produces a per-tx fee above int64, so feeAtom is the
-	// MaxInt64 placeholder — using it here would compute a nonsensical
-	// `amount + 9.22 SKA1` requirement and either falsely pass or falsely
-	// fail. feeBigStr carries the real atom count.
-	feeBig := big.NewInt(feeAtom)
-	if feeBigStr != "" {
-		if parsed, ok := new(big.Int).SetString(feeBigStr, 10); ok {
-			feeBig = parsed
-		}
-	}
-	// With "subtract fee from recipient" on, the fee is paid out of the
-	// recipient's output — the account only covers the amount itself.
-	// Adding the fee here anyway double-counted it and fired a false
-	// "insufficient balance" the moment Max (amount = full spendable) met
-	// the checkbox. Mirrors the sffaApplies guard in addSendDestination so
-	// the coverage check never diverges from the displayed totals. (VAR
-	// never reaches this code — see the IsVAR early return — which is why
-	// the bug was SKA-only.)
-	if pg.subtractFeeFromRecipient {
-		feeBig.SetInt64(0)
-	}
-	// Build the required-atom big.Int from the lossless big-string when the
-	// SKA amount overflowed int64 (constructTx populated totalAmountBigStr
-	// in that case). Otherwise lift the int64 totalAmount. Add the (real) fee.
-	var required *big.Int
-	if totalAmountBigStr != "" {
-		if parsed, ok := new(big.Int).SetString(totalAmountBigStr, 10); ok {
-			required = new(big.Int).Add(parsed, feeBig)
-		}
-	}
-	if required == nil {
-		required = new(big.Int).Add(big.NewInt(totalAmount), feeBig)
-	}
-	available := bal.SKASpendable.BigInt()
-	if available == nil {
-		available = new(big.Int)
-	}
-	if available.Cmp(required) < 0 {
-		// Surface as the localized "insufficient funds" so it shows
-		// translated; the detailed atom-by-atom error goes to the log
-		// for diagnosis.
-		log.Warnf("checkAssetCoverage: %s shortfall — have %s atoms, need %s atoms",
-			ct, available.String(), required.String())
-		pg.setRecipientsAmountErr(fmt.Errorf("%s", libUtil.ErrInsufficientBalance))
-	}
+	return true
 }
 
 func (pg *Page) addSendDestination() (sharedW.AssetAmount, sharedW.AssetAmount, int64, error) {
@@ -1012,6 +947,7 @@ func (pg *Page) addSendDestination() (sharedW.AssetAmount, sharedW.AssetAmount, 
 	// real tx, not an empty one. Fee defaults to 0 inside this pass
 	// because we don't know the actual fee yet; it gets added to the
 	// totals after the post-loop EstimateFeeAndSize call.
+	var refused error
 	for _, recipient := range pg.recipients {
 		destinationAddress := recipient.destinationAddress()
 		amountAtom, amountAtomBig, SendMax := recipient.validAmountBig()
@@ -1026,17 +962,13 @@ func (pg *Page) addSendDestination() (sharedW.AssetAmount, sharedW.AssetAmount, 
 			err = pg.selectedWallet.AddSendDestination(recipient.id, destinationAddress, amountAtom, SendMax)
 		}
 		if err != nil {
-			if strings.Contains(err.Error(), "amount") {
+			// An account of the user's has no address field to show it on.
+			if strings.Contains(err.Error(), "amount") || !recipient.isSendToAddress() {
 				recipient.amountValidationError(err.Error())
 			} else {
 				recipient.addressValidationError(err.Error())
 			}
-			pg.clearEstimates()
-			// Skip folding this destination into the totals: validAmountBig
-			// returns amountAtom == -1 on a parse/validation error, and the
-			// wallet's destinations map does not contain it (AddSendDestination
-			// failed). Folding -1 atoms would make the page totals diverge from
-			// the actual output set the estimate is built against.
+			refused = err // the other recipients may have errors to show too
 			continue
 		}
 
@@ -1055,6 +987,11 @@ func (pg *Page) addSendDestination() (sharedW.AssetAmount, sharedW.AssetAmount, 
 
 		totalSendAmount += amountAtom
 		totalCost += amountAtom
+	}
+
+	if refused != nil {
+		pg.clearEstimates()
+		return nil, nil, 0, refused
 	}
 
 	// availableBig is the LIVE spendable for the active coin (or the manual
@@ -1225,7 +1162,7 @@ func (pg *Page) addSendDestination() (sharedW.AssetAmount, sharedW.AssetAmount, 
 		if maxBig.Sign() <= 0 {
 			recipient.amountValidationError(values.String(values.StrInsufficientFund))
 			pg.clearEstimates()
-			continue
+			return nil, nil, 0, errors.New(libUtil.ErrInsufficientBalance)
 		}
 		// No int64 ceiling here. SendMax authoring uses
 		// OutputSelectionAlgorithmAll + a changeSource (see
@@ -1295,7 +1232,7 @@ func (pg *Page) addSendDestination() (sharedW.AssetAmount, sharedW.AssetAmount, 
 // Mechanics: re-point the wallet's destination at a sweep, price it (local
 // input selection, no network), and compare available − sweepFee against the
 // typed atoms. On a match the sweep destination STAYS in the wallet's
-// authored state (Broadcast sweeps, delivering exactly the typed amount) and
+// authored state (the send sweeps, delivering exactly the typed amount) and
 // the sweep's estimate is returned for the caller to continue with. The
 // recipient widget is deliberately left untouched — no SendMax flag, no
 // editor rewrite — so the user's text stays exactly as typed and remains
@@ -1718,9 +1655,15 @@ func (pg *Page) HandleUserInteractions(gtx C) {
 		}
 	}
 
-	if pg.nextButton.Clicked(gtx) {
-		if pg.selectedWallet.IsUnsignedTxExist() {
-			pg.confirmTxModal = newSendConfirmModal(pg.Load, pg.authoredTxData, pg.selectedWallet, func(txHash string) {
+	// The draft and the numbers are rebuilt together and copied together: the
+	// page goes on rebuilding both under the dialog.
+	if pg.nextButton.Clicked(gtx) && pg.validateAndConstructTx() {
+		broadcast, err := pg.selectedWallet.PrepareBroadcast()
+		if err != nil {
+			pg.setRecipientsAmountErr(err)
+		} else {
+			data := *pg.authoredTxData
+			pg.confirmTxModal = newSendConfirmModal(pg.Load, &data, pg.selectedWallet, broadcast, func(txHash string) {
 				if pg.modalLayout == nil {
 					transaction, err := pg.selectedWallet.GetTransactionRaw(txHash)
 					if err != nil {

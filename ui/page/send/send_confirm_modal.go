@@ -32,7 +32,7 @@ type sendConfirmModal struct {
 
 	txSent func()
 	// txBroadcastSuccess fires from the broadcast goroutine the instant
-	// Broadcast() returns nil, BEFORE the success modal is shown. The page
+	// broadcast returns nil, BEFORE the success modal is shown. The page
 	// uses it to nudge the underlying Send form out of its pre-broadcast
 	// state (amount editor still holds the typed atoms, balance just hit
 	// zero, per-frame validation flips to "Insufficient funds" behind the
@@ -44,17 +44,20 @@ type sendConfirmModal struct {
 	isSending          bool
 
 	*authoredTxData
-	asset           sharedW.Asset
+	asset sharedW.Asset
+	// broadcast sends the transaction the dialog shows.
+	broadcast       func(passphrase, label string) (string, error)
 	exchangeRateSet bool
 	txLabel         string
 	sentHandle      func(string)
 }
 
-func newSendConfirmModal(l *load.Load, data *authoredTxData, asset sharedW.Asset, sentHandle func(string)) *sendConfirmModal {
+func newSendConfirmModal(l *load.Load, data *authoredTxData, asset sharedW.Asset, broadcast func(passphrase, label string) (string, error), sentHandle func(string)) *sendConfirmModal {
 	scm := &sendConfirmModal{
 		Load:           l,
 		authoredTxData: data,
 		asset:          asset,
+		broadcast:      broadcast,
 		sentHandle:     sentHandle,
 	}
 	scm.Modal = l.Theme.ModalFloatTitle("send_confirm_modal", l.IsMobileView(), scm.firstLoad)
@@ -106,7 +109,7 @@ func (scm *sendConfirmModal) broadcastTransaction() {
 	scm.setLoading(true)
 	go func() {
 		defer scm.setLoading(false)
-		txHash, err := scm.asset.Broadcast(password, scm.txLabel)
+		txHash, err := scm.broadcast(password, scm.txLabel)
 		if err != nil {
 			scm.SetError(err.Error())
 			scm.confirmButton.SetEnabled(false)

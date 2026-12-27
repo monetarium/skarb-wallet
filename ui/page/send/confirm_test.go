@@ -1,0 +1,190 @@
+package send
+
+import (
+	"errors"
+	"maps"
+	"reflect"
+	"testing"
+	"time"
+
+	"gioui.org/layout"
+	"gioui.org/op"
+
+	"github.com/monetarium/skarb-wallet/app"
+	"github.com/monetarium/skarb-wallet/libwallet"
+	"github.com/monetarium/skarb-wallet/libwallet/assets/dcr"
+	sharedW "github.com/monetarium/skarb-wallet/libwallet/assets/wallet"
+	libutils "github.com/monetarium/skarb-wallet/libwallet/utils"
+	"github.com/monetarium/skarb-wallet/ui/assets"
+	"github.com/monetarium/skarb-wallet/ui/cryptomaterial"
+	"github.com/monetarium/skarb-wallet/ui/load"
+	"github.com/monetarium/skarb-wallet/ui/values"
+	"golang.org/x/text/language"
+	"golang.org/x/text/message"
+)
+
+// draftWallet is a wallet with one draft, as the real one has, and two
+// accounts of 10 VAR. Any call not listed here panics.
+type draftWallet struct {
+	sharedW.Asset
+	draft map[string]int64 // atoms by address
+	fee   int64
+	// added runs after each recipient the draft takes: the page is then in the
+	// middle of building it.
+	added func()
+	sent  chan map[string]int64
+}
+
+func (w *draftWallet) GetAssetType() libutils.AssetType               { return libutils.DCRWalletAsset }
+func (w *draftWallet) GetWalletID() int                               { return 1 }
+func (w *draftWallet) GetWalletName() string                          { return "w" }
+func (w *draftWallet) IsSynced() bool                                 { return true }
+func (w *draftWallet) IsWatchingOnlyWallet() bool                     { return false }
+func (w *draftWallet) IsAddressValid(string) bool                     { return true }
+func (w *draftWallet) ReadBoolConfigValueForKey(string, bool) bool    { return false }
+func (w *draftWallet) ReadInt32ConfigValueForKey(string, int32) int32 { return -1 }
+func (w *draftWallet) ToAmount(v int64) sharedW.AssetAmount           { return dcr.Amount(v) }
+func (w *draftWallet) CurrentAddress(int32) (string, error)           { return "", errors.New("no address") }
+func (w *draftWallet) RemoveTxAndBlockNotificationListener(string)    {}
+func (w *draftWallet) AddTxAndBlockNotificationListener(*sharedW.TxAndBlockNotificationListener, string) error {
+	return nil
+}
+func (w *draftWallet) GetAccount(n int32) (*sharedW.Account, error) {
+	accounts, _ := w.GetAccountsRaw()
+	return accounts.Accounts[n], nil
+}
+func (w *draftWallet) GetAccountsRaw() (*sharedW.Accounts, error) {
+	var accounts []*sharedW.Account
+	for i, name := range []string{"default", "savings"} {
+		accounts = append(accounts, &sharedW.Account{WalletID: 1, Number: int32(i), Name: name,
+			AccountProperties: sharedW.AccountProperties{AccountNumber: uint32(i), AccountName: name},
+			Balance:           &sharedW.Balance{Total: dcr.Amount(10e8), Spendable: dcr.Amount(10e8)}})
+	}
+	return &sharedW.Accounts{Accounts: accounts}, nil
+}
+func (w *draftWallet) NewUnsignedTx(int32, []*sharedW.UnspentOutput) error {
+	w.draft = map[string]int64{}
+	return nil
+}
+func (w *draftWallet) AddSendDestination(_ int, address string, atoms int64, _ bool) error {
+	if address == "" {
+		return errors.New("no address")
+	}
+	w.draft[address] = atoms
+	if w.added != nil {
+		w.added()
+	}
+	return nil
+}
+func (w *draftWallet) RemoveSendDestination(int) { delete(w.draft, "address 1") }
+func (w *draftWallet) EstimateFeeAndSize() (*sharedW.TxFeeAndSize, error) {
+	return &sharedW.TxFeeAndSize{Fee: &sharedW.Amount{UnitValue: w.fee}}, nil
+}
+func (w *draftWallet) PrepareBroadcast() (func(string, string) (string, error), error) {
+	draft := maps.Clone(w.draft)
+	return func(string, string) (string, error) {
+		w.sent <- draft
+		return "hash", nil
+	}, nil
+}
+
+// newPage is the send page of w.
+func newPage(t *testing.T, w sharedW.Asset) *Page {
+	t.Helper()
+	mgr := &libwallet.AssetsManager{Assets: new(libwallet.Assets)}
+	mgr.Assets.DCR.Wallets = map[int]sharedW.Asset{w.GetWalletID(): w}
+	pg := NewSendPage(&load.Load{
+		AppInfo: &load.AppInfo{AssetsManager: mgr},
+		Theme:   cryptomaterial.NewTheme(assets.FontCollection(), assets.DecredIcons, false),
+		Printer: message.NewPrinter(language.English),
+	}, w)
+	pg.OnAttachedToNavigator(app.NewSimpleWindowNavigator(func() {}))
+	return pg
+}
+
+// draftPage is the send page of w with amounts of VAR to "address 0", ...
+func draftPage(t *testing.T, w *draftWallet, amounts ...string) *Page {
+	t.Helper()
+	pg := newPage(t, w)
+	for len(pg.recipients) < len(amounts) {
+		pg.addRecipient()
+	}
+	for i, amount := range amounts {
+		pg.recipients[i].sendDestination.destinationAddressEditor.Editor.SetText("address " + string(rune('0'+i)))
+		pg.recipients[i].amount.amountEditor.Editor.SetText(amount)
+	}
+	pg.validateAndConstructTx()
+	return pg
+}
+
+func frame(pg *Page) { pg.HandleUserInteractions(layout.Context{Ops: new(op.Ops)}) }
+
+// next clicks Next and returns the confirm dialog, nil if none opens.
+func next(pg *Page) *sendConfirmModal {
+	frame(pg)
+	pg.nextButton.Click()
+	frame(pg)
+	return pg.confirmTxModal
+}
+
+// TestConfirmedSendKept: a new block refreshes the page under the confirm
+// dialog, which rebuilds the draft. A send that starts in the middle of the
+// rebuild has both recipients, and the dialog keeps its numbers.
+func TestConfirmedSendKept(t *testing.T) {
+	w := &draftWallet{fee: 1000, sent: make(chan map[string]int64, 1)}
+	pg := draftPage(t, w, "1", "2")
+	dialog := next(pg)
+	if dialog == nil {
+		t.Fatal("no confirm dialog")
+	}
+	shown := *dialog.authoredTxData
+	dialog.passwordEditor.Editor.SetText("pass")
+	var sent map[string]int64
+	w.fee = 2000
+	w.added = func() {
+		w.added = nil
+		dialog.broadcastTransaction()
+		select {
+		case sent = <-w.sent:
+		case <-time.After(10 * time.Second):
+			t.Error("no send")
+		}
+	}
+	pg.accountDropdown.RequestRefresh()
+	frame(pg)
+	if want := map[string]int64{"address 0": 1e8, "address 1": 2e8}; !maps.Equal(sent, want) {
+		t.Errorf("sent %v, want %v", sent, want)
+	}
+	if !reflect.DeepEqual(*dialog.authoredTxData, shown) {
+		t.Errorf("the open dialog went from %+v to %+v", shown, *dialog.authoredTxData)
+	}
+}
+
+// TestConfirmAfterRecipientRemoved: the dialog shows what is sent once a
+// recipient has been removed.
+func TestConfirmAfterRecipientRemoved(t *testing.T) {
+	pg := draftPage(t, &draftWallet{fee: 1000}, "1", "2")
+	pg.removeRecipient(1)
+	dialog := next(pg)
+	if dialog == nil {
+		t.Fatal("no confirm dialog")
+	}
+	if got, want := dialog.destinationAddress, []string{"address 0"}; !reflect.DeepEqual(got, want) || dialog.sendAmount != dcr.FormatTxAmount(1e8, 0) {
+		t.Errorf("the dialog shows %s to %v, want 1 VAR to %v", dialog.sendAmount, got, want)
+	}
+}
+
+// TestNoConfirmWithoutRecipient: a recipient the wallet does not take, here an
+// account that gives no address, stops the send instead of being left out.
+func TestNoConfirmWithoutRecipient(t *testing.T) {
+	w := &draftWallet{fee: 1000}
+	pg := draftPage(t, w, "1", "2")
+	pg.recipients[1].sendDestination.accountSwitch.SetSelectedSegment(values.StrWallets)
+	pg.validateAndConstructTx()
+	if dialog := next(pg); dialog != nil {
+		t.Errorf("the dialog opens on a draft of %v", w.draft)
+	}
+	if pg.recipients[1].amount.amountErrorText == "" {
+		t.Error("the page does not say why")
+	}
+}
