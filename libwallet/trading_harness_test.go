@@ -1598,8 +1598,8 @@ func (r *swapRig) redeemed(what string, id dex.Bytes) {
 
 // refund: Skarb sells VAR to a counterparty that quits once matched, before
 // it can swap; after Skarb's swap and afterSwap, Skarb refunds the swap after
-// its lock time. The counterparty is gone after it.
-func (r *swapRig) refund(between, afterSwap func()) {
+// its lock time. The counterparty is gone after it. It returns Skarb's order.
+func (r *swapRig) refund(between, afterSwap func()) dex.Bytes {
 	r.t.Helper()
 	id := r.trade(true, between)
 	waitFor(r.t, "the match", time.Minute, func() bool { return r.match(id) != nil })
@@ -1610,6 +1610,7 @@ func (r *swapRig) refund(between, afterSwap func()) {
 		afterSwap()
 	}
 	r.mined("the refund", 6*time.Minute, func() bool { return r.match(id).Refund != nil })
+	return id
 }
 
 // relock is Skarb's lock of the trading account, which core holds unlocked
@@ -1651,7 +1652,25 @@ func TestSwapsAfterSend(t *testing.T) {
 	r.redeemed("the sale", r.trade(true, sendAndRelock))
 	// Skarb buys VAR: its redeem pays into the trading account.
 	r.redeemed("the purchase", r.trade(false, sendAndRelock))
-	r.refund(sendAndRelock, sendAndRelock)
+	id := r.refund(sendAndRelock, sendAndRelock)
+
+	// My orders finds what core stored on the order: its refund, by the order's
+	// token in core's text.
+	var notes OrderNotes
+	waitFor(t, "core's note of the refund among the order's", time.Minute, func() bool {
+		var err error
+		if notes, err = h.mgr.TradingOrderNotes(id.String()); err != nil {
+			t.Fatal(err)
+		}
+		return !notes.last(NoteMatchesRefunded).IsZero()
+	})
+	o, err := h.mgr.TradingOrder(id.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s := o.Matches[0].State(notes); s != MatchRefundSent && s != MatchRefunded {
+		t.Errorf("the refunded match's state %v", s)
+	}
 }
 
 // TestSwapsAfterPassphraseChange: a change of the trading wallet's spending
