@@ -44,6 +44,7 @@ func TestSwapWarningText(t *testing.T) {
 		want string
 	}{
 		{"both", libwallet.ActiveMatch{RedeemBy: at, RefundFrom: refundAt}, row + by + from},
+		{"both, not in local time", libwallet.ActiveMatch{RedeemBy: at.UTC(), RefundFrom: refundAt.UTC()}, row + by + from},
 		{"the refund's only", libwallet.ActiveMatch{RefundFrom: refundAt}, row + from},
 		{"refund sent, deadline ahead", libwallet.ActiveMatch{RedeemBy: at, RefundSent: true}, row + sent + by},
 		{"refund sent, deadline past", libwallet.ActiveMatch{RefundSent: true}, row + sent},

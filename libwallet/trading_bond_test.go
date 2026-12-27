@@ -435,6 +435,19 @@ func TestLastPenalty(t *testing.T) {
 	if _, err := new(dexState).findPenalty(func(int) ([]*db.Notification, []*db.Notification, error) { return nil, nil, failed }, oldPenalty{}); !errors.Is(err, failed) {
 		t.Errorf("a failed read: %v", err)
 	}
+	// Nor is a failed search of them all kept as "no penalty".
+	d = new(dexState)
+	if p, err := d.findPenalty(func(n int) ([]*db.Notification, []*db.Notification, error) {
+		if n == 0 {
+			return nil, nil, failed
+		}
+		return many(n)
+	}, oldPenalty{}); p != nil || !errors.Is(err, failed) {
+		t.Errorf("a failed search of them all: %+v %v", p, err)
+	}
+	if p, err := d.findPenalty(many, oldPenalty{}); err != nil || p == nil {
+		t.Errorf("the search after a failed one: %+v %v", p, err)
+	}
 }
 
 // TestBondRefusal: core's refusals as the page names them, any other as is.

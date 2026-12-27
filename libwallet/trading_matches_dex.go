@@ -55,7 +55,7 @@ func (d *dexState) openTradesWithin(wait time.Duration, read func() openTrades) 
 	return nil, 1
 }
 
-func (mgr *AssetsManager) readOpenTrades(c *core.Core) (t openTrades) {
+func (mgr *AssetsManager) readOpenTrades(c orderCore) (t openTrades) {
 	if mgr.dex.placing.Load() { // before the read, or it could end in between and count nowhere
 		t.orders++
 	}

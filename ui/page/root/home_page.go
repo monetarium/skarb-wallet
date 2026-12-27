@@ -795,7 +795,8 @@ func syncOffAtStart(w sharedW.Asset) bool {
 }
 
 // warnSyncOffAtStart shows the swap warning once per start when a match is
-// active and the trading wallet does not sync: its swaps cannot progress.
+// active or an order open and the trading wallet does not sync: its swaps
+// cannot progress.
 func (hp *HomePage) warnSyncOffAtStart() {
 	if hp.syncOffChecked {
 		return

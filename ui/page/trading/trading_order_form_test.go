@@ -578,8 +578,11 @@ func TestFormQuestions(t *testing.T) {
 	close(f.hold)
 	formSettle(t, pg)
 	pg.form.failed = "old"
+	question, seq := pg.form.question, pg.form.seq
 	pg.orderAnswered()
 	none("after an order")
+	pg.ask(twoMarkets()[0], libwallet.OrderForm{Lots: 3, Price: 123}, nil, libwallet.NewOrder{}, true, question, seq, time.Now())
+	none("the answer to a question put before the order")
 
 	// A wallet that is not ready: its text in the form's place, no question.
 	f.wait = libwallet.WalletWait{Coin: "BTC", State: libwallet.WalletSyncing, Percent: 40}

@@ -78,6 +78,7 @@ func (s *orderCoreStub) Trade(pw []byte, f *core.TradeForm) (*core.Order, error)
 func (s *orderCoreStub) ActiveOrders() (map[string][]*core.Order, map[string][]*core.InFlightOrder, error) {
 	return map[string][]*core.Order{"host": s.active, "other": {{ID: dex.Bytes{99}}}}, nil, s.err
 }
+func (s *orderCoreStub) Active() bool { return false }
 func (s *orderCoreStub) Orders(f *core.OrderFilter) ([]*core.Order, error) {
 	s.filter = f
 	return s.all, s.allErr
@@ -190,14 +191,23 @@ func TestOrderFormAmounts(t *testing.T) {
 	if _, err := mostLots(&orderCoreStub{maxSell: 3, limitErr: failed}, "host", m, OrderForm{Sell: true, Price: 1}, asks); !errors.Is(err, failed) {
 		t.Errorf("no limit read: %v, want core's error", err)
 	}
-	asked := 0
-	if _, err := mostMarketBuy(asks, lot, func(uint64) (uint64, error) {
-		if asked++; asked > 1 {
-			return 0, failed
+	for n := 1; ; n++ { // whichever question fails
+		asked := 0
+		_, err := mostMarketBuy(asks, lot, func(uint64) (uint64, error) {
+			if asked++; asked == n {
+				return 0, failed
+			}
+			return 0, nil
+		})
+		if asked < n {
+			if n < 3 {
+				t.Errorf("%d questions, want one or more and the last one again", asked)
+			}
+			break
 		}
-		return 0, nil
-	}); !errors.Is(err, failed) {
-		t.Errorf("the second question fails: %v after %d, want core's error", err, asked)
+		if !errors.Is(err, failed) {
+			t.Errorf("question %d fails: %v, want core's error", n, err)
+		}
 	}
 
 	// Core's rate for a limit buy is that of the order, on the rate step.
@@ -273,6 +283,10 @@ func TestRoundRate(t *testing.T) {
 			t.Errorf("a sell at %d against a bid at 5000: counted twice %v", price, got)
 		}
 	}
+	// Nor does one that only its rounding takes over a bid left off the step.
+	if m.CountsTwice(OrderForm{Sell: true, Price: 5200}, []BookOrder{{Rate: 5500, Qty: lot}}) {
+		t.Error("a sell typed at 5200, out at 6000, against a bid at 5500: counted twice")
+	}
 }
 
 // TestOrderFeesCore: core's worst case; an estimate that comes back empty is
@@ -300,6 +314,14 @@ func TestOrderFeesCore(t *testing.T) {
 		t.Errorf("%+v %v, asked %+v", got, err, asked)
 	}
 
+	sell := o
+	sell.Sell, sell.Now = true, false
+	sellForm := *form
+	sellForm.Sell, sellForm.TifNow = true, false
+	if got := sell.tradeForm("host"); !reflect.DeepEqual(got, &sellForm) {
+		t.Errorf("a booked sell goes to core as %+v", got)
+	}
+
 	split := o
 	split.Split = true
 	got, err = orderFees(answer(empty, full), "host", o)
@@ -323,7 +345,8 @@ func TestOrderFeesCore(t *testing.T) {
 	}
 
 	// Core would trade unchecked with no password while its wallets are open.
-	if _, err := placeOrder(&orderCoreStub{}, new(atomic.Bool), "host", o, ""); !errors.Is(err, ErrStartupPassphraseRequired) {
+	unasked := &orderCoreStub{trade: func(string, *core.TradeForm) (*core.Order, error) { return nil, errors.New("reached core") }}
+	if _, err := placeOrder(unasked, new(atomic.Bool), "host", o, ""); !errors.Is(err, ErrStartupPassphraseRequired) {
 		t.Errorf("no password: %v", err)
 	}
 	refused := errors.New("new order request with DEX server failed: timed out")
@@ -719,6 +742,13 @@ func TestOrderLists(t *testing.T) {
 	if got := matchableOrders(map[string][]*core.Order{"host": stub.active}); got != 5 {
 		t.Errorf("%d orders the server can still match, want 5", got)
 	}
+	placing := new(AssetsManager)
+	placing.dex.placing.Store(true)
+	for want, mgr := range map[int]*AssetsManager{5: new(AssetsManager), 6: placing} {
+		if got := mgr.readOpenTrades(stub); got.orders != want {
+			t.Errorf("%d open orders for the warning, want %d", got.orders, want)
+		}
+	}
 
 	// The part a cancel took is not filled, and the cancel is no match.
 	o := mkOrd(order.OrderStatusCanceled, st, 2*lot, false, false)
@@ -796,7 +826,9 @@ func TestOneOrderAtATime(t *testing.T) {
 	trades := 0
 	stub := new(orderCoreStub)
 	stub.trade = func(string, *core.TradeForm) (*core.Order, error) {
-		trades++
+		if trades++; trades > 2 {
+			t.Fatal("a second order reached core")
+		}
 		if _, err := placeOrder(stub, &placing, "host", NewOrder{}, "pass"); !errors.Is(err, ErrTradingOrderOut) || !placing.Load() {
 			t.Errorf("a second order: %v, placing %v", err, placing.Load())
 		}

@@ -33,6 +33,7 @@ type orderCore interface {
 	Trade(pw []byte, form *core.TradeForm) (*core.Order, error)
 	ActiveOrders() (map[string][]*core.Order, map[string][]*core.InFlightOrder, error)
 	Orders(*core.OrderFilter) ([]*core.Order, error)
+	Active() bool
 }
 
 // TradingMostLots is the most lots the form's order can have now: what the
