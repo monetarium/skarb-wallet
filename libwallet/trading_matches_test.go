@@ -86,7 +86,7 @@ func TestActiveMatchRows(t *testing.T) {
 		}},
 		{BaseSymbol: "var", QuoteSymbol: "btc", Type: order.LimitOrderType}, // booked, no match
 	}}
-	got := activeMatchRows(dex.Mainnet, orders, at)
+	got := activeMatchRows(dex.Mainnet, orders, at, (&orderCoreStub{}).WalletState)
 	want := []ActiveMatch{
 		{Base: "VAR", Quote: "BTC", Limit: true, Sell: true, Qty: 200e8, RedeemBy: at.Add(7 * time.Hour), OwnStepDue: true},
 		{Base: "VAR", Quote: "LTC", Qty: 800e8, RedeemBy: at.Add(20 * time.Hour)},

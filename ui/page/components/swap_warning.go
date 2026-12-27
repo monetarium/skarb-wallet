@@ -1,6 +1,7 @@
 package components
 
 import (
+	"slices"
 	"strconv"
 	"strings"
 
@@ -26,6 +27,8 @@ const (
 	WarnSyncOff
 	WarnNetworkSwitch
 	WarnSyncOffAtStart
+	// WarnOnHoldAtStart: a wallet did not open, so swaps wait for a restart.
+	WarnOnHoldAtStart
 )
 
 // swapWarnButtons are each step's "keep" and "go ahead" buttons.
@@ -34,6 +37,29 @@ var swapWarnButtons = map[SwapWarning][2]string{
 	WarnSyncOff:        {values.StrSwapWarnKeepSync, values.StrSwapWarnSyncOff},
 	WarnNetworkSwitch:  {values.StrSwapWarnKeepNetwork, values.StrSwapWarnSwitch},
 	WarnSyncOffAtStart: {values.StrSwapWarnKeepSyncOff, values.StrSwapWarnSyncOn},
+	WarnOnHoldAtStart:  {"", values.StrGotIt},
+}
+
+// allOnHold is whether there are matches and none is running.
+func allOnHold(matches []libwallet.ActiveMatch) bool {
+	return len(matches) > 0 && !slices.ContainsFunc(matches, func(m libwallet.ActiveMatch) bool { return m.OnHold == "" })
+}
+
+// swapWarningLabels are the warning's title and its "keep" and "go ahead"
+// buttons. With every match on hold a quit harms none, and a restart is what
+// helps.
+func swapWarningLabels(matches []libwallet.ActiveMatch, kind SwapWarning) (title string, buttons [2]string) {
+	title, buttons = values.StrSwapWarnTitle, swapWarnButtons[kind]
+	switch {
+	case kind == WarnOnHoldAtStart || allOnHold(matches):
+		title = values.StrSwapsOnHold
+	case len(matches) == 0:
+		title = values.StrSwapWarnOrdersTitle
+	}
+	if kind == WarnQuit && allOnHold(matches) {
+		buttons = [2]string{values.StrCancel, values.StrExit}
+	}
+	return title, buttons
 }
 
 // NothingOpen is whether OpenTrades found nothing that a stop would leave
@@ -42,28 +68,36 @@ func NothingOpen(matches []libwallet.ActiveMatch, orders int) bool {
 	return len(matches) == 0 && orders == 0
 }
 
-// SwapsActive is whether it found a match, whose swap needs the computer awake.
-func SwapsActive(matches []libwallet.ActiveMatch, _ int) bool { return len(matches) > 0 }
+// SwapsActive is whether it found a match that is not on hold, whose swap needs
+// the computer awake.
+func SwapsActive(matches []libwallet.ActiveMatch, _ int) bool {
+	return len(matches) > 0 && !allOnHold(matches)
+}
 
 // ShowSwapWarning shows the warning when the DEX client has an active match or
 // an order the server can still match, and returns it; proceed runs once the
 // user confirms. With neither it shows nothing, returns nil and leaves proceed to the caller. newNet is the
-// network a switch goes to.
+// network a switch goes to. WarnOnHoldAtStart shows for a match on hold or a
+// coin core did not load, and for no other match or order.
 func ShowSwapWarning(l *load.Load, nav app.WindowNavigator, kind SwapWarning, newNet libutils.NetworkType, proceed func()) app.Modal {
 	matches, orders := l.AssetsManager.OpenTrades()
-	if NothingOpen(matches, orders) {
+	var unloaded []string
+	if kind == WarnSyncOffAtStart || kind == WarnOnHoldAtStart {
+		unloaded = l.AssetsManager.TradingUnloadedCoins()
+	}
+	if !swapWarningDue(matches, orders, unloaded, kind) {
 		return nil
 	}
-	title := values.StrSwapWarnTitle
-	if len(matches) == 0 {
-		title = values.StrSwapWarnOrdersTitle
+	title, buttons := swapWarningLabels(matches, kind)
+	keep := ""
+	if buttons[0] != "" { // none: the modal draws no button without a text
+		keep = values.String(buttons[0])
 	}
-	buttons := swapWarnButtons[kind]
 	m := swapWarningModal{modal.NewCustomModal(l).
 		Title(values.String(title)).
-		Body(swapWarningText(matches, orders, kind, l.AssetsManager.NetType().Display(), newNet.Display())).
+		Body(swapWarningText(matches, orders, unloaded, kind, l.AssetsManager.NetType().Display(), newNet.Display())).
 		SetCancelable(true).
-		SetNegativeButtonText(values.String(buttons[0])).
+		SetNegativeButtonText(keep).
 		SetPositiveButtonText(values.String(buttons[1])).
 		SetPositiveButtonCallback(func(_ bool, _ *modal.InfoModal) bool {
 			proceed()
@@ -71,6 +105,13 @@ func ShowSwapWarning(l *load.Load, nav app.WindowNavigator, kind SwapWarning, ne
 		})}
 	nav.ShowModal(m)
 	return m
+}
+
+func swapWarningDue(matches []libwallet.ActiveMatch, orders int, unloaded []string, kind SwapWarning) bool {
+	if kind != WarnOnHoldAtStart {
+		return !NothingOpen(matches, orders)
+	}
+	return len(unloaded) > 0 || slices.ContainsFunc(matches, func(m libwallet.ActiveMatch) bool { return m.OnHold != "" })
 }
 
 // swapWarningModal leaves Return and Enter alone: on a window opened again for
@@ -84,9 +125,10 @@ func (swapWarningModal) KeysToHandle() []event.Filter {
 // swapWarningText is the warning's body: first the network line for a switch
 // or the sync line at a start with sync off; then a row per match with its
 // redeem deadline and its refund's time, each while it applies, after its
-// refund's wait; then the strike line while a match waits on the user's own
-// swap or redeem; then the line on the orders still open.
-func swapWarningText(matches []libwallet.ActiveMatch, orders int, kind SwapWarning, curNet, newNet string) string {
+// refund's wait; then a paragraph per coin whose wallet did not open, with
+// those of unloaded; then the strike line while a running match waits on the
+// user's own swap or redeem; then the line on the orders still open.
+func swapWarningText(matches []libwallet.ActiveMatch, orders int, unloaded []string, kind SwapWarning, curNet, newNet string) string {
 	var paras []string
 	switch kind {
 	case WarnNetworkSwitch:
@@ -95,6 +137,7 @@ func swapWarningText(matches []libwallet.ActiveMatch, orders int, kind SwapWarni
 		paras = append(paras, values.String(values.StrSwapWarnSyncIsOff))
 	}
 	due := false
+	onHold := slices.Clone(unloaded)
 	for _, m := range matches {
 		// shortcut: 8 decimals, as VAR, BTC and LTC, Skarb's only DEX coins; a base
 		// coin of another scale needs asset.UnitInfo in activeMatchRows.
@@ -110,7 +153,13 @@ func swapWarningText(matches []libwallet.ActiveMatch, orders int, kind SwapWarni
 			row += "\n" + values.StringF(values.StrSwapWarnRefundFrom, m.RefundFrom.Local().Format("2006-01-02 15:04"))
 		}
 		paras = append(paras, row)
-		due = due || m.OwnStepDue
+		due = due || m.OwnStepDue && m.OnHold == ""
+		if m.OnHold != "" && !slices.Contains(onHold, m.OnHold) {
+			onHold = append(onHold, m.OnHold)
+		}
+	}
+	for _, coin := range onHold {
+		paras = append(paras, values.StringF(values.StrSwapWarnOnHold, coin))
 	}
 	if due {
 		strike := values.StrSwapWarnStrike

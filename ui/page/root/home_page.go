@@ -62,8 +62,8 @@ type HomePage struct {
 	// the body, so its sidebar entry can be highlighted. -1 = none (Overview).
 	selectedWalletID int
 
-	// syncOffChecked is set once the start's sync-off warning has had its turn.
-	syncOffChecked bool
+	// swapsChecked is set once the start's warnings on swaps had their turn.
+	swapsChecked bool
 
 	// Phone layout. A 220dp sidebar next to the body leaves ~120dp for
 	// content on a 360dp-wide phone, which renders every page as an
@@ -197,7 +197,7 @@ func (hp *HomePage) OnNavigatedTo() {
 		hp.showOverview()
 	}
 	hp.maybeAutoSync()
-	hp.warnSyncOffAtStart()
+	hp.warnSwapsAtStart()
 }
 
 // maybeAutoSync scans every loaded wallet and starts SPV in the background
@@ -794,21 +794,21 @@ func syncOffAtStart(w sharedW.Asset) bool {
 	return w != nil && !w.IsConnectedToNetwork() && !autoSyncs(w)
 }
 
-// warnSyncOffAtStart shows the swap warning once per start when a match is
-// active or an order open and the trading wallet does not sync: its swaps
-// cannot progress.
-func (hp *HomePage) warnSyncOffAtStart() {
-	if hp.syncOffChecked {
+// warnSwapsAtStart shows the swap warning once per start when swaps cannot
+// progress: a match is active or an order open and the trading wallet does not
+// sync, or a coin's wallet did not open. The first one's text covers both.
+func (hp *HomePage) warnSwapsAtStart() {
+	if hp.swapsChecked {
 		return
 	}
-	hp.syncOffChecked = true
+	hp.swapsChecked = true
 	w := hp.AssetsManager.WalletWithID(hp.AssetsManager.TradingWalletID())
-	if !syncOffAtStart(w) {
+	if syncOffAtStart(w) && components.ShowSwapWarning(hp.Load, hp.ParentWindow(), components.WarnSyncOffAtStart, "", func() {
+		turnSyncOn(w, hp.toggleWalletSync)
+	}) != nil {
 		return
 	}
-	components.ShowSwapWarning(hp.Load, hp.ParentWindow(), components.WarnSyncOffAtStart, "", func() {
-		turnSyncOn(w, hp.toggleWalletSync)
-	})
+	components.ShowSwapWarning(hp.Load, hp.ParentWindow(), components.WarnOnHoldAtStart, "", func() {})
 }
 
 // turnSyncOn turns w's sync on through toggle and, as the sync switch does,

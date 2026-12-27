@@ -34,6 +34,7 @@ type orderCore interface {
 	ActiveOrders() (map[string][]*core.Order, map[string][]*core.InFlightOrder, error)
 	Orders(*core.OrderFilter) ([]*core.Order, error)
 	Active() bool
+	WalletState(assetID uint32) *core.WalletState
 }
 
 // TradingMostLots is the most lots the form's order can have now: what the
@@ -216,7 +217,12 @@ func openOrders(c orderCore, net dex.Network, host string) ([]TradingOrder, erro
 	if err != nil {
 		return nil, err
 	}
-	return tradingOrders(net, active[host], nil), nil
+	open := tradingOrders(net, active[host], nil)
+	for _, o := range active[host] {
+		i := slices.IndexFunc(open, func(t TradingOrder) bool { return t.ID == o.ID.String() })
+		open[i].OnHold = onHold(o, c.WalletState)
+	}
+	return open, nil
 }
 
 // TradingPastOrders lists every other order, newest first. It reads them all

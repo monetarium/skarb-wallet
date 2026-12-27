@@ -18,4 +18,7 @@ type ActiveMatch struct {
 	// counterparty's redeem can still beat it, and Skarb must then redeem by
 	// RedeemBy.
 	RefundSent bool
+	// OnHold is the coin whose wallet did not open, so that core does nothing
+	// for the match until a restart opens it; empty with the match running.
+	OnHold string
 }

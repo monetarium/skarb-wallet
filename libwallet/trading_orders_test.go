@@ -51,6 +51,7 @@ type orderCoreStub struct {
 	active, all []*core.Order
 	err         error
 	filter      *core.OrderFilter
+	states      map[uint32]*core.WalletState // open, unless set
 }
 
 func maxOrder(lots uint64) *core.MaxOrderEstimate {
@@ -79,6 +80,12 @@ func (s *orderCoreStub) ActiveOrders() (map[string][]*core.Order, map[string][]*
 	return map[string][]*core.Order{"host": s.active, "other": {{ID: dex.Bytes{99}}}}, nil, s.err
 }
 func (s *orderCoreStub) Active() bool { return false }
+func (s *orderCoreStub) WalletState(id uint32) *core.WalletState {
+	if st, set := s.states[id]; set {
+		return st
+	}
+	return &core.WalletState{Running: true, Open: true}
+}
 func (s *orderCoreStub) Orders(f *core.OrderFilter) ([]*core.Order, error) {
 	s.filter = f
 	return s.all, s.allErr

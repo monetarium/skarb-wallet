@@ -66,7 +66,7 @@ func (mgr *AssetsManager) readOpenTrades(c orderCore) (t openTrades) {
 	}
 	t.orders += matchableOrders(active)
 	if c.Active() { // else not logged in, when no swap progresses anyway
-		t.matches = activeMatchRows(dexNets[mgr.NetType()], active, time.Now())
+		t.matches = activeMatchRows(dexNets[mgr.NetType()], active, time.Now(), c.WalletState)
 	}
 	return t
 }
@@ -82,7 +82,7 @@ func matchableOrders(orders map[string][]*core.Order) (n int) {
 	return n
 }
 
-func activeMatchRows(net dex.Network, orders map[string][]*core.Order, now time.Time) (rows []ActiveMatch) {
+func activeMatchRows(net dex.Network, orders map[string][]*core.Order, now time.Time, state func(uint32) *core.WalletState) (rows []ActiveMatch) {
 	for _, ords := range orders {
 		for _, o := range ords {
 			for _, m := range o.Matches {
@@ -101,11 +101,28 @@ func activeMatchRows(net dex.Network, orders map[string][]*core.Order, now time.
 					RefundFrom: refundFrom,
 					OwnStepDue: ownStepDue(m),
 					RefundSent: m.Refund != nil,
+					OnHold:     onHold(o, state),
 				})
 			}
 		}
 	}
 	return rows
+}
+
+// onHold is the coin whose wallet keeps core from running a loaded order: core
+// skips it while a wallet is not both connected and unlocked at once with the
+// password, so one connected since, by a balance read, still counts. Empty
+// with the order running, or on its way to.
+func onHold(o *core.Order, state func(uint32) *core.WalletState) string {
+	if o.ReadyToTick {
+		return ""
+	}
+	for _, id := range []uint32{o.BaseID, o.QuoteID} {
+		if st := state(id); notOpened(st) || !st.Open {
+			return coinSymbol(id)
+		}
+	}
+	return ""
 }
 
 // redeemBy is the redeem deadline Orders shows, from the match time: for a

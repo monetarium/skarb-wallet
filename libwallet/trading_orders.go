@@ -241,8 +241,9 @@ type TradingOrder struct {
 	Placed          time.Time
 	Filled, Settled string // percent, as core has them
 	Status          OrderStatus
-	Settling        bool // a match is active
-	Past            bool // core does not run it, whatever its status
+	Settling        bool   // a match is active
+	Past            bool   // core does not run it, whatever its status
+	OnHold          string // as ActiveMatch's; an open order's only
 	Matches         []TradingMatch
 }
 

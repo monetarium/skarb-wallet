@@ -5,6 +5,7 @@ import (
 	"image"
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -28,10 +29,13 @@ type fakeMyOrders struct {
 	notes      libwallet.OrderNotes
 	watching   map[string]func()
 	canceled   []string
+	unloaded   []string // set before the page reads
 	cancel     func() error
 }
 
 func (f *fakeMyOrders) TradingRunning() bool { f.mu.Lock(); defer f.mu.Unlock(); return !f.stopped }
+
+func (f *fakeMyOrders) TradingUnloadedCoins() []string { return f.unloaded }
 
 func (f *fakeMyOrders) TradingOpenOrders() ([]libwallet.TradingOrder, error) {
 	f.mu.Lock()
@@ -203,6 +207,47 @@ func TestOrdersPageNotes(t *testing.T) {
 	state("page back", reads+2, "settling")
 	pg.OnNavigatedFrom()
 	state("page left again", reads+2)
+}
+
+// TestOrdersPageOnHold: a coin whose wallet did not load is named above both
+// lists, so none stands alone as empty; an order whose wallet did not open says
+// so under its row, and only that one.
+func TestOrdersPageOnHold(t *testing.T) {
+	const btc = "The BTC wallet for trading did not open, so orders and swaps with BTC are on hold. Restart Skarb to try again."
+	ltc := strings.ReplaceAll(btc, "BTC", "LTC")
+	count := func(pg *OrdersPage, line string) (n int) {
+		for _, s := range drawnText(pg, 2000) {
+			if s == line {
+				n++
+			}
+		}
+		return n
+	}
+	f := &fakeMyOrders{unloaded: []string{"BTC"}}
+	pg := ordersPage(t, f)
+	pg.refresh()
+	if got := drawnText(pg, 2000); count(pg, btc) != 1 || !slices.Contains(got, "No open orders") {
+		t.Errorf("no order, BTC not loaded: %q", got)
+	}
+	pg.history = true
+	pg.refresh()
+	if count(pg, btc) != 1 {
+		t.Errorf("History, BTC not loaded: %q", drawnText(pg, 2000))
+	}
+
+	f = &fakeMyOrders{open: []libwallet.TradingOrder{
+		{ID: "a", Base: "VAR", Quote: "LTC", Status: libwallet.OrderExecuted, Settling: true, OnHold: "LTC"},
+		{ID: "b", Base: "VAR", Quote: "BTC", Status: libwallet.OrderBooked},
+	}}
+	pg = ordersPage(t, f)
+	pg.refresh()
+	if n := count(pg, ltc); n != 1 || count(pg, btc) != 0 {
+		t.Errorf("one order on hold: %d lines in %q", n, drawnText(pg, 2000))
+	}
+	pg.opened = "a"
+	if n := count(pg, ltc); n != 1 {
+		t.Errorf("it opened: %d lines, want one", n)
+	}
 }
 
 // TestOrdersPageHistory: History is read when it is shown, and again when an

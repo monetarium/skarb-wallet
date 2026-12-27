@@ -28,6 +28,7 @@ const pastAge = time.Minute
 // ordersBackend is what the page asks of libwallet; the AssetsManager.
 type ordersBackend interface {
 	TradingRunning() bool
+	TradingUnloadedCoins() []string
 	TradingOpenOrders() ([]libwallet.TradingOrder, error)
 	TradingPastOrders() ([]libwallet.TradingOrder, error)
 	TradingOrderNotes(id string) (libwallet.OrderNotes, error)
@@ -55,6 +56,7 @@ type OrdersPage struct {
 	running    bool
 	err        error
 	open, past []libwallet.TradingOrder
+	unloaded   []string  // coins whose wallet did not load, with orders neither list runs
 	openRead   bool      // open was read, so none means none
 	pastRead   time.Time // when past was read
 	pastFor    string    // the open orders then, by ID
@@ -128,6 +130,7 @@ func (pg *OrdersPage) refresh() {
 		past, err = pg.be.TradingPastOrders()
 	}
 	pg.mu.Lock()
+	pg.unloaded = pg.be.TradingUnloadedCoins()
 	pg.running, pg.err = running && !errors.Is(err, libwallet.ErrTradingNotRunning), err
 	if err == nil { // a failed read keeps the last ones under its error
 		pg.open, pg.openRead = open, true
@@ -500,7 +503,7 @@ func (pg *OrdersPage) Layout(gtx C) D {
 	}
 	pg.mu.Lock()
 	running, opened, notes := pg.running, pg.opened, pg.notes
-	orders, empty := pg.shownOrders(), pg.emptyText()
+	orders, empty, unloaded := pg.shownOrders(), pg.emptyText(), pg.unloaded
 	failed := pg.cancelErr
 	if pg.err != nil {
 		failed = orderErrLine(pg.err)
@@ -519,6 +522,9 @@ func (pg *OrdersPage) Layout(gtx C) D {
 				l := pg.Theme.Body2(failed)
 				l.Color = pg.Theme.Color.Danger
 				rows = append(rows, l.Layout)
+			}
+			for _, coin := range unloaded {
+				rows = append(rows, pg.onHoldLine(coin))
 			}
 			if len(orders) > 0 {
 				rows = append(rows, func(gtx C) D { return pg.header(gtx, widths) })
@@ -542,18 +548,26 @@ func (pg *OrdersPage) Layout(gtx C) D {
 							return rows[i](gtx)
 						}
 						o := &orders[i-head]
-						if o.ID != opened {
-							return pg.layoutOrder(gtx, widths, o, now, canceling[o.ID])
+						parts := []layout.FlexChild{layout.Rigid(func(gtx C) D { return pg.layoutOrder(gtx, widths, o, now, canceling[o.ID]) })}
+						if o.OnHold != "" {
+							parts = append(parts, layout.Rigid(pg.onHoldLine(o.OnHold)))
 						}
-						return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-							layout.Rigid(func(gtx C) D { return pg.layoutOrder(gtx, widths, o, now, canceling[o.ID]) }),
-							layout.Rigid(func(gtx C) D { return pg.layoutOpened(gtx, o, notes, now) }),
-						)
+						if o.ID == opened {
+							parts = append(parts, layout.Rigid(func(gtx C) D { return pg.layoutOpened(gtx, o, notes, now) }))
+						}
+						return layout.Flex{Axis: layout.Vertical}.Layout(gtx, parts...)
 					})
 				})
 			})
 		})
 	})
+}
+
+// onHoldLine says that the coin's wallet did not open and its orders wait.
+func (pg *OrdersPage) onHoldLine(coin string) layout.Widget {
+	l := pg.Theme.Body2(values.StringF(values.StrWalletOrdersOnHold, coin))
+	l.Color = pg.Theme.Color.Danger
+	return l.Layout
 }
 
 // columns are the columns' widths in the window as it is.
