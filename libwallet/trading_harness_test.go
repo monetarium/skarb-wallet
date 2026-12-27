@@ -1275,10 +1275,19 @@ func dexServer(t *testing.T, start bool) {
 	waitFor(t, fmt.Sprintf("the VARDEX server up=%v", start), time.Minute, func() bool {
 		return dexServerUp() == start
 	})
+	if start { // its admin port, which dexadm asks, opens after the clients' one
+		waitFor(t, "the VARDEX server's admin port", time.Minute, func() bool {
+			return portOpen("127.0.0.1:16542")
+		})
+	}
 }
 
 func dexServerUp() bool {
-	conn, err := net.DialTimeout("tcp", vardexHosts[utils.Simulation], time.Second)
+	return portOpen(vardexHosts[utils.Simulation])
+}
+
+func portOpen(addr string) bool {
+	conn, err := net.DialTimeout("tcp", addr, time.Second)
 	if err == nil {
 		conn.Close()
 	}
