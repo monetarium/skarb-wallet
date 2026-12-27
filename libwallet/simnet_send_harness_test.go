@@ -173,12 +173,12 @@ func feeAtoms(fee *sharedW.Amount) string {
 
 // sendCase is one coin's sends, from coins of in atoms each.
 type sendCase struct {
-	ct   cointype.CoinType
-	in   string
-	pay  [2]string
-	rate string // ten times the network's
-	fund func()
-	mine func(blocks int)
+	ct        cointype.CoinType
+	in, twice string
+	pay       [2]string
+	rate      string // ten times the network's
+	fund      func()
+	mine      func(blocks int)
 }
 
 func (c sendCase) author(t *testing.T, w *dcr.Asset, utxos []*sharedW.UnspentOutput) {
@@ -219,7 +219,7 @@ func TestSimnetSendConfirmed(t *testing.T) {
 	n := startNode(t)
 	n.mine(int(tParams.CoinbaseMaturity) + 4)
 	testSendConfirmed(t, n, func(w *dcr.Asset) sendCase {
-		return sendCase{in: "100000000", pay: [2]string{"10000000", "20000000"}, rate: "100000",
+		return sendCase{in: "100000000", twice: "200000000", pay: [2]string{"10000000", "20000000"}, rate: "100000",
 			fund: func() { n.fund(t, w, 1e8, 0) }, mine: n.mine}
 	})
 }
@@ -234,7 +234,7 @@ func TestSimnetSendConfirmedSKA(t *testing.T) {
 	// tickets can leave the node waiting for votes.
 	mine := func(blocks int) { voter.mineTo(t, n, n.height()+int32(blocks)) }
 	testSendConfirmed(t, n, func(w *dcr.Asset) sendCase {
-		return sendCase{ct: ska1, in: "100000000000000000000",
+		return sendCase{ct: ska1, in: "100000000000000000000", twice: "200000000000000000000",
 			pay: [2]string{"10000000000000000001", "20000000000000000002"}, rate: "40000000000000000000",
 			fund: func() {
 				n.pay(address(t, w), 1e8, 0) // a draft just begun is in VAR
@@ -314,6 +314,20 @@ func testSendConfirmed(t *testing.T, n *tNode, newCase func(w *dcr.Asset) sendCa
 		tx, paid, gotFee := n.sent(t, send, c.ct, c.in)
 		if len(tx.TxIn) != 1 || gotFee != fee {
 			t.Errorf("Max of one coin spends %d, for a fee of %s, want 1 for %s: paid %q", len(tx.TxIn), gotFee, fee, paid[script0])
+		}
+	})
+
+	t.Run("Max besides a payment", func(t *testing.T) {
+		w, c := start(t)
+		c.fund()
+		c.author(t, w, nil)
+		c.add(t, w, 0, false)
+		c.add(t, w, 1, true)
+		fee := c.estimate(t, w)
+		tx, paid, gotFee := n.sent(t, confirm(t, w), c.ct, c.twice)
+		if len(tx.TxIn) != 2 || len(tx.TxOut) != 2 || paid[script0] != c.pay[0] || gotFee != fee {
+			t.Errorf("%d inputs and %d outputs, paid %q and %q for a fee of %s, want 2 and 2, %q and the rest for %s",
+				len(tx.TxIn), len(tx.TxOut), paid[script0], paid[script1], gotFee, c.pay[0], fee)
 		}
 	})
 

@@ -968,7 +968,10 @@ func (asset *Asset) constructTransaction() (*txauthor.AuthoredTx, error) {
 	// over the hand-picked set so the sweep drains EXACTLY those UTXOs (a nil
 	// source would wrap the store's drain-the-whole-account source, silently
 	// ignoring the user's selection).
-	if sendMax {
+	//
+	// The sweep pays nobody else, so Max beside other recipients is an ordinary
+	// send below: every coin goes in, and the Max recipient gets the change.
+	if sendMax && len(outputs) == 0 {
 		var sweepSource txauthor.InputSource
 		sweepRelayFee := override // Zero → upstream resolves RelayFeeForCoinType
 		if txCoinType.IsSKA() {
@@ -998,7 +1001,7 @@ func (asset *Asset) constructTransaction() (*txauthor.AuthoredTx, error) {
 		// fee cliff (see makeSKAInputSource). The coin type scopes selection
 		// to UTXOs of this exact SKA coin only. manualSelection forces every
 		// preset UTXO to be spent.
-		inputsSourceFunc = asset.makeSKAInputSource(unspents, txCoinType, manualSelection)
+		inputsSourceFunc = asset.makeSKAInputSource(unspents, txCoinType, manualSelection || sendMax)
 		// Override takes precedence over the wallet's chainparams
 		// default. Zero leaves it for upstream to fill in from
 		// RelayFeeForCoinType — the legacy code path.
@@ -1009,7 +1012,7 @@ func (asset *Asset) constructTransaction() (*txauthor.AuthoredTx, error) {
 		}
 	} else {
 		// manualSelection forces every hand-picked UTXO to be spent.
-		inputsSourceFunc = asset.makeInputSource(manualSelection, unspents)
+		inputsSourceFunc = asset.makeInputSource(manualSelection || sendMax, unspents)
 		// VAR override path: lift the user-specified rate (in VAR atoms)
 		// back into SKAAmount-shape for the unified upstream API.
 		if !override.IsZero() {
@@ -1021,10 +1024,18 @@ func (asset *Asset) constructTransaction() (*txauthor.AuthoredTx, error) {
 
 	// Route through the SFFA-aware entry point. subtractFeeFromAmountIdx is
 	// -1 for the normal case (fee from change) and a valid outputs-slice
-	// index when one recipient was flagged to absorb the fee; the SendMax
-	// path never sets it (it builds a changeSource and no fixed output).
-	return asset.Internal().DCR.NewUnsignedTransactionWithSFFA(ctx, outputs, relayFee, asset.TxAuthoredInfo.sourceAccountNumber,
+	// index when one recipient was flagged to absorb the fee.
+	unsignedTx, err := asset.Internal().DCR.NewUnsignedTransactionWithSFFA(ctx, outputs, relayFee, asset.TxAuthoredInfo.sourceAccountNumber,
 		requiredConfirmations, outputSelectionAlgorithm, changeSource, inputsSourceFunc, subtractFeeFromAmountIdx)
+	if err != nil {
+		return nil, err
+	}
+	// Change too small for an output goes to the fee; here it is the Max
+	// recipient's payment.
+	if sendMax && unsignedTx.ChangeIndex < 0 {
+		return nil, errors.E(errors.InsufficientBalance)
+	}
+	return unsignedTx, nil
 }
 
 // makeInputSource creates an InputSource that creates inputs for every unspent

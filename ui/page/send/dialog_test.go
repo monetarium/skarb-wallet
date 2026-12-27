@@ -157,6 +157,9 @@ func TestDialogIsSent(t *testing.T) {
 			{name: "Max, fee from the amount", amounts: []string{max}, subtractFee: true},
 			{name: "Max, picked", amounts: []string{max}, picked: 2},
 			{name: "Max typed", amounts: []string{max}, typedMax: true},
+			{name: "Max besides", amounts: []string{"1.5", max, "2"}},
+			{name: "Max besides, fee rate", amounts: []string{max, "1.5"}, rate: true},
+			{name: "Max besides, picked", amounts: []string{"1.5", max}, picked: 2},
 		} {
 			t.Run(fmt.Sprintf("%s/%s", dcr.CoinSymbol(coin.ct), c.name), func(t *testing.T) {
 				have := new(big.Int)

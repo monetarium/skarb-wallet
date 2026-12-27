@@ -3,6 +3,7 @@ package dcr
 import (
 	"context"
 	"encoding/hex"
+	"fmt"
 	"math"
 	"math/big"
 	"strconv"
@@ -222,6 +223,114 @@ func TestSendWhileDraftRebuilt(t *testing.T) {
 		}
 	}
 }
+
+// sendGuard records the VAR a send is said to take.
+type sendGuard struct {
+	TradingGuard
+	atoms int64
+}
+
+func (g *sendGuard) CheckSend(_ uint32, _ cointype.CoinType, atoms int64) error {
+	g.atoms = atoms
+	return nil
+}
+
+// TestMaxBesidesPayment: a Max recipient beside one with an amount takes what
+// the amount and the fee leave, and both are paid. If too little is left for
+// an output, the send is refused and not paid to the miners.
+func TestMaxBesidesPayment(t *testing.T) {
+	for _, c := range draftCases {
+		for _, picked := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/picked=%v", c.name, picked), func(t *testing.T) {
+				asset, n := newSendAsset(t)
+				guard := new(sendGuard)
+				asset.SetTradingGuard(guard)
+				asset.SaveUserConfigValue(sharedW.SpendUnconfirmedConfigKey, true) // the test's coins are not mined
+				utxos := coins(t, asset, c.ct, c.in, c.in)
+				if !picked {
+					utxos = nil
+				}
+				addrs, scripts := payees(t, asset, 3)
+				c.author(t, asset, utxos, addrs, 3)
+				addMax := func(id int) {
+					t.Helper()
+					if err := asset.AddSendDestination(id, addrs[id], 0, true); err != nil {
+						t.Fatal(err)
+					}
+				}
+				addMax(1)
+				est, err := asset.EstimateFeeAndSize()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := prepareSend(t, asset)(); err != nil {
+					t.Fatal(err)
+				}
+				tx := n.published[0]
+				if len(tx.TxOut) != 2 || len(tx.TxIn) != 2 {
+					t.Fatalf("%d inputs and %d outputs, want 2 and 2", len(tx.TxIn), len(tx.TxOut))
+				}
+				paid := map[string]string{}
+				for _, out := range tx.TxOut {
+					paid[hex.EncodeToString(out.PkScript)] = value(out).String()
+				}
+				all := atoms(c.in)
+				all.Add(all, all)
+				fee := atoms(est.Fee.UnitValueBig)
+				if c.ct.IsVAR() {
+					fee = big.NewInt(est.Fee.UnitValue)
+				}
+				rest := new(big.Int).Sub(all, atoms(c.pay[0]))
+				rest.Sub(rest, fee)
+				if paid[scripts[0]] != c.pay[0] || paid[scripts[1]] != rest.String() {
+					t.Errorf("paid %v, want %s and %s", paid, c.pay[0], rest)
+				}
+				if c.ct.IsVAR() && guard.atoms != all.Int64() {
+					t.Errorf("the trading guard is told %d, want %s", guard.atoms, all)
+				}
+			})
+		}
+		t.Run(c.name+"/refused", func(t *testing.T) {
+			asset, _ := newSendAsset(t)
+			utxos := coins(t, asset, c.ct, c.in)
+			addrs, _ := payees(t, asset, 3)
+			c.author(t, asset, utxos, addrs, 3)
+			if err := asset.AddSendDestination(1, addrs[1], 0, true); err != nil {
+				t.Fatal(err)
+			}
+			est, err := asset.EstimateFeeAndSize()
+			if err != nil {
+				t.Fatal(err)
+			}
+			fee := est.Fee.UnitValueBig
+			if c.ct.IsVAR() {
+				fee = strconv.FormatInt(est.Fee.UnitValue, 10)
+			}
+			for _, rest := range []int64{0, 1} {
+				// The amount leaves the Max recipient so many atoms.
+				c.pay[0] = new(big.Int).Sub(atoms(c.in), new(big.Int).Add(atoms(fee), big.NewInt(rest))).String()
+				c.author(t, asset, utxos, addrs, 3)
+				if err := asset.AddSendDestination(1, addrs[1], 0, true); err != nil {
+					t.Fatal(err)
+				}
+				if est, err := asset.EstimateFeeAndSize(); err == nil || err.Error() != utils.ErrInsufficientBalance {
+					t.Errorf("%d atoms left for Max: %+v, %v, want %s", rest, est, err, utils.ErrInsufficientBalance)
+				}
+			}
+			c.author(t, asset, utxos, addrs, 2)
+			for id := range 2 {
+				if err := asset.AddSendDestination(id, addrs[id], 0, true); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if est, err := asset.EstimateFeeAndSize(); err == nil {
+				t.Errorf("two Max recipients: %+v, want an error", est)
+			}
+		})
+	}
+}
+
+func atoms(s string) *big.Int { a, _ := new(big.Int).SetString(s, 10); return a }
 
 // TestSendRefusesLockedCoin: a coin locked after the send was confirmed is
 // refused, and the wallet publishes nothing.
