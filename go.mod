@@ -244,4 +244,4 @@ replace gioui.org/cpu => ./_vendored/gioui-cpu
 
 replace gioui.org/shader => ./_vendored/gioui-shader
 
-replace decred.org/dcrdex => github.com/monetarium/monetarium-dex v1.0.7-0.20261227041508-0e8be674186f
+replace decred.org/dcrdex => github.com/monetarium/monetarium-dex v1.0.7-0.20261227090859-37f1f97272a4
