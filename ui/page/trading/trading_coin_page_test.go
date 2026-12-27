@@ -415,6 +415,12 @@ func TestCoinPageGreyClick(t *testing.T) {
 	if got := errShown(pg); len(f.sent()) != 1 || got != "refused" {
 		t.Errorf("sends %q, error line %q; want one, refused", f.sent(), got)
 	}
+	f.sendErr, f.sendTxid = nil, "txid"
+	fillSend(t, pg, "pass")
+	settle(t, pg)
+	if got := errShown(pg); len(f.sent()) != 2 || got != "" {
+		t.Errorf("sent again: sends %q, error line %q; want two, none", f.sent(), got)
+	}
 }
 
 // TestCoinPageEmptySend: the Send tab draws with nothing in the form.
@@ -557,11 +563,22 @@ func TestCoinPageNoFeeShown(t *testing.T) {
 		if got := errShown(pg); got != "refused" {
 			t.Errorf("a send refused before: error line %q, want refused", got)
 		}
+		n := f.askCount()
 		click(pg)
 		drawFee(t, pg)
+		if got := f.askCount(); got != n+1 {
+			t.Errorf("clicked, the fee asked for %v ago: asked for %d times more, want once", ago, got-n)
+		}
 		if got := errShown(pg); got != "no rate" {
 			t.Errorf("clicked, the fee asked for %v ago, the estimate failing: error line %q, want its error", ago, got)
 		}
+	}
+	// An error with a field takes the line's place.
+	setFee(f, func(uint64) (uint64, uint64, error) { return 0, 0, libwallet.ErrTradingInsufficientFunds })
+	click(pg)
+	drawFee(t, pg)
+	if got := errShown(pg); got != "" || !pg.amount.HasError() {
+		t.Errorf("funds short after another error: error line %q, under the amount %v; want none, true", got, pg.amount.HasError())
 	}
 	setFee(f, func(uint64) (uint64, uint64, error) { return 9, 6, nil })
 	click(pg)
@@ -771,7 +788,14 @@ func TestCoinPageDrawnFee(t *testing.T) {
 		}
 		if c.name != "none drawn" {
 			set(feeQuote{line: "fee", rate: 7}, 0)
-			frame(pg)
+		} else { // Send is enabled with no fee once an estimate has failed
+			pg.mu.Lock()
+			pg.feeWait = false
+			pg.mu.Unlock()
+		}
+		frame(pg)
+		if !pg.send.Enabled() {
+			t.Fatalf("%s: Send disabled before the click", c.name)
 		}
 		set(c.now, c.age)
 		pg.send.Click()
