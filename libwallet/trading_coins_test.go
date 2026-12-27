@@ -40,6 +40,9 @@ func TestTradingCoinsNoCore(t *testing.T) {
 	if err := try(func() error { _, err := mgr.TradingCoinSend("BTC", "addr", 1, false, 1, "pass"); return err }); !errors.Is(err, ErrTradingNotRunning) {
 		t.Errorf("no core: send %v, want not running", err)
 	}
+	if err := try(func() error { _, _, err := mgr.TradingCoinSendFee("BTC", "addr", 1, false); return err }); !errors.Is(err, ErrTradingNotRunning) {
+		t.Errorf("no core: fee %v, want not running", err)
+	}
 	if err := try(func() error { _, err := mgr.TradingCoinWallet("VAR"); return err }); !errors.Is(err, ErrTradingNotAvailable) {
 		t.Errorf("VAR: wallet read %v, want refused", err)
 	}

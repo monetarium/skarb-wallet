@@ -8,6 +8,7 @@ import (
 	"github.com/monetarium/skarb-wallet/libwallet"
 	libutils "github.com/monetarium/skarb-wallet/libwallet/utils"
 	"github.com/monetarium/skarb-wallet/ui/values"
+	"github.com/monetarium/skarb-wallet/ui/values/localizable"
 )
 
 // TestSwapWarningText: a row and its redeem deadline per match; the strike
@@ -36,7 +37,7 @@ func TestSwapWarningText(t *testing.T) {
 	// redeem beating it, while that is ahead. Without a refund, as once it has
 	// lost, the deadline stands alone, past or not.
 	const row, sent = "Market buy · VAR/BTC, 1 VAR", "\nRefund sent, waiting for confirmation"
-	ahead, past := time.Now().Add(time.Hour), time.Now().Add(-time.Minute)
+	ahead, past := time.Now().Add(time.Minute), time.Now().Add(-time.Second)
 	by := func(at time.Time) string { return "\nRedeem by " + at.Format("2006-01-02 15:04") }
 	for _, c := range []struct {
 		name   string
@@ -53,6 +54,13 @@ func TestSwapWarningText(t *testing.T) {
 		if got := swapWarningText([]libwallet.ActiveMatch{m}, WarnQuit, "", ""); got != c.want {
 			t.Errorf("%s: %q, want %q", c.name, got, c.want)
 		}
+	}
+
+	values.SetUserLanguage(localizable.UKRAINIAN)
+	got = swapWarningText([]libwallet.ActiveMatch{{Base: "VAR", Quote: "BTC", Qty: 1e8, RedeemBy: past, RefundSent: true}}, WarnQuit, "", "")
+	values.SetUserLanguage(values.DefaultLanguage)
+	if want := "\nПовернення надіслано, очікується підтвердження"; !strings.HasSuffix(got, want) {
+		t.Errorf("uk, refund sent: %q, want it to end with %q", got, want)
 	}
 
 	sell.OwnStepDue = true

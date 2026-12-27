@@ -264,6 +264,7 @@ func TestRenewalOnCap(t *testing.T) {
 		{"the server's amount", ltc.BipID, 2e8, 2e8, 0, 8e8},
 		{"lowered since", ltc.BipID, 2e8, 10e8, 0, 12e8},
 		{"lowered since, a penalty covered", ltc.BipID, 2e8, 22e8, 1, 26e8},
+		{"the largest bond", ltc.BipID, maxBondAtoms, maxBondAtoms, 0, 4 * maxBondAtoms},
 		{"no amount", ltc.BipID, 0, 2e8, 0, 0},
 		{"an amount past any bond", ltc.BipID, maxBondAtoms + 1, 2e8, 0, 0},
 		{"another coin's ID", mon.BipID, 2e8, 2e8, 0, 0},
@@ -271,6 +272,7 @@ func TestRenewalOnCap(t *testing.T) {
 		r := &renewals{}
 		x := foundAccount([]*db.Bond{{AssetID: ltc.BipID, LockTime: 100, Amount: c.held, Strength: 1}})
 		x.Auth.PenaltyComps = c.penalties
+		x.Auth.LiveStrength = 50 // the server's word: must not lift the limit
 		x.BondAssets = map[string]*core.BondAsset{dex.BipIDSymbol(ltc.BipID): {ID: c.id, Amt: c.amt}}
 		renewalOn(r, x, "host")
 		if len(r.forms) != 1 {
