@@ -228,15 +228,97 @@ func TestSendWhileDraftRebuilt(t *testing.T) {
 	}
 }
 
-// sendGuard records the VAR a send is said to take.
+// sendGuard records what a send is said to take, and from where.
 type sendGuard struct {
 	TradingGuard
-	atoms int64
+	account uint32
+	ct      cointype.CoinType
+	atoms   int64
+	then    func() // runs before the guard answers, if set
 }
 
-func (g *sendGuard) CheckSend(_ uint32, _ cointype.CoinType, atoms int64) error {
-	g.atoms = atoms
+func (g *sendGuard) CheckSend(account uint32, ct cointype.CoinType, atoms int64) error {
+	g.account, g.ct, g.atoms = account, ct, atoms
+	if g.then != nil {
+		g.then()
+	}
 	return nil
+}
+
+// TestSendTellsGuard: the trading guard hears the source account, the coin and,
+// in VAR, what leaves the wallet, the same at each try: a try refused for its
+// passphrase has moved the change to another place among the outputs.
+func TestSendTellsGuard(t *testing.T) {
+	for i, c := range draftCases {
+		t.Run(c.name, func(t *testing.T) {
+			asset, _ := newSendAsset(t)
+			account, err := asset.CreateNewAccount("savings", sendPass)
+			if err != nil {
+				t.Fatal(err)
+			}
+			guard := new(sendGuard)
+			asset.SetTradingGuard(guard)
+			addrs, _ := payees(t, asset, 2)
+			c.author(t, asset, coins(t, asset, c.ct, c.in), addrs, 4)
+			asset.TxAuthoredInfo.sourceAccountNumber = uint32(account)
+			est, err := asset.EstimateFeeAndSize()
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := sendGuard{account: uint32(account), ct: c.ct}
+			if c.ct.IsVAR() {
+				want.atoms = atoms(c.pay[0]).Int64() + atoms(c.pay[1]).Int64() + est.Fee.UnitValue
+			}
+			send, err := asset.PrepareBroadcast()
+			if err != nil {
+				t.Fatal(err)
+			}
+			// The page rebuilds its draft for the first account and the other coin.
+			other := draftCases[1-i]
+			other.author(t, asset, coins(t, asset, other.ct, other.in), addrs, 4)
+			if _, err := asset.EstimateFeeAndSize(); err != nil {
+				t.Fatal(err)
+			}
+			for try := range 15 { // the change is first after one try in three
+				*guard = sendGuard{}
+				if _, err := send("wrong", ""); err == nil {
+					t.Fatal("sent with a wrong passphrase")
+				}
+				if guard.account != want.account || guard.ct != want.ct || guard.atoms != want.atoms {
+					t.Fatalf("try %d: the guard is told %+v, want %+v", try, *guard, want)
+				}
+			}
+		})
+	}
+}
+
+// TestSendRefusesCoinLockedByGuard: a coin that is locked while the guard is
+// asked, as for an order, is refused, stays locked, and the send's other coin
+// is free again.
+func TestSendRefusesCoinLockedByGuard(t *testing.T) {
+	c := draftCases[0]
+	asset, n := newSendAsset(t)
+	asset.SaveUserConfigValue(sharedW.SpendUnconfirmedConfigKey, true) // the test's coins are not mined
+	coins(t, asset, c.ct, c.in, c.in)
+	addrs, _ := payees(t, asset, 1)
+	c.author(t, asset, nil, addrs, 2)
+	if err := asset.AddSendDestination(0, addrs[0], 0, true); err != nil {
+		t.Fatal(err)
+	}
+	send := prepareSend(t, asset)
+	in := asset.TxAuthoredInfo.unsignedTx.Tx.TxIn
+	if len(in) != 2 {
+		t.Fatalf("%d inputs, want 2", len(in))
+	}
+	first, second := in[0].PreviousOutPoint, in[1].PreviousOutPoint
+	dcrw := asset.Internal().DCR
+	asset.SetTradingGuard(&sendGuard{then: func() { dcrw.LockOutpoint(&second.Hash, second.Index) }})
+	if _, err := send(); err == nil || err.Error() != utils.ErrChosenCoinInUse || len(n.published) != 0 {
+		t.Errorf("%v, sent %d, want %s and nothing sent", err, len(n.published), utils.ErrChosenCoinInUse)
+	}
+	if dcrw.LockedOutpoint(&first.Hash, first.Index) || !dcrw.LockedOutpoint(&second.Hash, second.Index) {
+		t.Error("want the first coin free and the second one locked")
+	}
 }
 
 // TestMaxBesidesPayment: a Max recipient beside one with an amount takes what
@@ -251,6 +333,10 @@ func TestMaxBesidesPayment(t *testing.T) {
 				asset.SetTradingGuard(guard)
 				asset.SaveUserConfigValue(sharedW.SpendUnconfirmedConfigKey, true) // the test's coins are not mined
 				utxos := coins(t, asset, c.ct, c.in, c.in)
+				coin, err := parseOutPoint(utxos[0])
+				if err != nil {
+					t.Fatal(err)
+				}
 				if !picked {
 					utxos = nil
 				}
@@ -267,7 +353,11 @@ func TestMaxBesidesPayment(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if _, err := prepareSend(t, asset)(); err != nil {
+				// The send is the transaction estimated, not one built since.
+				asset.Internal().DCR.LockOutpoint(&coin.Hash, coin.Index)
+				send := prepareSend(t, asset)
+				asset.Internal().DCR.UnlockOutpoint(&coin.Hash, coin.Index)
+				if _, err := send(); err != nil {
 					t.Fatal(err)
 				}
 				tx := n.published[0]
@@ -355,35 +445,64 @@ func TestSendRefusesLockedCoin(t *testing.T) {
 			}
 			c.author(t, asset, utxos, addrs, 4)
 			send := prepareSend(t, asset)
+			// The page's draft has the other kind of selection by now.
+			if picked {
+				c.author(t, asset, nil, addrs, 4)
+			} else {
+				c.author(t, asset, coins(t, asset, 1, "5000000000"), addrs, 1)
+			}
+			// The guard would refuse the send for its amount, as the locked
+			// coin is not in its available VAR.
+			guard := new(sendGuard)
+			asset.SetTradingGuard(guard)
 			asset.Internal().DCR.LockOutpoint(&coin.Hash, coin.Index)
 			if _, err := send(); err == nil || err.Error() != want {
 				t.Errorf("send of a locked coin: %v, want %s", err, want)
 			}
-			if len(n.published) != 0 {
-				t.Error("a transaction was published")
+			if len(n.published) != 0 || guard.atoms != 0 {
+				t.Errorf("%d published, the guard is asked for %d, want neither", len(n.published), guard.atoms)
 			}
 			// The same confirmation goes through once the coin is free.
 			asset.Internal().DCR.UnlockOutpoint(&coin.Hash, coin.Index)
 			if _, err := send(); err != nil {
 				t.Errorf("send once the coin is free: %v", err)
 			}
+			// A second one pays nobody again: it is refused, or is the same
+			// transaction if its change comes to the same place.
+			if hash, err := send(); err == nil && hash != n.published[0].TxHash().String() || err != nil && err.Error() != want {
+				t.Errorf("second send: %q, %v, want %s", hash, err, want)
+			}
 		})
 	}
 }
 
-// TestSendWithLabelNotSaved: a send that is out is reported as sent if its
-// label cannot be saved: told that it failed, the user would pay again.
-func TestSendWithLabelNotSaved(t *testing.T) {
+// TestSendLabel: a send's label is saved. A send that is out is reported as sent
+// if it cannot be: told that it failed, the user would pay again.
+func TestSendLabel(t *testing.T) {
 	c := draftCases[0]
-	asset, n := newSendAsset(t)
+	asset, _ := newSendAsset(t)
 	addrs, _ := payees(t, asset, 2)
 	c.author(t, asset, coins(t, asset, c.ct, c.in), addrs, 4)
 	send, err := asset.PrepareBroadcast()
 	if err != nil {
 		t.Fatal(err)
 	}
-	n.then = func() { asset.GetWalletDataDb().Close() }
 	hash, err := send(sendPass, "rent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var saved sharedW.Transaction
+	if err := asset.GetWalletDataDb().FindOne("Hash", hash, &saved); err != nil || saved.Label != "rent" {
+		t.Errorf("label %q, %v, want rent", saved.Label, err)
+	}
+
+	asset, n := newSendAsset(t)
+	c.author(t, asset, coins(t, asset, c.ct, c.in), addrs, 4)
+	if send, err = asset.PrepareBroadcast(); err != nil {
+		t.Fatal(err)
+	}
+	n.then = func() { asset.GetWalletDataDb().Close() }
+	hash, err = send(sendPass, "rent")
 	if err != nil || len(n.published) != 1 || hash != n.published[0].TxHash().String() {
 		t.Errorf("sent %d, reported %q, %v", len(n.published), hash, err)
 	}

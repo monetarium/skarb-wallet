@@ -22,6 +22,7 @@ import (
 	"github.com/monetarium/skarb-wallet/libwallet/assets/dcr"
 	sharedW "github.com/monetarium/skarb-wallet/libwallet/assets/wallet"
 	libutils "github.com/monetarium/skarb-wallet/libwallet/utils"
+	"github.com/monetarium/skarb-wallet/ui/values"
 )
 
 // refusingBackend stands in for the network: it keeps the last transaction
@@ -309,7 +310,7 @@ func TestDialogIsSent(t *testing.T) {
 				if c.subtractFee {
 					s := string(scriptOf(t, addrs[0]))
 					want := new(big.Int).Sub(atoms(gets[s]), fee)
-					if len(n.last.TxOut) == 1 { // the change was dust, and is in the fee
+					if len(n.last.TxOut) == 1 && c.amounts[0] != max { // the change was dust, and is in the fee
 						want.Add(want, have).Sub(want, total)
 					}
 					gets[s] = want.String()
@@ -356,5 +357,101 @@ func TestSendOfCoinSpentMeanwhile(t *testing.T) {
 	mine(spend)
 	if _, err := dialog.broadcast("pass", ""); err == nil || err.Error() != libutils.ErrChosenCoinInUse || n.last != nil {
 		t.Errorf("%v, sent %v, want %s and nothing sent", err, n.last != nil, libutils.ErrChosenCoinInUse)
+	}
+}
+
+// TestTypedAlmostMax: an amount typed by hand is sent as Max only if it is what
+// Max pays. One that leaves too little for the fee is refused, not paid short.
+func TestTypedAlmostMax(t *testing.T) {
+	for _, ct := range []cointype.CoinType{0, 1} {
+		w, _, mine := newChainWallet(t)
+		coin := map[cointype.CoinType]string{0: "1000000000", 1: "10000000000000000000"}[ct]
+		funding := payment(t, w, ct, coin, coin)
+		mine(funding)
+		open := func(amount string) (*Page, *sendConfirmModal) {
+			pg := newPage(t, w)
+			pg.coinTypeDropdown.Setup(w, ct)
+			pg.applyCoinType(ct)
+			rc := pg.recipients[0]
+			rc.sendDestination.destinationAddressEditor.Editor.SetText(to(t, 0))
+			if rc.amount.SendMax = amount == ""; !rc.amount.SendMax {
+				rc.amount.amountEditor.Editor.SetText(amount)
+			}
+			return pg, next(pg)
+		}
+		refused := func(what, amount string) {
+			t.Helper()
+			pg, dialog := open(amount)
+			if want := values.String(values.StrInsufficientFundForFee); dialog != nil || pg.recipients[0].amount.amountErrorText != want {
+				t.Errorf("coin %d, %s: dialog %v, %q, want none and %q", ct, what, dialog != nil, pg.recipients[0].amount.amountErrorText, want)
+			}
+		}
+		refused("the whole balance", "20")
+		if ct.IsVAR() {
+			continue
+		}
+		// The balance has a locked SKA coin in it, which Max does not take.
+		hash := funding.TxHash()
+		w.Internal().DCR.LockOutpoint(&hash, 0)
+		_, dialog := open("")
+		if dialog == nil {
+			t.Fatal("no confirm dialog for Max")
+		}
+		est, err := w.EstimateFeeAndSize()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := dcr.FormatTxAmountBig(est.Change.UnitValueBig, 0, 1); dialog.sendAmount != want {
+			t.Errorf("Max beside a locked coin shows %s, pays %s", dialog.sendAmount, want)
+		}
+		if want := dcr.FormatTxAmountBig("0", 0, 1); dialog.balanceAfterSend != want {
+			t.Errorf("Max beside a locked coin leaves %s, want %s", dialog.balanceAfterSend, want)
+		}
+		rest := new(big.Int).Sub(atoms("20000000000000000000"), atoms(est.Fee.UnitValueBig))
+		refused("the balance less the fee", strings.TrimSuffix(dcr.FormatTxAmountBig(rest.String(), 0, 1), " SKA1"))
+	}
+}
+
+// TestSmallSKABalance: the balance left is right for SKA that fits int64 too.
+func TestSmallSKABalance(t *testing.T) {
+	w, _, mine := newChainWallet(t)
+	mine(payment(t, w, 1, "8000000000000000000"))
+	pg := newPage(t, w)
+	pg.coinTypeDropdown.Setup(w, 1)
+	pg.applyCoinType(1)
+	pg.recipients[0].sendDestination.destinationAddressEditor.Editor.SetText(to(t, 0))
+	pg.recipients[0].amount.amountEditor.Editor.SetText("1")
+	if next(pg) == nil {
+		t.Fatal("no confirm dialog")
+	}
+	est, err := w.EstimateFeeAndSize()
+	if err != nil {
+		t.Fatal(err)
+	}
+	left := new(big.Int).Sub(atoms("8000000000000000000"), est.Spent)
+	if want := dcr.FormatTxAmountBig(left.String(), 0, 1); pg.balanceAfterSend != want {
+		t.Errorf("balance after %s, want %s", pg.balanceAfterSend, want)
+	}
+}
+
+// TestBelowMaxIsNotMax: an amount one atom below what Max pays is not sent as
+// Max, which would pay more than was typed.
+func TestBelowMaxIsNotMax(t *testing.T) {
+	w, _, mine := newChainWallet(t)
+	mine(payment(t, w, 0, "1000000000"))
+	pg := newPage(t, w)
+	rc := pg.recipients[0]
+	rc.sendDestination.destinationAddressEditor.Editor.SetText(to(t, 0))
+	rc.amount.SendMax = true
+	pg.validateAndConstructTx()
+	est, err := w.EstimateFeeAndSize()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rc.amount.SendMax = false
+	rc.amount.amountEditor.Editor.SetText("9")
+	pg.validateAndConstructTx()
+	if got := pg.typedMaxSweepEstimate(new(big.Int).Sub(atomsOf(est.Change), big.NewInt(1))); got != nil {
+		t.Errorf("an amount below Max is sent as Max, which pays %s", atomsOf(got.Change))
 	}
 }

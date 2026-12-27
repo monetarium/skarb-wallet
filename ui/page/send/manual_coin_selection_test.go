@@ -85,10 +85,16 @@ func TestCoinSelectionAddress(t *testing.T) {
 	}
 }
 
-// TestCoinSelectionOneTransaction: of two coins that one transaction paid,
-// only the picked one is shown picked, and clearing one leaves the other.
-func TestCoinSelectionOneTransaction(t *testing.T) {
-	coins := []*sharedW.UnspentOutput{{TxID: "tx", Vout: 0, Amount: dcr.Amount(1e8)}, {TxID: "tx", Vout: 1, Amount: dcr.Amount(2e8)}}
+// TestCoinSelectionTellsCoins: of two coins with the same transaction, or the
+// same output number, only the picked one is shown picked, and clearing one
+// leaves the other.
+func TestCoinSelectionTellsCoins(t *testing.T) {
+	testCoinSelection(t, []*sharedW.UnspentOutput{{TxID: "tx", Vout: 0, Amount: dcr.Amount(1e8)}, {TxID: "tx", Vout: 1, Amount: dcr.Amount(2e8)}})
+	testCoinSelection(t, []*sharedW.UnspentOutput{{TxID: "tx", Vout: 1, Amount: dcr.Amount(1e8)}, {TxID: "other", Vout: 1, Amount: dcr.Amount(2e8)}})
+}
+
+func testCoinSelection(t *testing.T, coins []*sharedW.UnspentOutput) {
+	t.Helper()
 	w := sizeWallet{sized: make(chan string, 100), coins: coins}
 	sendPage := sizePage(w)
 	sendPage.recipients[0].sendDestination.destinationAddressEditor.Editor.SetText("typed")
@@ -109,7 +115,7 @@ func TestCoinSelectionOneTransaction(t *testing.T) {
 				want = append(want, coins[i])
 			}
 		}
-		got := slices.SortedFunc(slices.Values(pg.selectedUTXOrows), func(a, b *sharedW.UnspentOutput) int { return int(a.Vout) - int(b.Vout) })
+		got := slices.SortedFunc(slices.Values(pg.selectedUTXOrows), func(a, b *sharedW.UnspentOutput) int { return slices.Index(coins, a) - slices.Index(coins, b) })
 		if !slices.Equal(got, want) {
 			t.Errorf("%s: %d coins picked, want %d", what, len(got), len(want))
 		}
@@ -129,6 +135,10 @@ func TestCoinSelectionOneTransaction(t *testing.T) {
 	check("opened", false, true)
 	click(0)
 	check("both picked", true, true)
+	click(0)
+	check("the first cleared", false, true)
+	click(0)
+	check("both picked again", true, true)
 	click(1)
 	check("the second cleared", true, false)
 }

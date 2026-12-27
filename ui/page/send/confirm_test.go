@@ -34,7 +34,11 @@ type draftWallet struct {
 	// added runs after each recipient the draft takes: the page is then in the
 	// middle of building it.
 	added func()
-	sent  chan map[string]int64
+	// refuses is the error of beginning a draft, which leaves the last one.
+	refuses error
+	sent    chan map[string]int64
+	// pass and label are those of the last send.
+	pass, label string
 	// listeners hear of transactions and blocks.
 	listeners []*sharedW.TxAndBlockNotificationListener
 }
@@ -68,6 +72,9 @@ func (w *draftWallet) GetAccountsRaw() (*sharedW.Accounts, error) {
 	return &sharedW.Accounts{Accounts: accounts}, nil
 }
 func (w *draftWallet) NewUnsignedTx(int32, []*sharedW.UnspentOutput) error {
+	if w.refuses != nil {
+		return w.refuses
+	}
 	w.draft = map[string]int64{}
 	return nil
 }
@@ -91,7 +98,8 @@ func (w *draftWallet) EstimateFeeAndSize() (*sharedW.TxFeeAndSize, error) {
 }
 func (w *draftWallet) PrepareBroadcast() (func(string, string) (string, error), error) {
 	draft := maps.Clone(w.draft)
-	return func(string, string) (string, error) {
+	return func(pass, label string) (string, error) {
+		w.pass, w.label = pass, label
 		w.sent <- draft
 		return "hash", nil
 	}, nil
@@ -151,6 +159,7 @@ func TestConfirmedSendKept(t *testing.T) {
 	}
 	shown := *dialog.authoredTxData
 	dialog.passwordEditor.Editor.SetText("pass")
+	dialog.txLabel = "rent"
 	var sent map[string]int64
 	w.fee = 2000
 	w.added = func() {
@@ -166,6 +175,9 @@ func TestConfirmedSendKept(t *testing.T) {
 	frame(pg)
 	if want := map[string]int64{"address 0": 1e8, "address 1": 2e8}; !maps.Equal(sent, want) {
 		t.Errorf("sent %v, want %v", sent, want)
+	}
+	if w.pass != "pass" || w.label != "rent" {
+		t.Errorf("sent with passphrase %q and label %q", w.pass, w.label)
 	}
 	if !reflect.DeepEqual(*dialog.authoredTxData, shown) {
 		t.Errorf("the open dialog went from %+v to %+v", shown, *dialog.authoredTxData)
@@ -196,8 +208,36 @@ func TestNoConfirmWithoutRecipient(t *testing.T) {
 	if dialog := next(pg); dialog != nil {
 		t.Errorf("the dialog opens on a draft of %v", w.draft)
 	}
-	if pg.recipients[1].amount.amountErrorText == "" {
-		t.Error("the page does not say why")
+	if pg.recipients[1].amount.amountErrorText != values.String(values.StrInvalidAddress) {
+		t.Errorf("the page says %q", pg.recipients[1].amount.amountErrorText)
+	}
+	if pg.totalCost != " - VAR" {
+		t.Errorf("the page shows a total of %q", pg.totalCost)
+	}
+}
+
+// TestNoConfirmOfLastDraft: a form the page cannot build a transaction from
+// opens no dialog, though the wallet still has the last draft.
+func TestNoConfirmOfLastDraft(t *testing.T) {
+	for name, spoil := range map[string]func(pg *Page, w *draftWallet){
+		"no draft":  func(_ *Page, w *draftWallet) { w.refuses = errors.New("refused") },
+		"no amount": func(pg *Page, _ *draftWallet) { pg.recipients[0].amount.amountEditor.Editor.SetText("") },
+		"no source": func(pg *Page, _ *draftWallet) { pg.accountDropdown.ResetAccount() },
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := &draftWallet{fee: 1000}
+			pg := draftPage(t, w, "1")
+			frame(pg)
+			spoil(pg, w)
+			pg.nextButton.Click()
+			frame(pg)
+			if pg.confirmTxModal != nil {
+				t.Errorf("the dialog opens on a draft of %v", w.draft)
+			}
+			if pg.totalCost != " - VAR" {
+				t.Errorf("the page shows a total of %q", pg.totalCost)
+			}
+		})
 	}
 }
 
