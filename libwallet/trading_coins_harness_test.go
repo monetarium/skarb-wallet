@@ -24,14 +24,20 @@ import (
 // refusal for that coin's balance. A send with no startup passphrase, or a
 // wrong one, is refused.
 func TestCoinPageSend(t *testing.T) {
-	// received is what alpha's wallet got at addr, in atoms.
-	received := func(t *testing.T, chain, addr string) uint64 {
+	// received waits for a send to addr to reach alpha's node, which gets it
+	// some time after the broadcast, and mines it: what alpha got, in atoms.
+	received := func(t *testing.T, chain, addr string) (atoms uint64) {
 		t.Helper()
-		got, err := strconv.ParseFloat(strings.TrimSpace(nativeCtl(t, chain, "alpha", "getreceivedbyaddress", addr)), 64)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return uint64(math.Round(got * 1e8))
+		waitFor(t, chain+" send in alpha's mempool", time.Minute, func() bool {
+			got, err := strconv.ParseFloat(nativeCtl(t, chain, "alpha", "getreceivedbyaddress", addr, "0"), 64)
+			if err != nil {
+				t.Fatal(err)
+			}
+			atoms = uint64(math.Round(got * 1e8))
+			return atoms > 0
+		})
+		nativeCtl(t, chain, "mine-alpha", "1")
+		return atoms
 	}
 	h := newTradingHarness(t)
 	h.ltcSynced(t)
@@ -87,7 +93,7 @@ func TestCoinPageSend(t *testing.T) {
 		// The fee on top: the recipient gets the amount asked for.
 		const small uint64 = 1e6
 		smallDest := strings.TrimSpace(nativeCtl(t, chain, "alpha", "getnewaddress"))
-		_, smallRate, err := h.mgr.TradingCoinSendFee(coin, smallDest, small, false)
+		smallFee, smallRate, err := h.mgr.TradingCoinSendFee(coin, smallDest, small, false)
 		if err != nil {
 			t.Fatalf("%s: fee of %d: %v", coin, small, err)
 		}
@@ -95,7 +101,6 @@ func TestCoinPageSend(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: send of %d: %v", coin, small, err)
 		}
-		nativeCtl(t, chain, "mine-alpha", "1")
 		if got := received(t, chain, smallDest); got != small {
 			t.Errorf("%s: send of %d, the fee not from it: the recipient got %d", coin, small, got)
 		}
@@ -103,6 +108,10 @@ func TestCoinPageSend(t *testing.T) {
 			w, err = h.mgr.TradingCoinWallet(coin)
 			return err == nil && w.Total() < deposit+second-small && w.Available == w.Total() && w.Synced
 		})
+		// The fee is an estimate of the size; the signed one is a little off.
+		if paid := deposit + second - small - w.Total(); paid < smallFee*9/10 || paid > smallFee*11/10 {
+			t.Errorf("%s: send of %d paid a fee of %d, shown as %d", coin, small, paid, smallFee)
+		}
 
 		dest := strings.TrimSpace(nativeCtl(t, chain, "alpha", "getnewaddress"))
 		if _, _, err := h.mgr.TradingCoinSendFee(coin, dest, w.Available, false); !errors.Is(err, ErrTradingInsufficientFunds) {
@@ -144,7 +153,6 @@ func TestCoinPageSend(t *testing.T) {
 		if err != nil || txid == "" {
 			t.Fatalf("%s: send of all of it: %q, %v", coin, txid, err)
 		}
-		nativeCtl(t, chain, "mine-alpha", "1")
 		if got, want := received(t, chain, dest), all-3*fee; got != want {
 			t.Errorf("%s: send of %d at 3 times the rate of a fee of %d: the recipient got %d, want %d", coin, all, fee, got, want)
 		}
