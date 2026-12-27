@@ -23,10 +23,14 @@ const sendPass = "spending pass"
 type publishBackend struct {
 	w.OfflineNetworkBackend
 	published []*wire.MsgTx
+	then      func() // runs after a publish, if set
 }
 
 func (b *publishBackend) PublishTransactions(_ context.Context, txs ...*wire.MsgTx) error {
 	b.published = append(b.published, txs...)
+	if b.then != nil {
+		b.then()
+	}
 	return nil
 }
 
@@ -356,6 +360,24 @@ func TestSendRefusesLockedCoin(t *testing.T) {
 	asset.Internal().DCR.UnlockOutpoint(&coin.Hash, coin.Index)
 	if _, err := send(); err != nil {
 		t.Errorf("send once the coin is free: %v", err)
+	}
+}
+
+// TestSendWithLabelNotSaved: a send that is out is reported as sent if its
+// label cannot be saved: told that it failed, the user would pay again.
+func TestSendWithLabelNotSaved(t *testing.T) {
+	c := draftCases[0]
+	asset, n := newSendAsset(t)
+	addrs, _ := payees(t, asset, 2)
+	c.author(t, asset, coins(t, asset, c.ct, c.in), addrs, 4)
+	send, err := asset.PrepareBroadcast()
+	if err != nil {
+		t.Fatal(err)
+	}
+	n.then = func() { asset.GetWalletDataDb().Close() }
+	hash, err := send(sendPass, "rent")
+	if err != nil || len(n.published) != 1 || hash != n.published[0].TxHash().String() {
+		t.Errorf("sent %d, reported %q, %v", len(n.published), hash, err)
 	}
 }
 

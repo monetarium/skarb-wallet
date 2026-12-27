@@ -782,7 +782,10 @@ func (asset *Asset) broadcast(draft *TxAuthor, privatePassphrase, transactionLab
 	// inserts a complete record, then updateTxLabel with an empty label
 	// silently clobbers it back out a few microseconds later.
 	if transactionLabel != "" {
-		return txHash.String(), asset.updateTxLabel(txHash, transactionLabel)
+		// The send is out: reported as failed, it would be paid again.
+		if err := asset.updateTxLabel(txHash, transactionLabel); err != nil {
+			log.Errorf("Broadcast: label not saved for %s: %v", txHash, err)
+		}
 	}
 	return txHash.String(), nil
 }
