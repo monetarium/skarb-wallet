@@ -3,6 +3,7 @@ package send
 import (
 	"errors"
 	"maps"
+	"math/big"
 	"reflect"
 	"testing"
 	"time"
@@ -82,7 +83,11 @@ func (w *draftWallet) AddSendDestination(_ int, address string, atoms int64, _ b
 }
 func (w *draftWallet) RemoveSendDestination(int) { delete(w.draft, "address 1") }
 func (w *draftWallet) EstimateFeeAndSize() (*sharedW.TxFeeAndSize, error) {
-	return &sharedW.TxFeeAndSize{Fee: &sharedW.Amount{UnitValue: w.fee}}, nil
+	spent := w.fee
+	for _, atoms := range w.draft {
+		spent += atoms
+	}
+	return &sharedW.TxFeeAndSize{Fee: &sharedW.Amount{UnitValue: w.fee}, Spent: big.NewInt(spent)}, nil
 }
 func (w *draftWallet) PrepareBroadcast() (func(string, string) (string, error), error) {
 	draft := maps.Clone(w.draft)

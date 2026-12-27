@@ -8,6 +8,7 @@ import (
 	"math/big"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -157,9 +158,14 @@ func TestDialogIsSent(t *testing.T) {
 		ct    cointype.CoinType
 		coins []string // the wallet's, in atoms
 		rate  string   // ten times the network's
+		top   string   // the highest the wallet takes
+		// amounts of the first coin that leave too little for a change output:
+		// the fee added, and the fee taken from the amount
+		dust, dustSubtract string
 	}{
-		{0, []string{"10000000000", "3000000000", "2000000000"}, "100000"},
-		{1, []string{"100000000000000000000", "30000000000000000000", "20000000000000000001"}, "40000000000000000000"},
+		{0, []string{"1000000000000", "300000000000", "200000000000"}, "100000", "10000000", "9999.99992", "9999.99995"},
+		{1, []string{"10000000000000000000000", "3000000000000000000000", "2000000000000000000001"}, "40000000000000000000", "4000000000000000000000",
+			"9998.87199999999999999", "9999.999999999999999971"},
 	} {
 		w, n, mine := newChainWallet(t)
 		mine(payment(t, w, coin.ct, coin.coins...))
@@ -167,7 +173,7 @@ func TestDialogIsSent(t *testing.T) {
 		for _, c := range []struct {
 			name        string
 			amounts     []string // in coins
-			rate        bool     // a fee rate of the user's
+			rate        string   // a fee rate of the user's
 			subtractFee bool
 			picked      int // coins picked by hand, 0 for none
 			typedMax    bool
@@ -175,18 +181,24 @@ func TestDialogIsSent(t *testing.T) {
 		}{
 			{name: "one", amounts: []string{"1.5"}},
 			{name: "three", amounts: []string{"1.5", "2.00000001", "3"}},
-			{name: "fee rate", amounts: []string{"1.5", "2"}, rate: true},
+			{name: "fee rate", amounts: []string{"1.5", "2"}, rate: coin.rate},
 			{name: "fee from the amount", amounts: []string{"12"}, subtractFee: true},
 			{name: "picked", amounts: []string{"1.5", "0.5"}, picked: 2},
 			{name: "Max", amounts: []string{max}},
-			{name: "Max, fee rate", amounts: []string{max}, rate: true},
+			{name: "Max, fee rate", amounts: []string{max}, rate: coin.rate},
 			{name: "Max, fee from the amount", amounts: []string{max}, subtractFee: true},
 			{name: "Max, picked", amounts: []string{max}, picked: 2},
 			{name: "Max typed", amounts: []string{max}, typedMax: true},
 			{name: "Max besides", amounts: []string{"1.5", max, "2"}},
-			{name: "Max besides, fee rate", amounts: []string{max, "1.5"}, rate: true},
+			{name: "Max besides, fee rate", amounts: []string{max, "1.5"}, rate: coin.rate},
 			{name: "Max besides, picked", amounts: []string{"1.5", max}, picked: 2},
-			{name: "unconfirmed", amounts: []string{"160"}, unconfirmed: true},
+			{name: "highest rate", amounts: []string{"1.5", "2"}, rate: coin.top},
+			{name: "highest rate, fee from the amount", amounts: []string{"9999.95"}, rate: coin.top, subtractFee: true, picked: 1},
+			{name: "highest rate, Max", amounts: []string{max}, rate: coin.top},
+			{name: "highest rate, Max besides", amounts: []string{"1.5", max}, rate: coin.top},
+			{name: "dust left", amounts: []string{coin.dust}, picked: 1},
+			{name: "dust left, fee from the amount", amounts: []string{coin.dustSubtract}, subtractFee: true, picked: 1},
+			{name: "unconfirmed", amounts: []string{"16000"}, unconfirmed: true},
 			{name: "Max, unconfirmed", amounts: []string{max}, unconfirmed: true},
 			{name: "Max besides, unconfirmed", amounts: []string{"1.5", max}, unconfirmed: true},
 		} {
@@ -204,8 +216,8 @@ func TestDialogIsSent(t *testing.T) {
 				pg := newPage(t, w)
 				pg.coinTypeDropdown.Setup(w, coin.ct)
 				pg.applyCoinType(coin.ct)
-				if c.rate {
-					pg.feeRateOverride = cointype.NewSKAAmount(atoms(coin.rate))
+				if c.rate != "" {
+					pg.feeRateOverride = cointype.NewSKAAmount(atoms(c.rate))
 				}
 				pg.subtractFeeFromRecipient = c.subtractFee
 				if c.picked > 0 {
@@ -267,6 +279,9 @@ func TestDialogIsSent(t *testing.T) {
 					t.Fatalf("nothing sent: %v", err)
 				}
 
+				if strings.HasPrefix(c.name, "dust") && len(n.last.TxOut) != 1 {
+					t.Fatalf("%d outputs, want no change", len(n.last.TxOut))
+				}
 				spent, fee, paid := new(big.Int), new(big.Int), map[string]string{}
 				for _, in := range n.last.TxIn {
 					value := big.NewInt(in.ValueIn)
@@ -293,7 +308,11 @@ func TestDialogIsSent(t *testing.T) {
 				}
 				if c.subtractFee {
 					s := string(scriptOf(t, addrs[0]))
-					gets[s] = new(big.Int).Sub(atoms(gets[s]), fee).String()
+					want := new(big.Int).Sub(atoms(gets[s]), fee)
+					if len(n.last.TxOut) == 1 { // the change was dust, and is in the fee
+						want.Add(want, have).Sub(want, total)
+					}
+					gets[s] = want.String()
 				}
 				if !maps.Equal(paid, gets) {
 					t.Errorf("paid %v, want %v", slices.Collect(maps.Values(paid)), slices.Collect(maps.Values(gets)))

@@ -456,8 +456,7 @@ func (asset *Asset) EstimateFeeAndSize() (*sharedW.TxFeeAndSize, error) {
 		// only as a placeholder so display code that hasn't been
 		// upgraded to read UnitValueBig stays at "max representable"
 		// rather than wrapping or trying to format MaxVAR-sized atoms.
-		// UI display layer (FormatTxAmountBig + addSendDestination
-		// totalCostBig math) routes through the big-string.
+		// UI display layer (FormatTxAmountBig) routes through the big-string.
 		feeBigStr := skaFee.String()
 		if i64, convErr := skaFee.Int64(); convErr == nil {
 			feeToSendTx = dcrutil.Amount(i64)
@@ -492,6 +491,7 @@ func (asset *Asset) EstimateFeeAndSize() (*sharedW.TxFeeAndSize, error) {
 			EstimatedSignedSize: unsignedTx.EstimatedSignedSerializeSize,
 			Fee:                 feeAmount,
 			Change:              change,
+			Spent:               asset.TxAuthoredInfo.spent(),
 		}, nil
 	}
 	feeAmount := &sharedW.Amount{
@@ -512,6 +512,7 @@ func (asset *Asset) EstimateFeeAndSize() (*sharedW.TxFeeAndSize, error) {
 		EstimatedSignedSize: unsignedTx.EstimatedSignedSerializeSize,
 		Fee:                 feeAmount,
 		Change:              change,
+		Spent:               asset.TxAuthoredInfo.spent(),
 	}, nil
 }
 
@@ -565,6 +566,30 @@ func (asset *Asset) PrepareBroadcast() (func(privatePassphrase, transactionLabel
 	}, nil
 }
 
+// spent is what leaves the wallet with the built transaction, in atoms: the
+// inputs less the change that comes back. A Max recipient is paid by the
+// "change" output, so with one everything leaves.
+func (draft *TxAuthor) spent() *big.Int {
+	tx := draft.unsignedTx
+	atoms := big.NewInt(int64(tx.TotalInput))
+	if draft.coinType.IsSKA() {
+		atoms = tx.SKATotalInput.BigInt()
+	}
+	for _, d := range draft.destinations {
+		if d.SendMax {
+			return atoms
+		}
+	}
+	if tx.ChangeIndex < 0 {
+		return atoms
+	}
+	change := tx.Tx.TxOut[tx.ChangeIndex]
+	if draft.coinType.IsSKA() {
+		return atoms.Sub(atoms, change.SKAValue)
+	}
+	return atoms.Sub(atoms, big.NewInt(change.Value))
+}
+
 // broadcast signs and publishes draft's unsigned transaction.
 func (asset *Asset) broadcast(draft *TxAuthor, privatePassphrase, transactionLabel string) (string, error) {
 	if !asset.WalletOpened() {
@@ -595,15 +620,7 @@ func (asset *Asset) broadcast(draft *TxAuthor, privatePassphrase, transactionLab
 	if asset.tradingGuard != nil {
 		var atoms int64 // a VAR send's amount and fee together
 		if !draft.coinType.IsSKA() {
-			atoms = int64(unsignedTx.TotalInput)
-			sendMax := false
-			for _, d := range draft.destinations {
-				sendMax = sendMax || d.SendMax
-			}
-			// A Max send's recipient is its "change" output: all of it goes.
-			if unsignedTx.ChangeIndex >= 0 && !sendMax {
-				atoms -= unsignedTx.Tx.TxOut[unsignedTx.ChangeIndex].Value
-			}
+			atoms = draft.spent().Int64()
 		}
 		if err := asset.tradingGuard.CheckSend(srcAcct, draft.coinType, atoms); err != nil {
 			return "", err

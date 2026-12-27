@@ -176,10 +176,9 @@ type authoredTxData struct {
 	balanceAfterSendUSD string
 	sendAmount          string
 	sendAmountUSD       string
-	// Big.Int companions for SKA flows whose atom totals overflow int64.
-	// Populated by addSendDestination only when needed; empty string falls
-	// back to the int64 fields above for display. constructTx then chooses
-	// the right channel via dcr.FormatTxAmountBig.
+	// Big.Int companions for SKA flows whose atom totals overflow int64, from
+	// addSendDestination. balanceAfterSendBig is set only when needed; with an
+	// empty one dcr.FormatTxAmountBig shows the int64 value.
 	totalCostBig        string
 	balanceAfterSendBig string
 	totalSendAmountBig  string
@@ -805,9 +804,8 @@ func (pg *Page) constructTx() bool {
 	pg.feeRateSelector.EstSignedSize = fmt.Sprintf("%d Bytes", feeAndSize.EstimatedSignedSize)
 	pg.feeRateSelector.TxFee = pg.txFee
 	pg.feeRateSelector.SetFeerate(feeAndSize.FeeRate)
-	// Use big.Int strings when populated (SKA flows above int64); else
-	// fall back to the int64 channel. addSendDestination clears the big
-	// fields on the in-range path so this stays a pure dispatch.
+	// The big.Int strings are lossless; the balance's is empty when it fits
+	// int64, or is not known.
 	pg.totalCost = dcr.FormatTxAmountBig(pg.totalCostBig, totalCost.ToInt(), displayCoinType)
 	pg.balanceAfterSend = dcr.FormatTxAmountBig(pg.balanceAfterSendBig, balanceAfterSend.ToInt(), displayCoinType)
 	pg.sendAmount = dcr.FormatTxAmountBig(pg.totalSendAmountBig, totalAmount, displayCoinType)
@@ -845,8 +843,6 @@ func (pg *Page) constructTx() bool {
 }
 
 func (pg *Page) addSendDestination() (sharedW.AssetAmount, sharedW.AssetAmount, int64, error) {
-	var totalCost int64
-
 	sourceAccount := pg.accountDropdown.SelectedAccount()
 	selectedUTXOs := pg.manualSelectionFor(sourceAccount)
 
@@ -889,7 +885,6 @@ func (pg *Page) addSendDestination() (sharedW.AssetAmount, sharedW.AssetAmount, 
 	// the user). The recipient destinations are added first (loop below),
 	// and EstimateFeeAndSize moves to the end so it operates on a real
 	// outputs slice.
-	var feeAtom int64
 	spendableAmount := sourceAccount.Balance.Spendable.ToInt()
 	// spendableBig holds the lossless big.Int spendable (atoms) for the
 	// active coin. Used to compute balanceAfterSend without int64
@@ -943,13 +938,10 @@ func (pg *Page) addSendDestination() (sharedW.AssetAmount, sharedW.AssetAmount, 
 	var totalSendAmount int64
 	// Big.Int accumulators populated alongside the int64 ones; we use the
 	// big channel when totals overflow int64 (SKA balances > 9.22 SKA).
-	totalCostBig := new(big.Int)
 	totalSendAmountBig := new(big.Int)
 
 	// First pass: add destinations so EstimateFeeAndSize below builds the
-	// real tx, not an empty one. Fee defaults to 0 inside this pass
-	// because we don't know the actual fee yet; it gets added to the
-	// totals after the post-loop EstimateFeeAndSize call.
+	// real tx, not an empty one. The fee and the total come from that tx.
 	var refused error
 	for _, recipient := range pg.recipients {
 		destinationAddress := recipient.destinationAddress()
@@ -988,10 +980,7 @@ func (pg *Page) addSendDestination() (sharedW.AssetAmount, sharedW.AssetAmount, 
 			amountBig = big.NewInt(amountAtom)
 		}
 		totalSendAmountBig.Add(totalSendAmountBig, amountBig)
-		totalCostBig.Add(totalCostBig, amountBig)
-
 		totalSendAmount += amountAtom
-		totalCost += amountAtom
 	}
 
 	if refused != nil {
@@ -1074,40 +1063,13 @@ func (pg *Page) addSendDestination() (sharedW.AssetAmount, sharedW.AssetAmount, 
 		pg.setRecipientsAmountErr(feeErr)
 		return nil, nil, 0, feeErr
 	}
-	feeAtom = feeAndSize.Fee.UnitValue
-	// Prefer the lossless big-string when EstimateFeeAndSize populated it
-	// (SKA fees can exceed int64 once custom-fee rates approach the
-	// 1000× cap — see txauthor.go comment). big.NewInt(feeAtom) on the
-	// clamped int64 value would wrap the totalCostBig math back into
-	// "fee == MaxInt64 atoms ≈ 9.22 SKA1" no matter what the real rate
-	// computed, exactly the symptom from bug #1 of this batch where
-	// 33 SKA1/KB displayed ~0.002 SKA1 fee.
-	var feeBig *big.Int
-	if s := feeAndSize.Fee.UnitValueBig; s != "" {
-		if parsed, ok := new(big.Int).SetString(s, 10); ok {
-			feeBig = parsed
-		}
-	}
-	if feeBig == nil {
-		feeBig = big.NewInt(feeAtom)
-	}
-	// When the fee is subtracted from the recipient (the advanced-options
-	// toggle), the sender spends EXACTLY the entered amount — the fee comes
-	// out of the recipient's output, so it must NOT be added to
-	// "Загальна сума" or reduce "Баланс після відправлення" beyond the
-	// amount itself. This applies to SendMax too: a Max sweep with the
-	// checkbox on shows the FULL spendable in the amount field (the receiver
-	// gets spendable − fee, which is what the sweep's changeSource authoring
-	// already delivers), so the fee must not be folded into the totals a
-	// second time.
-	sffaApplies := pg.subtractFeeFromRecipient
-	if !sffaApplies {
-		// EstimateFeeAndSize returns ONE fee for the whole serialized tx, not a
-		// per-output fee. Add it exactly once — the old `feeAtom * len(recipients)`
-		// over-charged a multi-recipient send (e.g. 3× the real fee in "Загальна
-		// сума") and could falsely trip the insufficient-funds path.
-		totalCost += feeAtom
-		totalCostBig.Add(totalCostBig, feeBig)
+	// The total is what the built transaction takes from the wallet. The
+	// amounts and the fee do not always add up to it: with the fee taken from
+	// the amount, change too small for an output goes to the miners too.
+	totalCostBig := feeAndSize.Spent
+	totalCost := int64(math.MaxInt64) // a placeholder if it does not fit; totalCostBig is shown
+	if totalCostBig.IsInt64() {
+		totalCost = totalCostBig.Int64()
 	}
 
 	// SendMax pass — runs AFTER fee estimate, whose transaction says what Max
@@ -1127,9 +1089,9 @@ func (pg *Page) addSendDestination() (sharedW.AssetAmount, sharedW.AssetAmount, 
 		// the balance can leave out coins the wallet takes, such as unconfirmed
 		// SKA. With "subtract fee from recipient" on, the fill is the amount
 		// before the fee.
-		maxBig := sweptAtoms(feeAndSize)
+		maxBig := atomsOf(feeAndSize.Change)
 		if pg.subtractFeeFromRecipient {
-			maxBig.Add(maxBig, feeBig)
+			maxBig.Add(maxBig, atomsOf(feeAndSize.Fee))
 		}
 		if maxBig.Sign() <= 0 {
 			recipient.amountValidationError(values.String(values.StrInsufficientFund))
@@ -1147,27 +1109,21 @@ func (pg *Page) addSendDestination() (sharedW.AssetAmount, sharedW.AssetAmount, 
 		// bug: VAR Max worked (VAR ≤ 2.1e15 atoms always fits int64) but
 		// SKA Max errored instead of filling spendable-minus-fee.
 		recipient.setAmountBig(maxBig)
-		// maxBig IS the amount this SendMax recipient
-		// sends. The first pass above added 0 for it (validAmountBig returns
-		// 0 while SendMax is set), and the fee-add block already folded the
-		// fee into the totals — so without folding maxBig in here, totalCost
-		// would equal just the fee and "Баланс після відправлення" would
-		// render the full untouched balance instead of 0.
+		// The first pass above added 0 for this recipient.
 		totalSendAmountBig.Add(totalSendAmountBig, maxBig)
-		totalCostBig.Add(totalCostBig, maxBig)
 		if maxBig.IsInt64() {
 			totalSendAmount += maxBig.Int64()
-			totalCost += maxBig.Int64()
 		}
 		// Every coin goes, so nothing is left.
 		spendableBig = new(big.Int).Set(totalCostBig)
 		spendableAmount = totalCost
 	}
-	// Compute balance-after-send and totals in big.Int when the SKA
-	// balance OR the cumulative cost has overflowed int64. The int64
-	// channel stays populated for VAR and in-range SKA paths so the
-	// returned AssetAmount value is meaningful when small; the
-	// big.Int companions feed the lossless display formatters.
+	pg.totalCostBig = totalCostBig.String()
+	pg.totalSendAmountBig = totalSendAmountBig.String()
+	// Compute balance-after-send in big.Int when the SKA balance OR the
+	// cumulative cost has overflowed int64. The int64 channel stays
+	// populated for VAR and in-range SKA paths so the returned AssetAmount
+	// value is meaningful when small.
 	var balanceAfterSend sharedW.AssetAmount
 	useBig := (spendableBig != nil && !spendableBig.IsInt64()) || !totalCostBig.IsInt64()
 	if useBig && spendableBig != nil {
@@ -1176,8 +1132,6 @@ func (pg *Page) addSendDestination() (sharedW.AssetAmount, sharedW.AssetAmount, 
 		// the display string; the int64 wrapper here is just a
 		// placeholder for the legacy AssetAmount return shape.
 		pg.balanceAfterSendBig = remainBig.String()
-		pg.totalCostBig = totalCostBig.String()
-		pg.totalSendAmountBig = totalSendAmountBig.String()
 		clamp := remainBig
 		if !clamp.IsInt64() {
 			clamp = big.NewInt(int64(^uint64(0) >> 1)) // MaxInt64 sentinel
@@ -1185,24 +1139,22 @@ func (pg *Page) addSendDestination() (sharedW.AssetAmount, sharedW.AssetAmount, 
 		balanceAfterSend = wal.ToAmount(clamp.Int64())
 	} else {
 		pg.balanceAfterSendBig = ""
-		pg.totalCostBig = ""
-		pg.totalSendAmountBig = ""
 		balanceAfterSend = wal.ToAmount(spendableAmount - totalCost)
 	}
 	return wal.ToAmount(totalCost), balanceAfterSend, totalSendAmount, nil
 
 }
 
-// sweptAtoms is what a Max recipient gets, whose output the wallet makes as the
-// transaction's change.
-func sweptAtoms(feeAndSize *sharedW.TxFeeAndSize) *big.Int {
-	if feeAndSize.Change == nil {
+// atomsOf reads an amount of the wallet's estimate, 0 for none. What a Max
+// recipient gets is the estimate's change, as the wallet makes that output.
+func atomsOf(a *sharedW.Amount) *big.Int {
+	if a == nil {
 		return new(big.Int)
 	}
-	if atoms, ok := new(big.Int).SetString(feeAndSize.Change.UnitValueBig, 10); ok {
+	if atoms, ok := new(big.Int).SetString(a.UnitValueBig, 10); ok {
 		return atoms
 	}
-	return big.NewInt(feeAndSize.Change.UnitValue)
+	return big.NewInt(a.UnitValue)
 }
 
 // typedMaxSweepEstimate detects the "typed the Max number by hand" send and
@@ -1255,7 +1207,7 @@ func (pg *Page) typedMaxSweepEstimate(typedBig *big.Int) *sharedW.TxFeeAndSize {
 		restoreFixed()
 		return nil
 	}
-	if sweptAtoms(feeAndSize).Cmp(typedBig) != 0 {
+	if atomsOf(feeAndSize.Change).Cmp(typedBig) != 0 {
 		restoreFixed()
 		return nil
 	}
