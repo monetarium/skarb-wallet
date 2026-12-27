@@ -800,8 +800,8 @@ func (asset *Asset) updateTxLabel(hash *chainhash.Hash, txLabel string) error {
 // unsignedTransaction builds (and caches) the transaction behind
 // EstimateFeeAndSize / the pre-send "Загальна сума" display, which is also the
 // one PrepareBroadcast sends. It is constructed WITH subtract-fee-from-amount:
-// under SFFA the inputs only have
-// to cover the amount itself (the fee comes out of the recipient's output).
+// under SFFA the inputs only have to cover the amount itself (the fee comes out
+// of the recipient's output).
 // The previous SFFA-free estimate required amount+fee of inputs even in SFFA
 // mode, so manually typing the FULL spendable balance — the exact send that
 // SFFA exists for, and that the Max button performs — failed the estimate with
@@ -1000,7 +1000,7 @@ func (asset *Asset) constructTransaction() (*txauthor.AuthoredTx, error) {
 		// Normal SKA send: deterministic source kills the random-selection
 		// fee cliff (see makeSKAInputSource). The coin type scopes selection
 		// to UTXOs of this exact SKA coin only. manualSelection forces every
-		// preset UTXO to be spent.
+		// preset UTXO to be spent, Max every one there is.
 		inputsSourceFunc = asset.makeSKAInputSource(unspents, txCoinType, manualSelection || sendMax)
 		// Override takes precedence over the wallet's chainparams
 		// default. Zero leaves it for upstream to fill in from
@@ -1011,7 +1011,8 @@ func (asset *Asset) constructTransaction() (*txauthor.AuthoredTx, error) {
 			relayFee = cointype.Zero()
 		}
 	} else {
-		// manualSelection forces every hand-picked UTXO to be spent.
+		// manualSelection forces every hand-picked UTXO to be spent, Max
+		// every one there is.
 		inputsSourceFunc = asset.makeInputSource(manualSelection || sendMax, unspents)
 		// VAR override path: lift the user-specified rate (in VAR atoms)
 		// back into SKAAmount-shape for the unified upstream API.
@@ -1042,7 +1043,7 @@ func (asset *Asset) constructTransaction() (*txauthor.AuthoredTx, error) {
 // output with non-zero output values. The input source aims to create the leanest
 // transaction possible. It plans not to spend all the utxos available when servicing
 // the current transaction spending amount if possible. useAllInputs forces every
-// supplied UTXO to be spent (no sub-selection) — true for a SendMax sweep AND for a
+// supplied UTXO to be spent (no sub-selection) — true for a SendMax AND for a
 // manual coin selection, where the user demands that exactly the chosen UTXOs be used.
 func (asset *Asset) makeInputSource(useAllInputs bool, utxos []*sharedW.UnspentOutput) txauthor.InputSource {
 	var (

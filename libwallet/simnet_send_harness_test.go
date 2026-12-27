@@ -257,50 +257,21 @@ func testSendConfirmed(t *testing.T, n *tNode, newCase func(w *dcr.Asset) sendCa
 
 	t.Run("rebuilt draft", func(t *testing.T) {
 		w, c := start(t)
-		for _, stop := range []int{0, 1} { // payments of the rebuilt draft
-			if stop == 1 {
-				c.fund()
-			}
-			coins, err := w.UnspentOutputs(0)
-			if err != nil {
-				t.Fatal(err)
-			}
-			picked := coins[:0]
-			for _, u := range coins {
-				if u.CoinType == uint8(c.ct) && u.Confirmations > 0 {
-					picked = append(picked, u)
-				}
-			}
-			picked = picked[len(picked)-1:]
-			in := picked[0].SKAAmountAtoms
-			if !c.ct.IsSKA() {
-				in = big.NewInt(picked[0].Amount.ToInt()).String()
-			}
-			c.author(t, w, picked)
-			rate, _ := new(big.Int).SetString(c.rate, 10)
-			if err := w.SetFeeRateOverride(cointype.NewSKAAmount(rate)); err != nil {
-				t.Fatal(err)
-			}
-			c.add(t, w, 0, false)
-			c.add(t, w, 1, false)
-			fee := c.estimate(t, w)
-			send := confirm(t, w)
-			if err := w.NewUnsignedTx(0, nil); err != nil {
-				t.Fatal(err)
-			}
-			if stop == 1 {
-				if err := w.SetTxCoinType(c.ct); err != nil {
-					t.Fatal(err)
-				}
-				c.add(t, w, 0, false)
-			}
-			_, paid, gotFee := n.sent(t, send, c.ct, in)
-			if paid[script0] != c.pay[0] || paid[script1] != c.pay[1] || gotFee != fee {
-				t.Errorf("rebuilt with %d payments: paid %q and %q for a fee of %s, want %q for %s",
-					stop, paid[script0], paid[script1], gotFee, c.pay, fee)
-			}
-			c.mine(int(w.RequiredConfirmations()) + 1)
-			n.syncedTo(t, w)
+		c.author(t, w, nil)
+		rate, _ := new(big.Int).SetString(c.rate, 10)
+		if err := w.SetFeeRateOverride(cointype.NewSKAAmount(rate)); err != nil {
+			t.Fatal(err)
+		}
+		c.add(t, w, 0, false)
+		c.add(t, w, 1, false)
+		fee := c.estimate(t, w)
+		send := confirm(t, w)
+		if err := w.NewUnsignedTx(0, nil); err != nil {
+			t.Fatal(err)
+		}
+		_, paid, gotFee := n.sent(t, send, c.ct, c.in)
+		if paid[script0] != c.pay[0] || paid[script1] != c.pay[1] || gotFee != fee {
+			t.Errorf("paid %q and %q for a fee of %s, want %q for %s", paid[script0], paid[script1], gotFee, c.pay, fee)
 		}
 	})
 

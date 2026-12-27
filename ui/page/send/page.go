@@ -3,6 +3,7 @@ package send
 import (
 	"errors"
 	"fmt"
+	"math"
 	"math/big"
 	"strings"
 	"sync/atomic"
@@ -88,7 +89,7 @@ type Page struct {
 	currentIDRecipient int
 
 	// pendingBroadcastReset flips to 1 from the broadcast goroutine the
-	// instant Broadcast() returns success. The next HandleUserInteractions
+	// instant the send returns success. The next HandleUserInteractions
 	// frame (woken via ParentWindow().Invalidate()) drains the flag and
 	// runs resetRecipientsFields + clearEstimates + autoDefaultCoinType-
 	// FromBalance on the UI thread, so the editors / display strings get
@@ -342,14 +343,12 @@ func (pg *Page) autoDefaultCoinTypeFromBalance() {
 	}
 
 	hasSpendable := func(ct cointype.CoinType) bool {
+		if ct.IsSKA() {
+			spendable, err := skaSpendable(dcrAsset, sourceAccount.Number, ct)
+			return err == nil && spendable.Sign() > 0
+		}
 		bal, err := dcrAsset.GetCoinBalance(sourceAccount.Number, ct)
-		if err != nil {
-			return false
-		}
-		if ct.IsVAR() {
-			return bal.Spendable > 0
-		}
-		return bal.SKASpendable.Sign() > 0
+		return err == nil && bal.Spendable > 0
 	}
 
 	if hasSpendable(pg.coinTypeDropdown.Selected()) {
@@ -374,6 +373,18 @@ func (pg *Page) autoDefaultCoinTypeFromBalance() {
 			return
 		}
 	}
+}
+
+// skaSpendable is what a send from account can spend of the SKA coin ct, in
+// atoms. The wallet's own spendable leaves out coins that are not confirmed,
+// also with "spend unconfirmed" on, when it spends them; with it off it reports
+// none. VAR's spendable has them in it.
+func skaSpendable(w *dcr.Asset, account int32, ct cointype.CoinType) (*big.Int, error) {
+	bal, err := w.GetCoinBalance(account, ct)
+	if err != nil {
+		return nil, err
+	}
+	return bal.SKASpendable.Add(bal.SKAUnconfirmed).BigInt(), nil
 }
 
 func (pg *Page) addRecipient() {
@@ -692,6 +703,7 @@ func (pg *Page) constructTx() bool {
 	}
 	sourceAccount := pg.accountDropdown.SelectedAccount()
 	if sourceAccount == nil {
+		pg.clearEstimates()
 		return false
 	}
 	selectedUTXOs := pg.manualSelectionFor(sourceAccount)
@@ -892,27 +904,13 @@ func (pg *Page) addSendDestination() (sharedW.AssetAmount, sharedW.AssetAmount, 
 		dcrAsset, ok := pg.selectedWallet.(*dcr.Asset)
 		if !ok {
 			spendableUnknown = true
-		} else if bal, err := dcrAsset.GetCoinBalance(sourceAccount.Number, pg.coinTypeDropdown.Selected()); err == nil {
-			// SKAAmount is a value type; BigInt() returns the
-			// underlying *big.Int (never nil for a real balance).
-			// Fall back to the int64-clamped Spendable if the
-			// SKA accessor somehow yields a nil internal — shouldn't
-			// happen for active balances but defensive.
-			spendableBig = bal.SKASpendable.BigInt()
-			if spendableBig == nil {
-				spendableBig = big.NewInt(int64(bal.Spendable))
-			}
-			// Mirror the big-int spendable into the int64 channel so
-			// VAR-style arithmetic below behaves sanely for SKA
-			// balances that fit. For balances that overflow int64
-			// we clamp here, but the SendMax path below detects this
-			// and refuses to silently truncate the request — the
-			// authoring path is still int64-capped in phase 1
-			// (see MakeCoinTypeTxOutput).
+		} else if spendable, err := skaSpendable(dcrAsset, sourceAccount.Number, pg.coinTypeDropdown.Selected()); err == nil {
+			spendableBig = spendable
+			// The int64 channel, for the VAR-style arithmetic below, is
+			// clamped for a balance that does not fit.
+			spendableAmount = math.MaxInt64
 			if spendableBig.IsInt64() {
 				spendableAmount = spendableBig.Int64()
-			} else {
-				spendableAmount = int64(bal.Spendable) // already clamped to MaxInt64 upstream
 			}
 		} else {
 			spendableUnknown = true
@@ -962,11 +960,13 @@ func (pg *Page) addSendDestination() (sharedW.AssetAmount, sharedW.AssetAmount, 
 			err = pg.selectedWallet.AddSendDestination(recipient.id, destinationAddress, amountAtom, SendMax)
 		}
 		if err != nil {
-			// An account of the user's has no address field to show it on.
-			if strings.Contains(err.Error(), "amount") || !recipient.isSendToAddress() {
+			switch {
+			case strings.Contains(err.Error(), "amount"):
 				recipient.amountValidationError(err.Error())
-			} else {
+			case recipient.isSendToAddress():
 				recipient.addressValidationError(err.Error())
+			default: // an account of the user's has no address field to show it on
+				recipient.amountValidationError(values.String(values.StrInvalidAddress))
 			}
 			refused = err // the other recipients may have errors to show too
 			continue
@@ -1035,7 +1035,7 @@ func (pg *Page) addSendDestination() (sharedW.AssetAmount, sharedW.AssetAmount, 
 		// than Max's sweep).
 		//
 		// One case is fully recoverable rather than an error: the user typed
-		// EXACTLY the number the Max button fills in (spendable − sweep fee)
+		// EXACTLY the number the Max button fills in
 		// with sender-pays-fee. A change-bearing tx can't fund that, but the
 		// equivalent sweep can — and it delivers exactly the typed amount to
 		// the recipient. typedMaxSweepEstimate re-points the wallet's
@@ -1048,7 +1048,7 @@ func (pg *Page) addSendDestination() (sharedW.AssetAmount, sharedW.AssetAmount, 
 		// digits were instantly restored — "the amount field won't let me
 		// delete digits" owner report, 2026-07-22.)
 		if !spendableUnknown {
-			if sweepEst := pg.typedMaxSweepEstimate(availableBig, totalSendAmountBig); sweepEst != nil {
+			if sweepEst := pg.typedMaxSweepEstimate(totalSendAmountBig); sweepEst != nil {
 				feeAndSize, feeErr = sweepEst, nil
 			}
 		}
@@ -1105,60 +1105,27 @@ func (pg *Page) addSendDestination() (sharedW.AssetAmount, sharedW.AssetAmount, 
 		totalCostBig.Add(totalCostBig, feeBig)
 	}
 
-	// SendMax pass — runs AFTER fee estimate so we can subtract a real
-	// fee from the spendable. Two correctness traps it has to thread:
+	// SendMax pass — runs AFTER fee estimate, whose transaction says what Max
+	// comes to. Two correctness traps it has to thread:
 	//
-	//  1. Float round-trip. Editor text is the broadcast source of truth
-	//     (validAmountBig re-parses it via the lossless decimal parser).
-	//     A SKA send that goes via int64 → float64 / 1e18 → "%.18f" drops
-	//     the last ~3 decimal digits at any magnitude (float64 mantissa
-	//     is 53 bits) — a 5 SKA Max click broadcasts 4.999…567 atoms,
-	//     leaving dust. Compute max in big.Int and write the editor with
-	//     ToDecimalString so the user's "send everything" actually sends
-	//     everything.
+	//  1. Float round-trip. An SKA amount through float64 drops its last ~3
+	//     decimal digits, and the field would not show what is sent. Keep it
+	//     in big.Int and write the editor with ToDecimalString.
 	//
-	//  2. Underflow when fee > spendable (dust account, paid-down balance).
-	//     The legacy `spendableAmount - feeAtom` int64 subtraction returned
-	//     a negative number that fed into setAmount and silently became a
-	//     bogus editor value. Detect insufficient funds explicitly and
-	//     surface the localized error to the recipient instead of
-	//     proceeding into clearEstimates limbo.
-	//
-	// Phase-1 caveat: AddSendDestinationBig pipes the big amount through
-	// AddSendDestination's int64 channel internally, so a single output
-	// > MaxInt64 atoms (~9.22 SKA) still can't be authored. We refuse
-	// SendMax in that case rather than silently emitting a clamped tx.
+	//  2. A Max that leaves its recipient nothing: say so, and stop.
 	for _, recipient := range pg.recipients {
 		_, _, SendMax := recipient.validAmountBig()
 		if !SendMax {
 			continue
 		}
-		// Compute the Max fill losslessly in big.Int. With "subtract fee
-		// from recipient" on, the fill is the FULL spendable (the fee comes
-		// out of the swept amount — the sweep authoring already delivers
-		// spendable − fee to the receiver); otherwise it is spendable − fee.
-		// Fall through to the int64 path only when no big-int spendable was
-		// computed (defensive — addSendDestination always sets spendableBig).
-		var maxBig *big.Int
-		if spendableBig != nil {
-			if pg.subtractFeeFromRecipient {
-				maxBig = new(big.Int).Set(spendableBig)
-			} else {
-				maxBig = new(big.Int).Sub(spendableBig, feeBig)
-			}
-		} else if pg.subtractFeeFromRecipient {
-			maxBig = big.NewInt(spendableAmount)
-		} else {
-			maxBig = big.NewInt(spendableAmount - feeAtom)
+		// What the built transaction pays this recipient, not a sum of our own:
+		// the balance can leave out coins the wallet takes, such as unconfirmed
+		// SKA. With "subtract fee from recipient" on, the fill is the amount
+		// before the fee.
+		maxBig := sweptAtoms(feeAndSize)
+		if pg.subtractFeeFromRecipient {
+			maxBig.Add(maxBig, feeBig)
 		}
-		// A SendMax recipient sweeps only what is LEFT after the fee AND any
-		// fixed-amount recipients in the same tx. The first pass already
-		// accumulated those fixed amounts into totalSendAmountBig (the SendMax
-		// recipient itself contributed 0 there, and only one SendMax recipient
-		// is allowed), so subtracting it gives the true sweepable remainder.
-		// Without this, a Max+fixed tx overstated totalCost and rendered a
-		// negative "Баланс після відправлення".
-		maxBig.Sub(maxBig, totalSendAmountBig)
 		if maxBig.Sign() <= 0 {
 			recipient.amountValidationError(values.String(values.StrInsufficientFund))
 			pg.clearEstimates()
@@ -1175,21 +1142,21 @@ func (pg *Page) addSendDestination() (sharedW.AssetAmount, sharedW.AssetAmount, 
 		// bug: VAR Max worked (VAR ≤ 2.1e15 atoms always fits int64) but
 		// SKA Max errored instead of filling spendable-minus-fee.
 		recipient.setAmountBig(maxBig)
-		// maxBig (spendable − fee) IS the amount this SendMax recipient
+		// maxBig IS the amount this SendMax recipient
 		// sends. The first pass above added 0 for it (validAmountBig returns
 		// 0 while SendMax is set), and the fee-add block already folded the
 		// fee into the totals — so without folding maxBig in here, totalCost
 		// would equal just the fee and "Баланс після відправлення" would
-		// render the full untouched balance instead of ~0. After this:
-		// totalSendAmount == swept amount, totalCost == swept + fee ==
-		// spendable, hence balanceAfterSend == spendable − totalCost ≈ 0
-		// (a Max send sweeps everything; the change output is empty).
+		// render the full untouched balance instead of 0.
 		totalSendAmountBig.Add(totalSendAmountBig, maxBig)
 		totalCostBig.Add(totalCostBig, maxBig)
 		if maxBig.IsInt64() {
 			totalSendAmount += maxBig.Int64()
 			totalCost += maxBig.Int64()
 		}
+		// Every coin goes, so nothing is left.
+		spendableBig = new(big.Int).Set(totalCostBig)
+		spendableAmount = totalCost
 	}
 	// Compute balance-after-send and totals in big.Int when the SKA
 	// balance OR the cumulative cost has overflowed int64. The int64
@@ -1221,17 +1188,29 @@ func (pg *Page) addSendDestination() (sharedW.AssetAmount, sharedW.AssetAmount, 
 
 }
 
+// sweptAtoms is what a Max recipient gets, whose output the wallet makes as the
+// transaction's change.
+func sweptAtoms(feeAndSize *sharedW.TxFeeAndSize) *big.Int {
+	if feeAndSize.Change == nil {
+		return new(big.Int)
+	}
+	if atoms, ok := new(big.Int).SetString(feeAndSize.Change.UnitValueBig, 10); ok {
+		return atoms
+	}
+	return big.NewInt(feeAndSize.Change.UnitValue)
+}
+
 // typedMaxSweepEstimate detects the "typed the Max number by hand" send and
 // re-authors it as the sweep it describes. It applies only to the one case a
 // sweep replaces 1:1 — a single recipient, sender pays the fee, no SFFA:
-// there the Max button's fill is spendable − sweepFee, and a user who types
+// there the Max button fills in what the sweep pays, and a user who types
 // that exact number means "send everything" just as much as one who clicks
 // Max. The comparison is exact big.Int atoms; any other amount keeps the
 // fixed-output path and its diagnostics.
 //
 // Mechanics: re-point the wallet's destination at a sweep, price it (local
-// input selection, no network), and compare available − sweepFee against the
-// typed atoms. On a match the sweep destination STAYS in the wallet's
+// input selection, no network), and compare what it pays against the typed
+// atoms. On a match the sweep destination STAYS in the wallet's
 // authored state (the send sweeps, delivering exactly the typed amount) and
 // the sweep's estimate is returned for the caller to continue with. The
 // recipient widget is deliberately left untouched — no SendMax flag, no
@@ -1240,9 +1219,9 @@ func (pg *Page) addSendDestination() (sharedW.AssetAmount, sharedW.AssetAmount, 
 // equality holds. On a miss the original fixed destination is restored (the
 // wallet's authored state must never diverge from what the form shows) and
 // nil is returned.
-func (pg *Page) typedMaxSweepEstimate(availableBig, typedBig *big.Int) *sharedW.TxFeeAndSize {
+func (pg *Page) typedMaxSweepEstimate(typedBig *big.Int) *sharedW.TxFeeAndSize {
 	if pg.subtractFeeFromRecipient || len(pg.recipients) != 1 ||
-		typedBig == nil || typedBig.Sign() <= 0 || availableBig == nil {
+		typedBig == nil || typedBig.Sign() <= 0 {
 		return nil
 	}
 	recipient := pg.recipients[0]
@@ -1271,14 +1250,7 @@ func (pg *Page) typedMaxSweepEstimate(availableBig, typedBig *big.Int) *sharedW.
 		restoreFixed()
 		return nil
 	}
-	feeBig := big.NewInt(feeAndSize.Fee.UnitValue)
-	if s := feeAndSize.Fee.UnitValueBig; s != "" {
-		if parsed, ok := new(big.Int).SetString(s, 10); ok {
-			feeBig = parsed
-		}
-	}
-	maxBig := new(big.Int).Sub(availableBig, feeBig)
-	if maxBig.Sign() <= 0 || maxBig.Cmp(typedBig) != 0 {
+	if sweptAtoms(feeAndSize).Cmp(typedBig) != 0 {
 		restoreFixed()
 		return nil
 	}
@@ -1398,12 +1370,8 @@ func (pg *Page) showBalanceAfterSend() {
 		if pg.coinTypeDropdown != nil && pg.coinTypeDropdown.Selected().IsSKA() {
 			ct := pg.coinTypeDropdown.Selected()
 			if dcrAsset, ok := pg.selectedWallet.(*dcr.Asset); ok {
-				if bal, err := dcrAsset.GetCoinBalance(sourceAccount.Number, ct); err == nil {
-					atoms := "0"
-					if b := bal.SKASpendable.BigInt(); b != nil {
-						atoms = b.String()
-					}
-					pg.balanceAfterSend = dcr.FormatTxAmountBig(atoms, 0, uint8(ct))
+				if spendable, err := skaSpendable(dcrAsset, sourceAccount.Number, ct); err == nil {
+					pg.balanceAfterSend = dcr.FormatTxAmountBig(spendable.String(), 0, uint8(ct))
 					pg.balanceAfterSendUSD = "" // no USD pairing for SKA
 					return
 				}
@@ -1684,7 +1652,7 @@ func (pg *Page) HandleUserInteractions(gtx C) {
 				descriptionText = pg.recipients[0].descriptionText()
 			}
 			pg.confirmTxModal.txLabel = descriptionText
-			// Fires from the broadcast goroutine the moment Broadcast()
+			// Fires from the broadcast goroutine the moment the send
 			// succeeds, BEFORE the green-check success modal is shown.
 			// We only flip an atomic flag here — the actual editor /
 			// estimate / coin-type-dropdown mutations must run on the

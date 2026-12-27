@@ -124,6 +124,30 @@ func to(t *testing.T, i int) string {
 	return a.String()
 }
 
+// TestUnconfirmedCoinKept: with "spend unconfirmed" on, an SKA coin whose
+// balance is all unconfirmed stays the send's coin when the page is shown
+// again. The amount typed in SKA stood for VAR after that.
+func TestUnconfirmedCoinKept(t *testing.T) {
+	w, _, mine := newChainWallet(t)
+	mine(payment(t, w, 0, "1000000000"))
+	w.SaveUserConfigValue(sharedW.SpendUnconfirmedConfigKey, true)
+	tx := payment(t, w, 1, "10000000000000000000")
+	if err := w.Internal().DCR.AddTransaction(context.Background(), tx, nil); err != nil {
+		t.Fatal(err)
+	}
+	pg := newPage(t, w)
+	pg.coinTypeDropdown.Setup(w, 1)
+	pg.applyCoinType(1)
+	pg.autoDefaultCoinTypeFromBalance()
+	if ct := pg.coinTypeDropdown.Selected(); ct != 1 {
+		t.Errorf("the send's coin is now %d, want 1", ct)
+	}
+	pg.showBalanceAfterSend()
+	if want := dcr.FormatTxAmountBig("10000000000000000000", 0, 1); pg.balanceAfterSend != want {
+		t.Errorf("balance after send %q, want %q", pg.balanceAfterSend, want)
+	}
+}
+
 // TestDialogIsSent: whatever the page does under the confirm dialog, the
 // transaction published is the one the dialog shows: the recipients, what each
 // gets, the total, the fee, the balance left and the coin type.
@@ -134,11 +158,12 @@ func TestDialogIsSent(t *testing.T) {
 		coins []string // the wallet's, in atoms
 		rate  string   // ten times the network's
 	}{
-		{0, []string{"1000000000", "300000000", "200000000"}, "100000"},
+		{0, []string{"10000000000", "3000000000", "2000000000"}, "100000"},
 		{1, []string{"100000000000000000000", "30000000000000000000", "20000000000000000001"}, "40000000000000000000"},
 	} {
 		w, n, mine := newChainWallet(t)
 		mine(payment(t, w, coin.ct, coin.coins...))
+		var unmined []string
 		for _, c := range []struct {
 			name        string
 			amounts     []string // in coins
@@ -146,6 +171,7 @@ func TestDialogIsSent(t *testing.T) {
 			subtractFee bool
 			picked      int // coins picked by hand, 0 for none
 			typedMax    bool
+			unconfirmed bool // a coin not mined yet, spendable by the setting
 		}{
 			{name: "one", amounts: []string{"1.5"}},
 			{name: "three", amounts: []string{"1.5", "2.00000001", "3"}},
@@ -160,10 +186,21 @@ func TestDialogIsSent(t *testing.T) {
 			{name: "Max besides", amounts: []string{"1.5", max, "2"}},
 			{name: "Max besides, fee rate", amounts: []string{max, "1.5"}, rate: true},
 			{name: "Max besides, picked", amounts: []string{"1.5", max}, picked: 2},
+			{name: "unconfirmed", amounts: []string{"160"}, unconfirmed: true},
+			{name: "Max, unconfirmed", amounts: []string{max}, unconfirmed: true},
+			{name: "Max besides, unconfirmed", amounts: []string{"1.5", max}, unconfirmed: true},
 		} {
 			t.Run(fmt.Sprintf("%s/%s", dcr.CoinSymbol(coin.ct), c.name), func(t *testing.T) {
 				have := new(big.Int)
-				usable := coin.coins
+				if c.unconfirmed && unmined == nil {
+					w.SaveUserConfigValue(sharedW.SpendUnconfirmedConfigKey, true)
+					tx := payment(t, w, coin.ct, coin.coins[1])
+					if err := w.Internal().DCR.AddTransaction(context.Background(), tx, nil); err != nil {
+						t.Fatal(err)
+					}
+					unmined = coin.coins[1:2]
+				}
+				usable := slices.Concat(coin.coins, unmined)
 				pg := newPage(t, w)
 				pg.coinTypeDropdown.Setup(w, coin.ct)
 				pg.applyCoinType(coin.ct)
