@@ -785,10 +785,12 @@ func (mgr *AssetsManager) startTrading(startupPass string, progress func(Trading
 		return fmt.Errorf("logging in to the DEX client: %w", err)
 	}
 	unloaded := mgr.keepUnloaded(c)
+	// A first read, for the start's warning to fall back on: a wallet whose file
+	// another program holds keeps core busy on the retries that follow.
+	mgr.OpenTrades()
 	if err := openDEXWallets(c, appPW); err != nil {
 		return err
 	}
-	mgr.OpenTrades() // a first read, for a start's warning with core busy by then
 	host := vardexHosts[mgr.NetType()]
 	addViewOnly(c, host)
 	if !slices.ContainsFunc(nativeWallets, func(id uint32) bool { return c.WalletState(id) == nil }) {

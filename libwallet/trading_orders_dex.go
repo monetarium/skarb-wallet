@@ -209,10 +209,10 @@ func (mgr *AssetsManager) TradingOpenOrders() ([]TradingOrder, error) {
 	if c == nil {
 		return nil, ErrTradingNotRunning
 	}
-	return openOrders(c, dexNets[mgr.NetType()], vardexHosts[mgr.NetType()])
+	return openOrders(c, dexNets[mgr.NetType()], vardexHosts[mgr.NetType()], mgr.openedWallets(c))
 }
 
-func openOrders(c orderCore, net dex.Network, host string) ([]TradingOrder, error) {
+func openOrders(c orderCore, net dex.Network, host string, state func(uint32) *core.WalletState) ([]TradingOrder, error) {
 	active, _, err := c.ActiveOrders()
 	if err != nil {
 		return nil, err
@@ -220,7 +220,7 @@ func openOrders(c orderCore, net dex.Network, host string) ([]TradingOrder, erro
 	open := tradingOrders(net, active[host], nil)
 	for _, o := range active[host] {
 		i := slices.IndexFunc(open, func(t TradingOrder) bool { return t.ID == o.ID.String() })
-		open[i].OnHold = onHold(o, c.WalletState)
+		open[i].OnHold = onHold(o, state)
 	}
 	return open, nil
 }
@@ -236,7 +236,7 @@ func (mgr *AssetsManager) TradingPastOrders() ([]TradingOrder, error) {
 }
 
 func pastOrders(c orderCore, net dex.Network, host string) ([]TradingOrder, error) {
-	open, err := openOrders(c, net, host)
+	open, err := openOrders(c, net, host, nil)
 	if err != nil {
 		return nil, err
 	}

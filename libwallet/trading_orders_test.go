@@ -51,6 +51,7 @@ type orderCoreStub struct {
 	active, all []*core.Order
 	err         error
 	filter      *core.OrderFilter
+	on          bool                         // Active
 	states      map[uint32]*core.WalletState // open, unless set
 }
 
@@ -79,7 +80,7 @@ func (s *orderCoreStub) Trade(pw []byte, f *core.TradeForm) (*core.Order, error)
 func (s *orderCoreStub) ActiveOrders() (map[string][]*core.Order, map[string][]*core.InFlightOrder, error) {
 	return map[string][]*core.Order{"host": s.active, "other": {{ID: dex.Bytes{99}}}}, nil, s.err
 }
-func (s *orderCoreStub) Active() bool { return false }
+func (s *orderCoreStub) Active() bool { return s.on }
 func (s *orderCoreStub) WalletState(id uint32) *core.WalletState {
 	if st, set := s.states[id]; set {
 		return st
@@ -702,7 +703,7 @@ func TestOrderLists(t *testing.T) {
 		}
 		return out
 	}
-	open, err := openOrders(stub, dex.Mainnet, "host")
+	open, err := openOrders(stub, dex.Mainnet, "host", nil)
 	if err != nil || !slices.Equal(ids(open), wantOpen) {
 		t.Errorf("open %v %v, want %v", ids(open), err, wantOpen)
 	}
@@ -740,7 +741,7 @@ func TestOrderLists(t *testing.T) {
 			t.Errorf("history, the read of %s fails: %v %v", name, got, err)
 		}
 	}
-	if got, err := openOrders(&orderCoreStub{err: failed}, dex.Mainnet, "host"); !errors.Is(err, failed) || got != nil {
+	if got, err := openOrders(&orderCoreStub{err: failed}, dex.Mainnet, "host", nil); !errors.Is(err, failed) || got != nil {
 		t.Errorf("open, a failed read: %v %v", got, err)
 	}
 	if f := stub.filter; f.N != 0 || !slices.Equal(f.Hosts, []string{"host"}) || len(f.Statuses) != 0 {

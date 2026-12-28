@@ -241,7 +241,13 @@ func TestOrdersPageOnHold(t *testing.T) {
 	}}
 	pg = ordersPage(t, f)
 	pg.refresh()
-	if n := count(pg, ltc); n != 1 || count(pg, btc) != 0 {
+	named := 0 // of any coin, or none
+	for _, s := range drawnText(pg, 2000) {
+		if strings.Contains(s, "wallet for trading did not open") {
+			named++
+		}
+	}
+	if n := count(pg, ltc); n != 1 || named != 1 {
 		t.Errorf("one order on hold: %d lines in %q", n, drawnText(pg, 2000))
 	}
 	pg.opened = "a"

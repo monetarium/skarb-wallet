@@ -59,6 +59,7 @@ func (mgr *AssetsManager) readOpenTrades(c orderCore) (t openTrades) {
 	if mgr.dex.placing.Load() { // before the read, or it could end in between and count nowhere
 		t.orders++
 	}
+	state := mgr.openedWallets(c) // before the read, which the login's end could follow
 	active, _, err := c.ActiveOrders()
 	if err != nil {
 		log.Errorf("Reading the DEX's active orders: %v", err)
@@ -66,9 +67,18 @@ func (mgr *AssetsManager) readOpenTrades(c orderCore) (t openTrades) {
 	}
 	t.orders += matchableOrders(active)
 	if c.Active() { // else not logged in, when no swap progresses anyway
-		t.matches = activeMatchRows(dexNets[mgr.NetType()], active, time.Now(), c.WalletState)
+		t.matches = activeMatchRows(dexNets[mgr.NetType()], active, time.Now(), state)
 	}
 	return t
+}
+
+// openedWallets is core's WalletState once the login is over: during it the
+// wallets are still locked, which onHold would take for not opened.
+func (mgr *AssetsManager) openedWallets(c orderCore) func(uint32) *core.WalletState {
+	if mgr.dex.unloaded.Load() == nil {
+		return nil
+	}
+	return c.WalletState
 }
 
 func matchableOrders(orders map[string][]*core.Order) (n int) {
@@ -112,9 +122,9 @@ func activeMatchRows(net dex.Network, orders map[string][]*core.Order, now time.
 // onHold is the coin whose wallet keeps core from running a loaded order: core
 // skips it while a wallet is not both connected and unlocked at once with the
 // password, so one connected since, by a balance read, still counts. Empty
-// with the order running, or on its way to.
+// with the order running, on its way to, or with no state to read.
 func onHold(o *core.Order, state func(uint32) *core.WalletState) string {
-	if o.ReadyToTick {
+	if o.ReadyToTick || state == nil {
 		return ""
 	}
 	for _, id := range []uint32{o.BaseID, o.QuoteID} {

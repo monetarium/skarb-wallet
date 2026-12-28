@@ -7,10 +7,14 @@ package libwallet
 import (
 	"os"
 	"path/filepath"
+	"slices"
+	"sync"
+	"syscall"
 	"testing"
 	"time"
 
 	"decred.org/dcrdex/client/asset/btc"
+	"decred.org/dcrdex/client/asset/ltc"
 	"decred.org/dcrdex/dex/order"
 
 	"github.com/monetarium/skarb-wallet/libwallet/utils"
@@ -21,6 +25,95 @@ import (
 // holds the match and redeems nothing. With the file back and a restart the
 // redeem goes out.
 func TestSwapOnHold(t *testing.T) { testSwapOnHold(t, false) }
+
+// TestUnloadedStart: a start with the server in reach leaves the BTC wallet a
+// swap needs where it is, and makes the LTC one again.
+func TestUnloadedStart(t *testing.T) {
+	mgr, _ := unloadedWallets(t, false, true)
+	mgr.stopCore(false)
+	if err := mgr.StartTrading(unloadedStartup, nil); err != nil {
+		t.Fatal(err)
+	}
+	checkUnloaded(t, mgr)
+	if aside, _ := filepath.Glob(filepath.Join(mgr.dexDir(), "assetdb", "btc-cut-*")); len(aside) != 0 {
+		t.Errorf("the BTC wallet a swap needs was moved aside to %v", aside)
+	}
+}
+
+// TestUnloadedTurnOn: the same for a turn-on on core's kept data, the wallets'
+// folders gone.
+func TestUnloadedTurnOn(t *testing.T) {
+	mgr, _ := unloadedWallets(t, true, true)
+	id := mgr.TradingWalletID()
+	mgr.stopCore(false)
+	if err := mgr.params.DB.Delete(appConfigBucketName, tradingWalletKey); err != nil {
+		t.Fatal(err)
+	}
+	created, over := make(chan struct{}), make(chan error, 1)
+	var once sync.Once
+	go func() {
+		over <- mgr.TurnOnTrading(id, "spending pass", unloadedStartup, func(p TradingProgress) {
+			if p.Stage == TradingStageSync { // the wallets are made by now; VAR's never syncs here
+				once.Do(func() { close(created) })
+			}
+		})
+	}()
+	select {
+	case <-created:
+		checkUnloaded(t, mgr)
+	case err := <-over:
+		t.Fatalf("the turn-on ended before the wallets' syncs: %v", err)
+	case <-time.After(2 * time.Minute):
+		t.Fatal("the turn-on did not reach the wallets' syncs")
+	}
+}
+
+// startWithFileHeld starts Skarb while another program holds the BTC wallet's
+// file, which core waits 20 s for at each try: the match is known to be on hold
+// as soon as the start returns.
+func startWithFileHeld(t *testing.T, h *tradingHarness, file string) {
+	t.Helper()
+	f, err := os.OpenFile(file, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close() // lets the file go
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Dir(h.mgr.params.RootDir)
+	mgr, err := NewAssetsManager(dir, filepath.Join(dir, "logs"), utils.Simulation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer shutdown(mgr)
+	if err := mgr.OpenWallets(hStartup); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.StartTrading(hStartup, nil); err != nil {
+		t.Fatal(err)
+	}
+	if rows := activeMatches(mgr); len(rows) != 1 || rows[0].OnHold != "BTC" {
+		t.Errorf("file held by another program, right after the start: rows %+v, want one on hold for BTC", rows)
+	}
+}
+
+func checkUnloaded(t *testing.T, mgr *AssetsManager) {
+	t.Helper()
+	c := mgr.runningCore()
+	if c == nil {
+		t.Fatal("no DEX client")
+	}
+	if c.WalletState(btc.BipID) != nil {
+		t.Error("a new BTC wallet over the one a swap needs")
+	}
+	if c.WalletState(ltc.BipID) == nil {
+		t.Error("no new LTC wallet, with a finished order only")
+	}
+	if got := mgr.TradingUnloadedCoins(); !slices.Equal(got, []string{"BTC"}) {
+		t.Errorf("coins named %v, want BTC", got)
+	}
+}
 
 // TestSwapOnHoldFileBack: the file is back with Skarb running, and a balance
 // read connects the wallet, with no password.
@@ -55,6 +148,9 @@ func testSwapOnHold(t *testing.T, backWhileRunning bool) {
 		t.Fatalf("core's BTC wallet database: %v, want one", dbs)
 	}
 	file, away := dbs[0], dbs[0]+".away"
+	if !backWhileRunning {
+		startWithFileHeld(t, r.h, file)
+	}
 	if err := os.Rename(file, away); err != nil {
 		t.Fatal(err)
 	}

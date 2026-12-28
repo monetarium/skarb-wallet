@@ -38,7 +38,7 @@ func TestUnloadedWalletWithSwapTurnOn(t *testing.T) { testUnloadedWallet(t, true
 // TestUnloadedCoinAtStart: a start names the coin with the server out of reach
 // too, and with trading stopped none is named.
 func TestUnloadedCoinAtStart(t *testing.T) {
-	mgr, _ := unloadedWallets(t, false)
+	mgr, _ := unloadedWallets(t, false, false)
 	mgr.stopCore(false)
 	if err := mgr.StartTrading(unloadedStartup, nil); err != nil {
 		t.Fatal(err)
@@ -55,7 +55,7 @@ func TestUnloadedCoinAtStart(t *testing.T) {
 const unloadedStartup = "startup pass"
 
 func testUnloadedWallet(t *testing.T, turnOn bool) {
-	mgr, c := unloadedWallets(t, turnOn)
+	mgr, c := unloadedWallets(t, turnOn, false)
 	appPW, assetdb := []byte(unloadedStartup), filepath.Join(mgr.dexDir(), "assetdb")
 	both := map[uint32]*dex.Asset{btc.BipID: {}, ltc.BipID: {}}
 	var err error
@@ -87,11 +87,13 @@ func testUnloadedWallet(t *testing.T, turnOn bool) {
 
 // unloadedWallets is core started and logged in, its stored BTC and LTC wallets
 // failing to load: BTC has a swap under way, LTC a finished order. noFolders
-// removes the two wallets' folders first.
-func unloadedWallets(t *testing.T, noFolders bool) (*AssetsManager, *core.Core) {
+// removes the two wallets' folders first; server leaves VARDEX in reach.
+func unloadedWallets(t *testing.T, noFolders, server bool) (*AssetsManager, *core.Core) {
 	t.Helper()
 	const spend = "spending pass"
-	noServer(t)
+	if !server {
+		noServer(t)
+	}
 	appPW := []byte(unloadedStartup)
 	dir := t.TempDir()
 	mgr, err := NewAssetsManager(dir, filepath.Join(dir, "logs"), utils.Simulation)
@@ -99,11 +101,18 @@ func unloadedWallets(t *testing.T, noFolders bool) (*AssetsManager, *core.Core) 
 		t.Fatal(err)
 	}
 	t.Cleanup(mgr.Shutdown)
+	if err := mgr.SetStartupPassphrase(unloadedStartup, sharedW.PassphraseTypePass); err != nil {
+		t.Fatal(err)
+	}
 	a, err := mgr.CreateNewDCRWallet("w", spend, sharedW.PassphraseTypePass, sharedW.WordSeed33)
 	if err != nil {
 		t.Fatal(err)
 	}
 	w := a.(*dcr.Asset)
+	seed, err := mgr.DEXAppSeed(w.GetWalletID(), spend)
+	if err != nil {
+		t.Fatal(err)
+	}
 	acct, err := tradingAccount(w, spend)
 	if err != nil {
 		t.Fatal(err)
@@ -114,7 +123,7 @@ func unloadedWallets(t *testing.T, noFolders bool) (*AssetsManager, *core.Core) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.InitializeClient(appPW, nil); err != nil {
+	if _, err := c.InitializeClient(appPW, &seed); err != nil {
 		t.Fatal(err)
 	}
 	if err := c.Login(appPW); err != nil {
@@ -208,6 +217,9 @@ func TestUnloadedWithOrders(t *testing.T) {
 		return []*core.Order{{Status: order.OrderStatusCanceled}, o}
 	}
 	gone := map[uint32]*core.WalletState{btc.BipID: nil}
+	if ids := unloadedWithOrders(&orderCoreStub{states: map[uint32]*core.WalletState{mon.BipID: nil}, all: ord(order.OrderStatusBooked)}); !slices.Equal(ids, []uint32{mon.BipID}) {
+		t.Errorf("VAR not loaded: kept %v", ids)
+	}
 	for _, c := range []struct {
 		name string
 		stub orderCoreStub
@@ -252,22 +264,22 @@ func TestOnHold(t *testing.T) {
 		o := &core.Order{ID: dex.Bytes{1}, BaseID: mon.BipID, QuoteID: btc.BipID, BaseSymbol: "var", QuoteSymbol: "btc", ReadyToTick: c.ready,
 			Matches: []*core.Match{{Active: true}}}
 		stub := &orderCoreStub{active: []*core.Order{{ID: dex.Bytes{2}, ReadyToTick: true}, o}, all: []*core.Order{o}, states: map[uint32]*core.WalletState{mon.BipID: c.base, btc.BipID: c.qt}}
-		orders, err := openOrders(stub, dex.Simnet, "host")
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, got := range orders {
-			want := ""
-			if got.ID == o.ID.String() {
-				want = c.want
+		stub.on = true
+		mgr := &AssetsManager{params: &sharedW.InitParams{NetType: utils.Simulation}}
+		for _, want := range []string{"", c.want} { // in the login, then after it
+			orders, err := openOrders(stub, dex.Simnet, "host", mgr.openedWallets(stub))
+			if err != nil {
+				t.Fatal(err)
 			}
-			if got.OnHold != want {
-				t.Errorf("%s: order %s on hold for %q, want %q", c.name, got.ID, got.OnHold, want)
+			for _, got := range orders {
+				if mine := got.ID == o.ID.String(); mine && got.OnHold != want || !mine && got.OnHold != "" {
+					t.Errorf("%s: order %s on hold for %q, want %q for %s", c.name, got.ID, got.OnHold, want, o.ID)
+				}
 			}
-		}
-		rows := activeMatchRows(dex.Simnet, map[string][]*core.Order{"host": {o}}, time.Now(), stub.WalletState)
-		if len(rows) != 1 || rows[0].OnHold != c.want {
-			t.Errorf("%s: rows %+v, want one on hold for %q", c.name, rows, c.want)
+			if rows := mgr.readOpenTrades(stub).matches; len(rows) != 1 || rows[0].OnHold != want {
+				t.Errorf("%s: rows %+v, want one on hold for %q", c.name, rows, want)
+			}
+			mgr.dex.unloaded.Store(&[]string{})
 		}
 	}
 }
