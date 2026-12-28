@@ -320,6 +320,7 @@ func (mgr *AssetsManager) TurnOnTrading(walletID int, spendingPass, startupPass 
 		return fmt.Errorf("logging in to the DEX client: %w", err)
 	}
 	loggedIn = time.Now()
+	unloaded := mgr.keepUnloaded(c)
 
 	if c.WalletState(mon.BipID) == nil {
 		err = c.CreateWallet(appPW, []byte(spendingPass), &core.WalletForm{
@@ -349,10 +350,9 @@ func (mgr *AssetsManager) TurnOnTrading(walletID int, spendingPass, startupPass 
 	// From here on each step needs only the startup passphrase and skips what
 	// is done, so a start with trading on can finish a turn-on cut short.
 	addViewOnly(c, host)
-	if err := createNativeWallets(c, appPW, xc.Assets); err != nil {
+	if err := createNativeWallets(c, appPW, xc.Assets, unloaded); err != nil {
 		return err
 	}
-	mgr.keepUnloaded(c)
 	return mgr.discover(c, appPW, progress)
 }
 
@@ -644,9 +644,9 @@ func logStages(progress func(TradingProgress)) func(TradingProgress) {
 }
 
 // createNativeWallets creates core's native wallet for each coin of
-// nativeWallets the server lists that core does not hold yet.
-func createNativeWallets(c *core.Core, appPW []byte, listed map[uint32]*dex.Asset) error {
-	kept := unloadedWithOrders(c)
+// nativeWallets the server lists that core does not hold yet, but for those in
+// kept, of unloadedWithOrders.
+func createNativeWallets(c *core.Core, appPW []byte, listed map[uint32]*dex.Asset, kept []uint32) error {
 	for _, assetID := range nativeWallets {
 		if listed[assetID] == nil || c.WalletState(assetID) != nil || slices.Contains(kept, assetID) {
 			continue
@@ -686,15 +686,19 @@ func unloadedWithOrders(c interface {
 	return ids
 }
 
-// keepUnloaded keeps the coins of unloadedWithOrders for
-// TradingUnloadedCoins.
-func (mgr *AssetsManager) keepUnloaded(c *core.Core) {
-	var coins []string
-	for _, id := range unloadedWithOrders(c) {
-		log.Errorf("The DEX's %s wallet did not load, with an active order on it", dex.BipIDSymbol(id))
-		coins = append(coins, coinSymbol(id))
+// keepUnloaded is unloadedWithOrders, kept for TradingUnloadedCoins. It runs
+// right after a login, which loads the orders of the wallets held by then.
+func (mgr *AssetsManager) keepUnloaded(c *core.Core) []uint32 {
+	ids := unloadedWithOrders(c)
+	coins := make([]string, len(ids))
+	for i, id := range ids {
+		coins[i] = coinSymbol(id)
+	}
+	if len(ids) > 0 {
+		log.Errorf("The DEX's wallets of %v did not load, with an active order on them or their orders unread", coins)
 	}
 	mgr.dex.unloaded.Store(&coins)
+	return ids
 }
 
 // TradingUnloadedCoins are the coins whose wallet core did not load, with an
@@ -780,11 +784,11 @@ func (mgr *AssetsManager) startTrading(startupPass string, progress func(Trading
 	if err := loginReporting(c, appPW, progress); err != nil {
 		return fmt.Errorf("logging in to the DEX client: %w", err)
 	}
+	unloaded := mgr.keepUnloaded(c)
 	if err := openDEXWallets(c, appPW); err != nil {
 		return err
 	}
-	mgr.keepUnloaded(c) // before the server's config, which may not come
-	mgr.OpenTrades()    // a first read, for a start's warning with core busy by then
+	mgr.OpenTrades() // a first read, for a start's warning with core busy by then
 	host := vardexHosts[mgr.NetType()]
 	addViewOnly(c, host)
 	if !slices.ContainsFunc(nativeWallets, func(id uint32) bool { return c.WalletState(id) == nil }) {
@@ -794,7 +798,7 @@ func (mgr *AssetsManager) startTrading(startupPass string, progress func(Trading
 		// The server is out of reach, or the account disabled: a later start
 		// finishes them.
 		log.Warnf("No VARDEX server config to finish the DEX's wallets")
-	} else if werr := finishNativeWallets(c, appPW, mgr.dexDir(), x.Assets); werr != nil {
+	} else if werr := finishNativeWallets(c, appPW, mgr.dexDir(), x.Assets, unloaded); werr != nil {
 		log.Errorf("Finishing the DEX's wallets: %v", werr)
 	}
 	return nil
@@ -805,13 +809,13 @@ func (mgr *AssetsManager) startTrading(startupPass string, progress func(Trading
 // core stores the wallet only after btcwallet writes its files, which the
 // create then refuses. The folder moves aside, inside core's data so a reset
 // deletes it, and the wallet is created again from the DEX app seed. A stored
-// wallet is held by core even with its files broken, and is left alone. Core
+// wallet that loaded is held by core even with its files broken, and is left
+// alone; so is one that did not load, if it is in kept. Core
 // holds no VAR wallet when it could not read its wallets back (it reads them
-// in key order, VAR's after BTC's and LTC's): nothing moves then. Nor does the
-// folder of a wallet stored but not loaded, by unloadedWithOrders.
-func finishNativeWallets(c *core.Core, appPW []byte, dexDir string, listed map[uint32]*dex.Asset) error {
+// in key order, VAR's after BTC's and LTC's): nothing moves then.
+func finishNativeWallets(c *core.Core, appPW []byte, dexDir string, listed map[uint32]*dex.Asset, kept []uint32) error {
 	listed = maps.Clone(listed)
-	for _, assetID := range unloadedWithOrders(c) {
+	for _, assetID := range kept {
 		delete(listed, assetID)
 	}
 	for _, assetID := range nativeWallets {
@@ -834,7 +838,7 @@ func finishNativeWallets(c *core.Core, appPW []byte, dexDir string, listed map[u
 			delete(listed, assetID)
 		}
 	}
-	return createNativeWallets(c, appPW, listed)
+	return createNativeWallets(c, appPW, listed, kept)
 }
 
 // openDEXWallets unlocks core's wallets after a login. Login unlocks only the

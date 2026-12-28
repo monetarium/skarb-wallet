@@ -59,10 +59,11 @@ func testUnloadedWallet(t *testing.T, turnOn bool) {
 	appPW, assetdb := []byte(unloadedStartup), filepath.Join(mgr.dexDir(), "assetdb")
 	both := map[uint32]*dex.Asset{btc.BipID: {}, ltc.BipID: {}}
 	var err error
+	kept := mgr.keepUnloaded(c)
 	if turnOn {
-		err = createNativeWallets(c, appPW, both)
+		err = createNativeWallets(c, appPW, both, kept)
 	} else {
-		err = finishNativeWallets(c, appPW, mgr.dexDir(), both)
+		err = finishNativeWallets(c, appPW, mgr.dexDir(), both, kept)
 	}
 	if err != nil {
 		t.Errorf("with a swap on the BTC wallet: %v", err)
@@ -123,7 +124,7 @@ func unloadedWallets(t *testing.T, noFolders bool) (*AssetsManager, *core.Core) 
 		t.Fatal(err)
 	}
 	both := map[uint32]*dex.Asset{btc.BipID: {}, ltc.BipID: {}}
-	if err := createNativeWallets(c, appPW, both); err != nil {
+	if err := createNativeWallets(c, appPW, both, nil); err != nil {
 		t.Fatal(err)
 	}
 	for key, val := range map[string]any{tradingWalletKey: w.GetWalletID(), tradingDiscoveredKey: true} { // trading is on

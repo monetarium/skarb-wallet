@@ -37,7 +37,7 @@ var swapWarnButtons = map[SwapWarning][2]string{
 	WarnSyncOff:        {values.StrSwapWarnKeepSync, values.StrSwapWarnSyncOff},
 	WarnNetworkSwitch:  {values.StrSwapWarnKeepNetwork, values.StrSwapWarnSwitch},
 	WarnSyncOffAtStart: {values.StrSwapWarnKeepSyncOff, values.StrSwapWarnSyncOn},
-	WarnOnHoldAtStart:  {"", values.StrGotIt},
+	WarnOnHoldAtStart:  {"", values.StrGotIt}, // the modal draws no button without a text
 }
 
 // allOnHold is whether there are matches and none is running.
@@ -46,8 +46,8 @@ func allOnHold(matches []libwallet.ActiveMatch) bool {
 }
 
 // swapWarningLabels are the warning's title and its "keep" and "go ahead"
-// buttons. With every match on hold a quit harms none, and a restart is what
-// helps.
+// buttons. With every match on hold a quit harms none of them, and a restart is
+// what helps; "Cancel" would read as cancelling the open orders named above it.
 func swapWarningLabels(matches []libwallet.ActiveMatch, kind SwapWarning) (title string, buttons [2]string) {
 	title, buttons = values.StrSwapWarnTitle, swapWarnButtons[kind]
 	switch {
@@ -57,7 +57,7 @@ func swapWarningLabels(matches []libwallet.ActiveMatch, kind SwapWarning) (title
 		title = values.StrSwapWarnOrdersTitle
 	}
 	if kind == WarnQuit && allOnHold(matches) {
-		buttons = [2]string{values.StrCancel, values.StrExit}
+		buttons = [2]string{values.StrBack, values.StrExit}
 	}
 	return title, buttons
 }
@@ -89,15 +89,11 @@ func ShowSwapWarning(l *load.Load, nav app.WindowNavigator, kind SwapWarning, ne
 		return nil
 	}
 	title, buttons := swapWarningLabels(matches, kind)
-	keep := ""
-	if buttons[0] != "" { // none: the modal draws no button without a text
-		keep = values.String(buttons[0])
-	}
 	m := swapWarningModal{modal.NewCustomModal(l).
 		Title(values.String(title)).
 		Body(swapWarningText(matches, orders, unloaded, kind, l.AssetsManager.NetType().Display(), newNet.Display())).
 		SetCancelable(true).
-		SetNegativeButtonText(keep).
+		SetNegativeButtonText(values.String(buttons[0])).
 		SetPositiveButtonText(values.String(buttons[1])).
 		SetPositiveButtonCallback(func(_ bool, _ *modal.InfoModal) bool {
 			proceed()
@@ -161,7 +157,7 @@ func swapWarningText(matches []libwallet.ActiveMatch, orders int, unloaded []str
 	for _, coin := range onHold {
 		paras = append(paras, values.StringF(values.StrSwapWarnOnHold, coin))
 	}
-	if due {
+	if due && kind != WarnOnHoldAtStart { // there nobody asked to quit
 		strike := values.StrSwapWarnStrike
 		if kind == WarnSyncOffAtStart {
 			strike = values.StrSwapWarnStrikeSyncOff

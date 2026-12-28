@@ -193,6 +193,7 @@ func TestSwapsOnHold(t *testing.T) {
 		{"at start, a coin not loaded", nil, []string{"BTC"}, WarnOnHoldAtStart, []string{btc}},
 		{"at start, both", matches{held}, []string{"LTC"}, WarnOnHoldAtStart, []string{row, ltc, btc}},
 		{"at start, both of one coin", matches{held}, []string{"BTC"}, WarnOnHoldAtStart, []string{row, btc}},
+		{"at start, one running", matches{held, running}, nil, WarnOnHoldAtStart, []string{row, runs, btc}},
 		{"at start, sync off too", matches{held}, nil, WarnSyncOffAtStart, []string{sync, row, btc}},
 	} {
 		if got, want := swapWarningText(c.matches, 0, c.unloaded, c.kind, "", ""), strings.Join(c.want, "\n\n"); got != want {
@@ -208,17 +209,14 @@ func TestSwapsOnHold(t *testing.T) {
 		buttons  [2]string
 		hasAwake bool
 	}{
-		{"quit, all on hold", matches{held}, WarnQuit, "Swaps on hold", [2]string{"Cancel", "Exit"}, false},
+		{"quit, all on hold", matches{held}, WarnQuit, "Swaps on hold", [2]string{"Back", "Exit"}, false},
 		{"quit, one running", matches{held, running}, WarnQuit, "A swap is in progress", [2]string{"Keep Skarb running", "Quit anyway"}, true},
 		{"quit, open orders", nil, WarnQuit, "You have open orders", [2]string{"Keep Skarb running", "Quit anyway"}, false},
 		{"sync off, all on hold", matches{held}, WarnSyncOff, "Swaps on hold", [2]string{"Keep sync on", "Turn sync off"}, false},
 		{"at start", nil, WarnOnHoldAtStart, "Swaps on hold", [2]string{"", "Got it"}, false},
 	} {
 		title, b := swapWarningLabels(c.matches, c.kind)
-		got := [2]string{"", values.String(b[1])}
-		if b[0] != "" {
-			got[0] = values.String(b[0])
-		}
+		got := [2]string{values.String(b[0]), values.String(b[1])}
 		if values.String(title) != c.title || got != c.buttons || SwapsActive(c.matches, 0) != c.hasAwake {
 			t.Errorf("%s: %q, %q, awake %v", c.name, values.String(title), got, SwapsActive(c.matches, 0))
 		}

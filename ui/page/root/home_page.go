@@ -803,12 +803,21 @@ func (hp *HomePage) warnSwapsAtStart() {
 	}
 	hp.swapsChecked = true
 	w := hp.AssetsManager.WalletWithID(hp.AssetsManager.TradingWalletID())
-	if syncOffAtStart(w) && components.ShowSwapWarning(hp.Load, hp.ParentWindow(), components.WarnSyncOffAtStart, "", func() {
-		turnSyncOn(w, hp.toggleWalletSync)
-	}) != nil {
-		return
+	firstAtStart(syncOffAtStart(w), func(kind components.SwapWarning) bool {
+		return components.ShowSwapWarning(hp.Load, hp.ParentWindow(), kind, "", func() {
+			if kind == components.WarnSyncOffAtStart {
+				turnSyncOn(w, hp.toggleWalletSync)
+			}
+		}) != nil
+	})
+}
+
+// firstAtStart shows one warning at most: sync off's, or, with sync on or
+// nothing it would name, that of a wallet that did not open.
+func firstAtStart(syncOff bool, show func(components.SwapWarning) bool) {
+	if !syncOff || !show(components.WarnSyncOffAtStart) {
+		show(components.WarnOnHoldAtStart)
 	}
-	components.ShowSwapWarning(hp.Load, hp.ParentWindow(), components.WarnOnHoldAtStart, "", func() {})
 }
 
 // turnSyncOn turns w's sync on through toggle and, as the sync switch does,

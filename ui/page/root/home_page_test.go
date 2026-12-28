@@ -3,6 +3,7 @@ package root
 import (
 	"errors"
 	"image"
+	"slices"
 	"testing"
 	"time"
 
@@ -17,6 +18,7 @@ import (
 	"github.com/monetarium/skarb-wallet/ui/assets"
 	"github.com/monetarium/skarb-wallet/ui/cryptomaterial"
 	"github.com/monetarium/skarb-wallet/ui/load"
+	"github.com/monetarium/skarb-wallet/ui/page/components"
 )
 
 // fakeWallet answers the questions auto-sync asks and records what is
@@ -60,6 +62,27 @@ func TestSyncOffAtStart(t *testing.T) {
 	} {
 		if got := syncOffAtStart(c.w); got != c.want {
 			t.Errorf("%s: sync off %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
+// TestFirstAtStart: one warning at a start; a wallet that did not open still
+// shows its own when sync is off with nothing the sync warning would name.
+func TestFirstAtStart(t *testing.T) {
+	const sync, held = components.WarnSyncOffAtStart, components.WarnOnHoldAtStart
+	for _, c := range []struct {
+		name             string
+		syncOff, syncDue bool
+		want             []components.SwapWarning
+	}{
+		{"sync on", false, true, []components.SwapWarning{held}},
+		{"sync off", true, true, []components.SwapWarning{sync}},
+		{"sync off, nothing open", true, false, []components.SwapWarning{sync, held}},
+	} {
+		var asked []components.SwapWarning
+		firstAtStart(c.syncOff, func(k components.SwapWarning) bool { asked = append(asked, k); return k == sync && c.syncDue })
+		if !slices.Equal(asked, c.want) {
+			t.Errorf("%s: asked for %v, want %v", c.name, asked, c.want)
 		}
 	}
 }

@@ -1828,7 +1828,7 @@ func TestStartAddsViewOnly(t *testing.T) {
 			for _, id := range tc.held {
 				listed[id] = &dex.Asset{}
 			}
-			if err := createNativeWallets(c, appPW, listed); err != nil {
+			if err := createNativeWallets(c, appPW, listed, nil); err != nil {
 				t.Fatal(err)
 			}
 			if err := mgr.params.DB.Set(appConfigBucketName, tradingWalletKey, w.GetWalletID()); err != nil {
@@ -1938,7 +1938,7 @@ func TestResetKeepsCoreOnWait(t *testing.T) {
 	if err := c.CreateWallet(appPW, []byte(spend), &core.WalletForm{AssetID: mon.BipID, Type: mon.WalletTypeHost, Config: map[string]string{}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := createNativeWallets(c, appPW, map[uint32]*dex.Asset{btc.BipID: {}}); err != nil {
+	if err := createNativeWallets(c, appPW, map[uint32]*dex.Asset{btc.BipID: {}}, nil); err != nil {
 		t.Fatal(err)
 	}
 	mgr.stopCore(false)
@@ -2051,7 +2051,7 @@ func TestBrokenNativeWallet(t *testing.T) {
 	if err := c.CreateWallet(appPW, []byte(spend), &core.WalletForm{AssetID: mon.BipID, Type: mon.WalletTypeHost, Config: map[string]string{}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := createNativeWallets(c, appPW, map[uint32]*dex.Asset{btc.BipID: {}}); err != nil {
+	if err := createNativeWallets(c, appPW, map[uint32]*dex.Asset{btc.BipID: {}}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := mgr.params.DB.Set(appConfigBucketName, tradingWalletKey, w.GetWalletID()); err != nil {
