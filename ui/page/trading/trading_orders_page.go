@@ -571,8 +571,9 @@ func (pg *OrdersPage) onHoldLine(coin string) layout.Widget {
 	return l.Layout
 }
 
-// columns are the columns' widths in the window as it is, without the cancel
-// button's where the words do not fit beside it.
+// columns are the columns' widths in the window as it is. Where the words of
+// all do not fit, the last ones are left out, the status always with the cancel
+// button: layoutOrder draws those under the row.
 func (pg *OrdersPage) columns(gtx C) []int {
 	words := orderWords()
 	least := make([]int, len(words))
@@ -585,19 +586,23 @@ func (pg *OrdersPage) columns(gtx C) []int {
 			least[i] = max(least[i], widthOf(gtx, l.Layout)+gtx.Dp(values.MarginPadding8))
 		}
 	}
-	widths, sum := columnWidths(gtx.Constraints.Max.X, orderColumns, least), 0
-	for _, w := range widths {
+	n, sum := len(least), 0
+	for _, w := range least {
 		sum += w
 	}
-	if sum > gtx.Constraints.Max.X {
-		n := len(orderHeads)
-		return columnWidths(gtx.Constraints.Max.X, orderColumns[:n], least[:n])
+	for sum > gtx.Constraints.Max.X && n > 1 {
+		if n--; n == len(orderHeads) {
+			sum -= least[n]
+			n--
+		}
+		sum -= least[n]
 	}
-	return widths
+	return columnWidths(gtx.Constraints.Max.X, orderColumns[:n], least[:n])
 }
 
-// cells lays texts out in the columns' widths, up to len(texts) of them.
+// cells lays texts out in the columns' widths, those that have a column.
 func (pg *OrdersPage) cells(gtx C, widths []int, texts []string, style func(i int, l *cryptomaterial.Label)) D {
+	texts = texts[:min(len(texts), len(widths))]
 	children := make([]layout.FlexChild, len(texts))
 	for i, text := range texts {
 		l := pg.Theme.Body2(text)
@@ -619,15 +624,36 @@ func (pg *OrdersPage) header(gtx C, widths []int) D {
 }
 
 func (pg *OrdersPage) layoutOrder(gtx C, widths []int, o *libwallet.TradingOrder, now time.Time, canceling bool) D {
-	row, beside := layout.Flex{Axis: layout.Vertical}, len(widths) > len(orderHeads)
-	if beside {
-		row = layout.Flex{Alignment: layout.Middle}
+	texts := orderCells(o, now)
+	cancel := func(gtx C) D {
+		if !o.Cancelable() {
+			return D{}
+		}
+		b := pg.cancelButton(o.ID)
+		b.SetEnabled(!canceling)
+		return b.Layout(gtx)
+	}
+	row, rest := layout.Flex{Alignment: layout.Middle}, func(gtx C) D {
+		gtx.Constraints.Min.X, gtx.Constraints.Max.X = widths[len(widths)-1], widths[len(widths)-1]
+		return cancel(gtx)
+	}
+	if n := len(widths); n < len(texts) { // under the row, the status last and without its name
+		var under []string
+		for i := n; i < len(texts)-1; i++ {
+			under = append(under, values.String(orderHeads[i])+" "+texts[i])
+		}
+		under = append(under, texts[len(texts)-1])
+		row, rest = layout.Flex{Axis: layout.Vertical}, func(gtx C) D {
+			return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+				layout.Flexed(1, pg.Theme.Body2(strings.Join(under, " · ")).Layout),
+				layout.Rigid(cancel))
+		}
 	}
 	return row.Layout(gtx,
 		layout.Rigid(func(gtx C) D {
 			return pg.rowClick(o.ID).Layout(gtx, func(gtx C) D {
 				return layout.Inset{Top: values.MarginPadding8, Bottom: values.MarginPadding8}.Layout(gtx, func(gtx C) D {
-					return pg.cells(gtx, widths, orderCells(o, now), func(i int, l *cryptomaterial.Label) {
+					return pg.cells(gtx, widths, texts, func(i int, l *cryptomaterial.Label) {
 						if i == 0 {
 							l.Color = sideColor(pg.Theme, o.Sell)
 							l.Font.Weight = font.SemiBold
@@ -636,18 +662,7 @@ func (pg *OrdersPage) layoutOrder(gtx C, widths []int, o *libwallet.TradingOrder
 				})
 			})
 		}),
-		layout.Rigid(func(gtx C) D {
-			if !o.Cancelable() {
-				return D{}
-			}
-			gtx.Constraints.Min.X = 0
-			if beside {
-				gtx.Constraints.Min.X, gtx.Constraints.Max.X = widths[len(widths)-1], widths[len(widths)-1]
-			}
-			b := pg.cancelButton(o.ID)
-			b.SetEnabled(!canceling)
-			return b.Layout(gtx)
-		}),
+		layout.Rigid(rest),
 	)
 }
 

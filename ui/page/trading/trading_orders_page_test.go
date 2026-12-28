@@ -256,28 +256,44 @@ func TestOrdersPageOnHold(t *testing.T) {
 	}
 }
 
-// TestOrdersPageCancelNarrow: a booked order's Cancel is on the screen at any
-// width, in both languages.
-func TestOrdersPageCancelNarrow(t *testing.T) {
+// TestOrdersPageNarrow: at any width and in both languages every figure of an
+// order, its status and a booked one's Cancel are on the screen.
+func TestOrdersPageNarrow(t *testing.T) {
 	defer values.SetUserLanguage(values.DefaultLanguage)
+	f := &fakeMyOrders{open: []libwallet.TradingOrder{
+		{ID: "a", Base: "VAR", Quote: "BTC", Status: libwallet.OrderBooked, Rate: 123, Qty: 600e8, Filled: "33.3", Settled: "11.1", Placed: time.Now()},
+		{ID: "b", Base: "VAR", Quote: "BTC", Status: libwallet.OrderExecuted, Settling: true, Rate: 124, Qty: 800e8, Filled: "66.6", Settled: "22.2", Placed: time.Now()},
+	}}
 	for _, lang := range []string{localizable.ENGLISH, localizable.UKRAINIAN} {
 		values.SetUserLanguage(lang)
-		f := &fakeMyOrders{open: []libwallet.TradingOrder{{ID: "a", Base: "VAR", Quote: "BTC", Status: libwallet.OrderBooked}}}
 		pg := ordersPage(t, f)
 		pg.refresh()
-		for _, width := range []int{360, 560, 760, 1100} {
+		for _, width := range []int{int(values.MobileAppWidth), 440, 560, 640, 760, 1100} {
 			r, ops := new(input.Router), new(op.Ops)
-			pg.Layout(layout.Context{Ops: ops, Source: r.Source(), Constraints: layout.Exact(image.Pt(width, 900))})
+			gtx := layout.Context{Ops: ops, Source: r.Source(), Constraints: layout.Exact(image.Pt(width, 1200))}
+			pg.Layout(gtx)
 			r.Frame(ops)
-			found := false
+			gtx.Ops = new(op.Ops)
+			cancel := widthOf(gtx, pg.Theme.Body2(values.String(values.StrCancel)).Layout)
+			var drawn []string
 			for _, n := range r.AppendSemantics(nil) {
-				if n.Desc.Label == values.String(values.StrCancel) {
-					b := n.Desc.Bounds
-					found = b.Min.X >= 24 && b.Max.X <= width-24 && b.Dx() >= 35 // past the page's padding, not squeezed
+				if l := n.Desc.Label; l == "" || l == values.String(values.StrOpenOrdersTab) || l == values.String(values.StrHistory) {
+					continue // a tab's label has no width of its own
+				}
+				drawn = append(drawn, n.Desc.Label)
+				b := n.Desc.Bounds // of the room given to the text
+				if n.Desc.Label == values.String(values.StrCancel) && b.Dx() >= cancel {
+					b.Max.X = b.Min.X + cancel
+				}
+				if b.Min.X < 24 || b.Max.X > width-24 || b.Dx() < 15 { // past the page's padding, or squeezed
+					t.Errorf("%s, %d wide: %q at %d to %d", lang, width, n.Desc.Label, b.Min.X, b.Max.X)
 				}
 			}
-			if !found {
-				t.Errorf("%s, %d wide: no Cancel on the screen", lang, width)
+			all := strings.Join(drawn, "|")
+			for _, want := range append(append(orderCells(&f.open[0], time.Now()), orderCells(&f.open[1], time.Now())...), values.String(values.StrCancel)) {
+				if !strings.Contains(all, want) {
+					t.Errorf("%s, %d wide: no %q in %q", lang, width, want, drawn)
+				}
 			}
 		}
 	}
