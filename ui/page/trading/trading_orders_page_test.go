@@ -256,6 +256,33 @@ func TestOrdersPageOnHold(t *testing.T) {
 	}
 }
 
+// TestOrdersPageCancelNarrow: a booked order's Cancel is on the screen at any
+// width, in both languages.
+func TestOrdersPageCancelNarrow(t *testing.T) {
+	defer values.SetUserLanguage(values.DefaultLanguage)
+	for _, lang := range []string{localizable.ENGLISH, localizable.UKRAINIAN} {
+		values.SetUserLanguage(lang)
+		f := &fakeMyOrders{open: []libwallet.TradingOrder{{ID: "a", Base: "VAR", Quote: "BTC", Status: libwallet.OrderBooked}}}
+		pg := ordersPage(t, f)
+		pg.refresh()
+		for _, width := range []int{360, 560, 760, 1100} {
+			r, ops := new(input.Router), new(op.Ops)
+			pg.Layout(layout.Context{Ops: ops, Source: r.Source(), Constraints: layout.Exact(image.Pt(width, 900))})
+			r.Frame(ops)
+			found := false
+			for _, n := range r.AppendSemantics(nil) {
+				if n.Desc.Label == values.String(values.StrCancel) {
+					b := n.Desc.Bounds
+					found = b.Min.X >= 24 && b.Max.X <= width-24 && b.Dx() >= 35 // past the page's padding, not squeezed
+				}
+			}
+			if !found {
+				t.Errorf("%s, %d wide: no Cancel on the screen", lang, width)
+			}
+		}
+	}
+}
+
 // TestOrdersPageHistory: History is read when it is shown, and again when an
 // open order goes, not on each tick; a failed read keeps what was read.
 func TestOrdersPageHistory(t *testing.T) {

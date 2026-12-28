@@ -357,6 +357,7 @@ func orderWords() [][]string {
 	for _, sell := range []bool{false, true} {
 		words[0] = append(words[0], kindLabel(sell, false, true))
 	}
+	words[2] = append(words[2], ageText(time.Hour), ageText(24*time.Hour))
 	words[3] = append(words[3], rateText(0))
 	for s := libwallet.OrderPending; s <= libwallet.OrderRevoked; s++ {
 		words[7] = append(words[7], statusText(&libwallet.TradingOrder{Status: s, Settling: true}))
@@ -570,7 +571,8 @@ func (pg *OrdersPage) onHoldLine(coin string) layout.Widget {
 	return l.Layout
 }
 
-// columns are the columns' widths in the window as it is.
+// columns are the columns' widths in the window as it is, without the cancel
+// button's where the words do not fit beside it.
 func (pg *OrdersPage) columns(gtx C) []int {
 	words := orderWords()
 	least := make([]int, len(words))
@@ -583,7 +585,15 @@ func (pg *OrdersPage) columns(gtx C) []int {
 			least[i] = max(least[i], widthOf(gtx, l.Layout)+gtx.Dp(values.MarginPadding8))
 		}
 	}
-	return columnWidths(gtx.Constraints.Max.X, orderColumns, least)
+	widths, sum := columnWidths(gtx.Constraints.Max.X, orderColumns, least), 0
+	for _, w := range widths {
+		sum += w
+	}
+	if sum > gtx.Constraints.Max.X {
+		n := len(orderHeads)
+		return columnWidths(gtx.Constraints.Max.X, orderColumns[:n], least[:n])
+	}
+	return widths
 }
 
 // cells lays texts out in the columns' widths, up to len(texts) of them.
@@ -609,7 +619,11 @@ func (pg *OrdersPage) header(gtx C, widths []int) D {
 }
 
 func (pg *OrdersPage) layoutOrder(gtx C, widths []int, o *libwallet.TradingOrder, now time.Time, canceling bool) D {
-	return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+	row, beside := layout.Flex{Axis: layout.Vertical}, len(widths) > len(orderHeads)
+	if beside {
+		row = layout.Flex{Alignment: layout.Middle}
+	}
+	return row.Layout(gtx,
 		layout.Rigid(func(gtx C) D {
 			return pg.rowClick(o.ID).Layout(gtx, func(gtx C) D {
 				return layout.Inset{Top: values.MarginPadding8, Bottom: values.MarginPadding8}.Layout(gtx, func(gtx C) D {
@@ -626,7 +640,10 @@ func (pg *OrdersPage) layoutOrder(gtx C, widths []int, o *libwallet.TradingOrder
 			if !o.Cancelable() {
 				return D{}
 			}
-			gtx.Constraints.Min.X, gtx.Constraints.Max.X = widths[len(widths)-1], widths[len(widths)-1]
+			gtx.Constraints.Min.X = 0
+			if beside {
+				gtx.Constraints.Min.X, gtx.Constraints.Max.X = widths[len(widths)-1], widths[len(widths)-1]
+			}
 			b := pg.cancelButton(o.ID)
 			b.SetEnabled(!canceling)
 			return b.Layout(gtx)
