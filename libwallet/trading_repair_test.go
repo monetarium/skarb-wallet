@@ -104,9 +104,9 @@ func TestRepairRun(t *testing.T) {
 	}{
 		{name: "not loaded", err: ErrTradingWalletNotLoaded},
 		{name: "opens now", core: repairCoreStub{st: closed, opened: walletAt(5, 0, false)}, calls: []string{openCall}},
-		{name: "opens now, its balance unread", core: repairCoreStub{st: closed, opened: walletAt(5, 0, false), openErr: damaged}, calls: []string{openCall}},
+		{name: "opens, its balance unread", core: repairCoreStub{st: closed, opened: walletAt(5, 0, false), openErr: damaged}, repaired: true, calls: []string{openCall, recoverCall}},
 		{name: "locked", core: repairCoreStub{st: locked, opened: walletAt(5, 0, false)}, calls: []string{openCall}},
-		{name: "locked, and stays so", core: repairCoreStub{st: locked, openErr: damaged}, err: damaged, calls: []string{openCall}},
+		{name: "locked, and stays so", core: repairCoreStub{st: locked, openErr: damaged}, repaired: true, calls: []string{openCall, recoverCall}},
 		{name: "files held", core: repairCoreStub{st: closed, openErr: inUse}, err: ErrTradingWalletInUse, calls: []string{openCall}},
 		{name: "damaged", core: repairCoreStub{st: closed, openErr: damaged}, repaired: true, calls: []string{openCall, recoverCall}},
 		{name: "damaged, an order booked", core: repairCoreStub{st: closed, openErr: damaged, orders: booked(btc.BipID, order.OrderStatusBooked)}, repaired: true, calls: []string{openCall, recoverCall}},
@@ -723,4 +723,54 @@ func TestOpenHeld(t *testing.T) {
 	if err := <-done; !errors.Is(err, ErrTradingNotRunning) {
 		t.Errorf("with core gone: %v", err)
 	}
+}
+
+// TestOpenBroken: a start goes on without a BTC or LTC wallet that connects and
+// then does not unlock or give its balance, and offers its repair, which makes it
+// again; VAR's failure still ends the start.
+func TestOpenBroken(t *testing.T) {
+	damaged := errors.New("damaged")
+	market := &TradingMarket{Base: "VAR", Quote: "BTC", BaseID: mon.BipID, QuoteID: btc.BipID}
+	for name, st := range map[string]*core.WalletState{"locked": {Running: true}, "its balance unread": walletAt(5, 3, true)} {
+		mgr := &AssetsManager{params: &sharedW.InitParams{NetType: utils.Simulation}}
+		r := &mgr.dex.repair
+		stub := &repairCoreStub{st: st, openErr: damaged}
+		if err := mgr.openDEXWallets(varOpens{stub}, []byte("pw")); err != nil {
+			t.Fatalf("%s: the start fails: %v", name, err)
+		}
+		if got := r.state(stub, btc.BipID); got != RepairNotOpened {
+			t.Errorf("%s: %v", name, got)
+		}
+		if got := r.settling(stub, market); st.Open && (got.State != WalletNotOpened || got.Coin != "BTC") {
+			t.Errorf("%s: an order waits for %+v", name, got)
+		}
+		// Opened by a later login, it is no longer broken.
+		if err := mgr.openDEXWallets(&repairCoreStub{st: walletAt(5, 3, true)}, []byte("pw")); err != nil || r.isBroken(btc.BipID) {
+			t.Errorf("%s: opened later: broken %v, %v", name, r.isBroken(btc.BipID), err)
+		}
+		if err := mgr.openDEXWallets(varOpens{stub}, []byte("pw")); err != nil {
+			t.Fatal(err)
+		}
+		stub.recovered = walletAt(1, 3, false)
+		if repaired, err := r.run(stub, btc.BipID, []byte("pw"), plenty); !repaired || err != nil {
+			t.Errorf("%s: the repair %v, %v", name, repaired, err)
+		}
+		if got := r.state(stub, btc.BipID); got != RepairScanning {
+			t.Errorf("%s, repaired: %v", name, got)
+		}
+	}
+	mgr := &AssetsManager{params: &sharedW.InitParams{NetType: utils.Simulation}}
+	if err := mgr.openDEXWallets(&repairCoreStub{st: walletAt(5, 3, true), openErr: damaged}, nil); !errors.Is(err, damaged) {
+		t.Errorf("VAR does not open: %v", err)
+	}
+}
+
+// varOpens is a stub whose VAR wallet opens.
+type varOpens struct{ *repairCoreStub }
+
+func (s varOpens) OpenWallet(id uint32, pw []byte) error {
+	if id == mon.BipID {
+		return nil
+	}
+	return s.repairCoreStub.OpenWallet(id, pw)
 }

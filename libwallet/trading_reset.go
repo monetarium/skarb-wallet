@@ -177,7 +177,7 @@ func (mgr *AssetsManager) resetTrading(startupPass string, del bool) (dust []Tra
 			// them unlocked again.
 			if lerr := c.Login(appPW); lerr != nil {
 				log.Errorf("Logging in to the DEX client again: %v", lerr)
-			} else if lerr := openDEXWallets(c, appPW); lerr != nil {
+			} else if lerr := mgr.openDEXWallets(c, appPW); lerr != nil {
 				log.Errorf("Unlocking the DEX's wallets again: %v", lerr)
 			}
 			return nil, err

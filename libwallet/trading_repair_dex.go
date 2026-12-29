@@ -55,6 +55,9 @@ type repairState struct {
 	// failed are those of repaired whose repair ended in an error. Their files
 	// may be new all the same, if only the new wallet's connect failed.
 	failed map[uint32]bool
+	// broken are the wallets that connect, but whose unlock or balance's read
+	// fails: damage that the check of the files at the open does not see.
+	broken map[uint32]bool
 	looks  map[uint32]syncLook
 
 	// waiting is whether a turn-on waits for the wallets' syncs: one repair at a
@@ -220,7 +223,7 @@ func (r *repairState) run(c repairCore, id uint32, appPW []byte, free func() (ui
 	if st == nil {
 		return false, ErrTradingWalletNotLoaded
 	}
-	closed := closedWallet(st)
+	closed := closedWallet(st) || r.isBroken(id)
 	if closed {
 		err := c.OpenWallet(id, appPW)
 		if errors.Is(err, asset.ErrWalletInUse) {
@@ -229,13 +232,11 @@ func (r *repairState) run(c repairCore, id uint32, appPW []byte, free func() (ui
 		if errors.Is(err, ErrTradingNotRunning) {
 			return false, err
 		}
-		// Open with an error, as of its balance's read, will do. After a repair
-		// that failed the open can be of its new files, which still have to sync.
-		if st = c.WalletState(id); err == nil || !closedWallet(st) {
+		if err == nil {
+			r.setBroken(id, false)
+			// After a repair that failed it can be the new files that opened,
+			// which still have to sync.
 			return r.isRepaired(id), nil
-		}
-		if !notOpened(st) {
-			return false, fmt.Errorf("unlocking the wallet: %w", err)
 		}
 		log.Errorf("The DEX's %s wallet does not open, making it again: %v", coinSymbol(id), err)
 	} else if !r.stuck(id, st, online(c.WalletState)) {
@@ -257,6 +258,7 @@ func (r *repairState) run(c repairCore, id uint32, appPW []byte, free func() (ui
 	err = c.RecoverWallet(id, appPW, true)
 	r.setRepaired(id, unsent)
 	if err == nil {
+		r.setBroken(id, false)
 		return true, nil
 	}
 	// Connected and locked, the new wallet is in place: only its unlock failed.
@@ -291,6 +293,21 @@ func (r *repairState) setFailed(id uint32) {
 		r.failed = make(map[uint32]bool)
 	}
 	r.failed[id] = true
+}
+
+func (r *repairState) setBroken(id uint32, on bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.broken == nil {
+		r.broken = make(map[uint32]bool)
+	}
+	r.broken[id] = on
+}
+
+func (r *repairState) isBroken(id uint32) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.broken[id]
 }
 
 func (r *repairState) isRepaired(id uint32) bool {
@@ -350,7 +367,7 @@ func (r *repairState) state(c repairCore, id uint32) WalletRepair {
 	switch {
 	case st == nil:
 		return RepairNone
-	case closedWallet(st):
+	case closedWallet(st) || r.isBroken(id):
 		return RepairNotOpened
 	}
 	r.mu.Lock()
@@ -413,10 +430,13 @@ func (r *repairState) spendable(c repairCore, id uint32) error {
 	return err
 }
 
-// settling is the market's repaired wallet that an order has to wait for though
-// core has both ready.
+// settling is the market's broken or repaired wallet that an order has to wait
+// for though core has both ready.
 func (r *repairState) settling(c repairCore, m *TradingMarket) WalletWait {
 	for _, id := range []uint32{m.BaseID, m.QuoteID} {
+		if r.isBroken(id) {
+			return WalletWait{Coin: coinSymbol(id), State: WalletNotOpened}
+		}
 		if r.scans(id) {
 			return WalletWait{Coin: coinSymbol(id), State: WalletSyncing, Percent: -1}
 		}
@@ -446,7 +466,7 @@ func (r *repairState) isRunning(id uint32) bool {
 func (r *repairState) clear() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.repaired, r.failed, r.looks = nil, nil, nil
+	r.repaired, r.failed, r.broken, r.looks = nil, nil, nil, nil
 }
 
 // watch looks at the wallets' syncs until done.

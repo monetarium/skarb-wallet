@@ -355,7 +355,7 @@ func (mgr *AssetsManager) TurnOnTrading(walletID int, spendingPass, startupPass 
 	addViewOnly(c, host)
 	// Over kept trading data core holds the wallets, locked but for those its
 	// active orders need: a locked one reads as not opened.
-	if err := openDEXWallets(c, appPW); err != nil {
+	if err := mgr.openDEXWallets(c, appPW); err != nil {
 		return err
 	}
 	if err := createNativeWallets(c, appPW, xc.Assets, unloaded); err != nil {
@@ -803,7 +803,7 @@ func (mgr *AssetsManager) startTrading(startupPass string, progress func(Trading
 	// A first read, for the start's warning to fall back on: a wallet whose file
 	// another program holds keeps core busy on the retries that follow.
 	mgr.OpenTrades()
-	if err := openDEXWallets(c, appPW); err != nil {
+	if err := mgr.openDEXWallets(c, appPW); err != nil {
 		return err
 	}
 	host := vardexHosts[mgr.NetType()]
@@ -860,20 +860,24 @@ func finishNativeWallets(c *core.Core, appPW []byte, dexDir string, listed map[u
 
 // openDEXWallets unlocks core's wallets after a login. Login unlocks only the
 // wallets its active orders need and, with a target tier set, the bond
-// asset's; a refund needs its own unlocked. A BTC or LTC wallet that fails
-// to connect is left closed, as one core failed to load: trading runs without
-// it, and the reset applies the rules of a wallet that did not open.
-func openDEXWallets(c *core.Core, appPW []byte) error {
+// asset's; a refund needs its own unlocked. Trading runs without a BTC or LTC
+// wallet that fails to connect, to unlock or to give its balance: its repair
+// takes a running core, and so do the other coins' swaps.
+func (mgr *AssetsManager) openDEXWallets(c repairCore, appPW []byte) error {
 	for _, assetID := range append([]uint32{mon.BipID}, nativeWallets...) {
 		if c.WalletState(assetID) == nil {
 			continue
 		}
-		if err := c.OpenWallet(assetID, appPW); err != nil {
-			if assetID != mon.BipID && notOpened(c.WalletState(assetID)) {
-				log.Errorf("The DEX's %s wallet did not connect: %v", dex.BipIDSymbol(assetID), err)
-				continue
+		err := c.OpenWallet(assetID, appPW)
+		if assetID != mon.BipID {
+			if err != nil {
+				log.Errorf("The DEX's %s wallet did not open: %v", dex.BipIDSymbol(assetID), err)
 			}
-			if assetID == mon.BipID && errors.Is(err, werrors.Passphrase) {
+			mgr.dex.repair.setBroken(assetID, err != nil && !closedWallet(c.WalletState(assetID)))
+			continue
+		}
+		if err != nil {
+			if errors.Is(err, werrors.Passphrase) {
 				err = fmt.Errorf("%w: %w", ErrTradingPasswordMismatch, err)
 			}
 			return fmt.Errorf("unlocking the DEX's %s wallet: %w", dex.BipIDSymbol(assetID), err)

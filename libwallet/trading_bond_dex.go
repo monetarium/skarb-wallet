@@ -378,7 +378,7 @@ func (mgr *AssetsManager) SetBondCoin(symbol string, atoms uint64) error {
 }
 
 // bondChoice is the choice of a coin, refused when its bond is no longer
-// atoms.
+// atoms, or a swap not sent yet needs the coins: core posts a due bond at once.
 func (mgr *AssetsManager) bondChoice(symbol string, atoms uint64) (*BondStatus, *BondChoice, error) {
 	st, err := mgr.TradingBondStatus()
 	if err != nil {
@@ -387,6 +387,9 @@ func (mgr *AssetsManager) bondChoice(symbol string, atoms uint64) (*BondStatus, 
 	c := st.Choice(symbol)
 	if c == nil || c.Amount != atoms {
 		return nil, nil, ErrTradingBondAmount
+	}
+	if dexc, id, err := mgr.coinCore(symbol); err == nil && mgr.dex.repair.spendable(dexc, id) != nil { // VAR has no repair
+		return nil, nil, ErrTradingBalanceUnread
 	}
 	return st, c, nil
 }
