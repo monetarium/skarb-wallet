@@ -49,6 +49,9 @@ func TestUnloadedCoinAtStart(t *testing.T) {
 	if err := mgr.StartTrading(unloadedStartup, nil); err != nil {
 		t.Fatal(err)
 	}
+	if mgr.dex.open.Load() == nil {
+		t.Error("no read of what is open, for the start's warning to fall back on")
+	}
 	if got := mgr.TradingUnloadedCoins(); !slices.Equal(got, []string{"BTC"}) {
 		t.Errorf("coins named %v, want BTC", got)
 	}
