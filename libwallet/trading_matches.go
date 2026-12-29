@@ -13,4 +13,8 @@ type ActiveMatch struct {
 	// OwnStepDue is whether the user's own swap or redeem is the next step:
 	// a quit now can fail the match and draw a strike.
 	OwnStepDue bool
+	// RefundSent is whether the user's refund is out and not confirmed yet: the
+	// counterparty's redeem can still beat it, and Skarb must then redeem by
+	// RedeemBy.
+	RefundSent bool
 }

@@ -4,7 +4,9 @@ package libwallet
 
 import (
 	"errors"
+	"math"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -18,10 +20,25 @@ import (
 // TestCoinPageSend, for BTC and LTC (screens.md step 3): a deposit to a new
 // Receive address shows in Info and in Transactions, and one to the address
 // Info shows arrives too; a send of all of it,
-// the fee taken from the amount, leaves no balance and lifts the reset's
+// the fee taken from the amount at the rate it is given, leaves no balance and lifts the reset's
 // refusal for that coin's balance. A send with no startup passphrase, or a
 // wrong one, is refused.
 func TestCoinPageSend(t *testing.T) {
+	// received waits for a send to addr to reach alpha's node, which gets it
+	// some time after the broadcast, and mines it: what alpha got, in atoms.
+	received := func(t *testing.T, chain, addr string) (atoms uint64) {
+		t.Helper()
+		waitFor(t, chain+" send in alpha's mempool", time.Minute, func() bool {
+			got, err := strconv.ParseFloat(nativeCtl(t, chain, "alpha", "getreceivedbyaddress", addr, "0"), 64)
+			if err != nil {
+				t.Fatal(err)
+			}
+			atoms = uint64(math.Round(got * 1e8))
+			return atoms > 0
+		})
+		nativeCtl(t, chain, "mine-alpha", "1")
+		return atoms
+	}
 	h := newTradingHarness(t)
 	h.ltcSynced(t)
 	coins := h.mgr.TradingCoins()
@@ -73,10 +90,39 @@ func TestCoinPageSend(t *testing.T) {
 			t.Errorf("%s balance: refusal %+v does not name it", coin, b)
 		}
 
+		// The fee on top: the recipient gets the amount asked for.
+		const small uint64 = 1e6
+		smallDest := strings.TrimSpace(nativeCtl(t, chain, "alpha", "getnewaddress"))
+		smallFee, smallRate, err := h.mgr.TradingCoinSendFee(coin, smallDest, small, false)
+		if err != nil {
+			t.Fatalf("%s: fee of %d: %v", coin, small, err)
+		}
+		smallTxid, err := h.mgr.TradingCoinSend(coin, smallDest, small, false, smallRate, hStartup)
+		if err != nil {
+			t.Fatalf("%s: send of %d: %v", coin, small, err)
+		}
+		if got := received(t, chain, smallDest); got != small {
+			t.Errorf("%s: send of %d, the fee not from it: the recipient got %d", coin, small, got)
+		}
+		waitFor(t, coin+" change of the first send, synced", nativeCredit, func() bool {
+			w, err = h.mgr.TradingCoinWallet(coin)
+			return err == nil && w.Total() < deposit+second-small && w.Available == w.Total() && w.Synced
+		})
+		// The fee is an estimate of the size; the signed one is a little off.
+		if paid := deposit + second - small - w.Total(); paid < smallFee*9/10 || paid > smallFee*11/10 {
+			t.Errorf("%s: send of %d paid a fee of %d, shown as %d", coin, small, paid, smallFee)
+		}
+
 		dest := strings.TrimSpace(nativeCtl(t, chain, "alpha", "getnewaddress"))
-		fee, valid, err := h.mgr.TradingCoinSendFee(coin, dest, w.Available, true)
-		if err != nil || !valid || fee == 0 || fee >= deposit {
-			t.Fatalf("%s: fee of all of it %d, valid %v, %v", coin, fee, valid, err)
+		if _, _, err := h.mgr.TradingCoinSendFee(coin, dest, w.Available, false); !errors.Is(err, ErrTradingInsufficientFunds) {
+			t.Errorf("%s: fee of all of it, not taken from it: %v, want insufficient funds", coin, err)
+		}
+		fee, rate, err := h.mgr.TradingCoinSendFee(coin, dest, w.Available, true)
+		if err != nil || fee == 0 || fee >= deposit || rate == 0 {
+			t.Fatalf("%s: fee of all of it %d at rate %d, %v", coin, fee, rate, err)
+		}
+		if _, _, err := h.mgr.TradingCoinSendFee(coin, "not an address", w.Available, true); err == nil || err.Error() != utils.ErrInvalidAddress {
+			t.Errorf("%s: fee of a send to a bad address: %v, want it invalid", coin, err)
 		}
 		// An amount the fee takes all of, or a dust one, is refused: core
 		// would send an output below zero, or dust.
@@ -87,35 +133,44 @@ func TestCoinPageSend(t *testing.T) {
 			atoms    uint64
 			subtract bool
 		}{{fee, true}, {100, false}} {
-			if _, err := h.mgr.TradingCoinSend(coin, dest, c.atoms, c.subtract, hStartup); !errors.Is(err, ErrTradingAmountTooSmall) {
+			if _, err := h.mgr.TradingCoinSend(coin, dest, c.atoms, c.subtract, rate, hStartup); !errors.Is(err, ErrTradingAmountTooSmall) {
 				t.Errorf("%s: send of %d, subtract %v: %v, want too small", coin, c.atoms, c.subtract, err)
 			}
 		}
-		if _, err := h.mgr.TradingCoinSend(coin, "not an address", w.Available, true, hStartup); err == nil || err.Error() != utils.ErrInvalidAddress {
+		if _, err := h.mgr.TradingCoinSend(coin, "not an address", w.Available, true, rate, hStartup); err == nil || err.Error() != utils.ErrInvalidAddress {
 			t.Errorf("%s: send to a bad address: %v, want it invalid", coin, err)
 		}
-		if _, err := h.mgr.TradingCoinSend(coin, dest, w.Available, true, ""); !errors.Is(err, ErrStartupPassphraseRequired) {
+		if _, err := h.mgr.TradingCoinSend(coin, dest, w.Available, true, rate, ""); !errors.Is(err, ErrStartupPassphraseRequired) {
 			t.Errorf("%s: send with no startup passphrase: %v, want refused", coin, err)
 		}
-		if _, err := h.mgr.TradingCoinSend(coin, dest, w.Available, true, "wrong"); err == nil {
+		if _, err := h.mgr.TradingCoinSend(coin, dest, w.Available, true, rate, "wrong"); err == nil {
 			t.Errorf("%s: send with a wrong startup passphrase passed", coin)
 		}
-		txid, err := h.mgr.TradingCoinSend(coin, dest, w.Available, true, hStartup)
+		// At a rate the estimate did not give, as if the wallet's had moved
+		// since: the send pays the one it is given.
+		all := w.Available
+		txid, err := h.mgr.TradingCoinSend(coin, dest, all, true, 3*rate, hStartup)
 		if err != nil || txid == "" {
 			t.Fatalf("%s: send of all of it: %q, %v", coin, txid, err)
 		}
-		nativeCtl(t, chain, "mine-alpha", "1")
+		if got, want := received(t, chain, dest), all-3*fee; got != want {
+			t.Errorf("%s: send of %d at 3 times the rate of a fee of %d: the recipient got %d, want %d", coin, all, fee, got, want)
+		}
 		waitFor(t, coin+" empty after the send, synced", time.Minute, func() bool {
 			w, err = h.mgr.TradingCoinWallet(coin)
 			return err == nil && w.Total() == 0 && w.Synced
 		})
-		// Pages of one: the send, then the second deposit, then the first.
+		// Pages of one: the send, the one before it, then the second deposit,
+		// then the first.
 		if p1, err := h.mgr.TradingCoinTxs(coin, 1, ""); err != nil || len(p1) != 1 || p1[0].ID != txid || p1[0].Received {
 			t.Errorf("%s: first page of one %+v, %v; want the send", coin, p1, err)
 		}
-		p2, err := h.mgr.TradingCoinTxs(coin, 1, txid)
+		if p, err := h.mgr.TradingCoinTxs(coin, 1, txid); err != nil || len(p) != 1 || p[0].ID != smallTxid || p[0].Received {
+			t.Errorf("%s: page after the send %+v, %v; want the first send alone", coin, p, err)
+		}
+		p2, err := h.mgr.TradingCoinTxs(coin, 1, smallTxid)
 		if err != nil || len(p2) != 1 || !p2[0].Received || p2[0].Atoms != second {
-			t.Fatalf("%s: page after the send %+v, %v; want the second deposit alone", coin, p2, err)
+			t.Fatalf("%s: page after the first send %+v, %v; want the second deposit alone", coin, p2, err)
 		}
 		if p3, err := h.mgr.TradingCoinTxs(coin, 1, p2[0].ID); err != nil || len(p3) != 1 || !p3[0].Received || p3[0].Atoms != deposit {
 			t.Errorf("%s: page after the second deposit %+v, %v; want the first deposit alone", coin, p3, err)

@@ -120,29 +120,34 @@ func (mgr *AssetsManager) TradingCoinNextAddress(symbol string) (string, error) 
 	return c.NewDepositAddress(id)
 }
 
-// TradingCoinSendFee estimates a send's fee, in atoms; valid is false for an
-// address the wallet does not take. ErrTradingAmountTooSmall refuses an
-// amount TradingCoinSend refuses, and ErrTradingInsufficientFunds one the
-// funds do not cover.
-func (mgr *AssetsManager) TradingCoinSendFee(symbol, address string, atoms uint64, subtract bool) (fee uint64, valid bool, err error) {
+// TradingCoinSendFee estimates a send's fee, in atoms, and gives the rate it is
+// at, for TradingCoinSend. The rate is not for display: it can be 0, the
+// wallet's fallback then being what both use. ErrTradingAmountTooSmall refuses
+// an amount TradingCoinSend refuses, ErrTradingInsufficientFunds one the funds
+// do not cover, bond reserves kept, and utils.ErrInvalidAddress an address the
+// wallet does not take.
+func (mgr *AssetsManager) TradingCoinSendFee(symbol, address string, atoms uint64, subtract bool) (fee, rate uint64, err error) {
 	c, id, err := mgr.coinCore(symbol)
 	if err != nil {
-		return 0, false, err
+		return 0, 0, err
 	}
-	fee, valid, err = c.EstimateSendTxFee(address, id, atoms, subtract, false)
-	if err := sendRefusal(atoms, fee, subtract, err); err != nil {
-		return 0, valid, err
+	fee, rate, valid, err := c.EstimateSendTxFeeAndRate(address, id, atoms, subtract, false)
+	if err != nil {
+		return 0, 0, coreRefusal(err)
 	}
-	return fee, valid, nil
+	if !valid {
+		return 0, 0, errors.New(utils.ErrInvalidAddress)
+	}
+	return fee, rate, nil
 }
 
 // TradingCoinSend sends atoms of the coin, the fee taken from them with
-// subtract set; core checks the startup passphrase, its app password. It
-// returns the transaction's ID. An amount too small to send is refused with
-// ErrTradingAmountTooSmall, by the fee estimate or, on a dex pin with its
-// subtract floor, by core's send; one the funds do not cover, bond reserves
-// kept, with ErrTradingInsufficientFunds.
-func (mgr *AssetsManager) TradingCoinSend(symbol, address string, atoms uint64, subtract bool, startupPass string) (string, error) {
+// subtract set, at the rate TradingCoinSendFee gave with the fee the user saw,
+// even if the rate has moved since; the fee can still differ, if the wallet's
+// coins have changed. Core checks the startup passphrase, its app password. It
+// returns the transaction's ID. The send is refused with TradingCoinSendFee's
+// errors.
+func (mgr *AssetsManager) TradingCoinSend(symbol, address string, atoms uint64, subtract bool, rate uint64, startupPass string) (string, error) {
 	c, id, err := mgr.coinCore(symbol)
 	if err != nil {
 		return "", err
@@ -150,39 +155,22 @@ func (mgr *AssetsManager) TradingCoinSend(symbol, address string, atoms uint64, 
 	if startupPass == "" { // core sends unchecked with no password
 		return "", ErrStartupPassphraseRequired
 	}
-	fee, valid, err := c.EstimateSendTxFee(address, id, atoms, subtract, false)
-	if err := sendRefusal(atoms, fee, subtract, err); err != nil {
+	if valid, err := c.ValidateAddress(address, id); err != nil {
 		return "", err
-	}
-	if !valid {
+	} else if !valid {
 		return "", errors.New(utils.ErrInvalidAddress)
 	}
-	coin, err := c.Send([]byte(startupPass), id, atoms, address, subtract)
+	coin, err := c.SendAtFeeRate([]byte(startupPass), id, atoms, address, subtract, rate)
 	if err != nil {
 		return "", coreRefusal(err)
 	}
 	return coin.TxID(), nil
 }
 
-// sendRefusal refuses a send from the fee estimate: its error, or, with the
-// fee taken from the amount, a fee as large as the amount. Core's estimate
-// refuses that too, as dust, only because its dust check reads the wrapped
-// rest as signed; the check here does not rest on that. A send that wraps
-// keeps a transaction no peer takes, unmined.
-func sendRefusal(atoms, fee uint64, subtract bool, estErr error) error {
-	switch {
-	case estErr != nil:
-		return coreRefusal(estErr)
-	case subtract && fee >= atoms:
-		return ErrTradingAmountTooSmall
-	}
-	return nil
-}
-
 // coreRefusal reads core's refusal of an amount too small to send as
-// ErrTradingAmountTooSmall: the estimate's dust, or, on a dex pin with its
-// subtract floor, Send's dust or a fee that takes all of it; and its refusal
-// for funds, from the estimate or from Send, as ErrTradingInsufficientFunds.
+// ErrTradingAmountTooSmall: dust, or a fee that takes all of it; and its
+// refusal for funds as ErrTradingInsufficientFunds. The estimate and the send
+// each refuse both.
 func coreRefusal(err error) error {
 	if err == nil {
 		return nil
@@ -198,9 +186,9 @@ func coreRefusal(err error) error {
 	if strings.Contains(msg, "is dust") || strings.Contains(msg, "leave nothing of") {
 		return ErrTradingAmountTooSmall
 	}
-	// Funds short: the coin selection's own words, or Send's refusal to spend
-	// its bond reserves, which the estimate does not keep. Not Send's whole
-	// "error funding transaction", which also wraps a wallet failure.
+	// Funds short: the coin selection's own words, or its refusal to spend the
+	// bond reserves, which the estimate keeps as the send does. Not the send's
+	// whole "error funding transaction", which also wraps a wallet failure.
 	if errors.Is(err, asset.ErrInsufficientBalance) || strings.Contains(msg, "not enough to cover requested funds") {
 		return ErrTradingInsufficientFunds
 	}

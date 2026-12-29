@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
 
 	"image"
 
@@ -34,14 +35,15 @@ type fakeCoins struct {
 	walletErr error
 	txs       []libwallet.CoinTx // newest first
 	txReads   []string           // "n after before", per read
-	fee       func(atoms uint64) (uint64, bool, error)
+	fee       func(atoms uint64) (fee, rate uint64, err error)
 	verifyErr error
 	sendTxid  string
 	sendErr   error
 	sendGate  chan struct{} // a send waits on it, when set
 	nextErr   error
 	feeAsks   []string // "atoms subtract", per estimate
-	sends     []string // "address atoms subtract startup", per send
+	sends     []string // "address atoms subtract rate startup", per send
+	coins     []string // "fee symbol address" or "send symbol address", per call
 	nextAddrs int
 	reads     int // wallet reads
 }
@@ -84,6 +86,13 @@ func (f *fakeCoins) count(n *int) int {
 	return *n
 }
 
+// askCount is how many fees were asked for.
+func (f *fakeCoins) askCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.feeAsks)
+}
+
 // sent is the sends made so far.
 func (f *fakeCoins) sent() []string {
 	f.mu.Lock()
@@ -101,21 +110,23 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 	}
 }
 
-func (f *fakeCoins) TradingCoinSendFee(_, _ string, atoms uint64, subtract bool) (uint64, bool, error) {
+func (f *fakeCoins) TradingCoinSendFee(symbol, addr string, atoms uint64, subtract bool) (fee, rate uint64, err error) {
 	f.mu.Lock()
 	f.feeAsks = append(f.feeAsks, fmt.Sprintf("%d %v", atoms, subtract))
-	fee := f.fee
+	f.coins = append(f.coins, "fee "+symbol+" "+addr)
+	estimate := f.fee
 	f.mu.Unlock()
-	if fee == nil {
-		return 1, true, nil
+	if estimate == nil {
+		return 1, 5, nil
 	}
-	return fee(atoms)
+	return estimate(atoms)
 }
 
-func (f *fakeCoins) TradingCoinSend(_, addr string, atoms uint64, subtract bool, startup string) (string, error) {
+func (f *fakeCoins) TradingCoinSend(symbol, addr string, atoms uint64, subtract bool, rate uint64, startup string) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.sends = append(f.sends, fmt.Sprintf("%s %d %v %s", addr, atoms, subtract, startup))
+	f.sends = append(f.sends, fmt.Sprintf("%s %d %v %d %s", addr, atoms, subtract, rate, startup))
+	f.coins = append(f.coins, "send "+symbol+" "+addr)
 	gate := f.sendGate
 	f.mu.Unlock()
 	if gate != nil {
@@ -127,15 +138,46 @@ func (f *fakeCoins) TradingCoinSend(_, addr string, atoms uint64, subtract bool,
 
 func (f *fakeCoins) VerifyStartupPassphrase(string) error { return f.verifyErr }
 
-func testPage(t *testing.T, f *fakeCoins, tab string) *CoinPage {
+func testPage(t *testing.T, f *fakeCoins, tab string) *CoinPage { return testCoin(t, f, "BTC", tab) }
+
+func testCoin(t *testing.T, f *fakeCoins, symbol, tab string) *CoinPage {
 	t.Helper()
 	th := cryptomaterial.NewTheme(assets.FontCollection(), assets.DecredIcons, false)
 	l := &load.Load{AppInfo: &load.AppInfo{}, Theme: th, Toast: notification.NewToast(th), Device: &device.Device{}}
-	return newCoinPage(l, f, "BTC", tab)
+	return newCoinPage(l, f, symbol, tab)
 }
 
 // frame runs the page's clicks and form, as a frame does.
-func frame(pg *CoinPage) { pg.HandleUserInteractions(layout.Context{Ops: new(op.Ops)}) }
+func frame(pg *CoinPage) {
+	pg.HandleUserInteractions(layout.Context{Ops: new(op.Ops)})
+	if pg.tab == values.StrSend {
+		drawSend(pg)
+	}
+}
+
+// drawSend draws the Send tab.
+func drawSend(pg *CoinPage) {
+	pg.layoutSend(layout.Context{Ops: new(op.Ops), Constraints: layout.Exact(image.Pt(800, 600))})
+}
+
+// drawFee runs frames until the fee asked for has answered and is drawn.
+func drawFee(t *testing.T, pg *CoinPage) {
+	t.Helper()
+	frame(pg)
+	waitFor(t, "the fee asked for: no answer", func() bool {
+		pg.mu.Lock()
+		defer pg.mu.Unlock()
+		return !pg.feeWait
+	})
+	frame(pg)
+	drawSend(pg) // on another tab too
+}
+
+// errShown is the Send tab's error line.
+func errShown(pg *CoinPage) string {
+	_, line := pg.sendLines()
+	return line
+}
 
 // settle waits for the page's send to finish, then runs a frame.
 func settle(t *testing.T, pg *CoinPage) {
@@ -154,12 +196,13 @@ func settle(t *testing.T, pg *CoinPage) {
 	frame(pg)
 }
 
-// fillSend fills the Send form and clicks Send.
-func fillSend(pg *CoinPage, startup string) {
+// fillSend fills the Send form and clicks Send at the fee drawn.
+func fillSend(t *testing.T, pg *CoinPage, startup string) {
+	t.Helper()
 	pg.address.Editor.SetText("addr")
 	pg.amount.Editor.SetText("0.01")
 	pg.startup.Editor.SetText(startup)
-	frame(pg)
+	drawFee(t, pg)
 	pg.send.Click()
 	frame(pg)
 }
@@ -180,11 +223,11 @@ func TestCoinPageMax(t *testing.T) {
 	}
 	pg.address.Editor.SetText("addr")
 	pg.startup.Editor.SetText("pass")
-	frame(pg)
+	drawFee(t, pg)
 	pg.send.Click()
 	frame(pg)
 	settle(t, pg)
-	if want := []string{"addr 2500000 true pass"}; !slices.Equal(f.sends, want) {
+	if want := []string{"addr 2500000 true 5 pass"}; !slices.Equal(f.sends, want) {
 		t.Errorf("Max, then Send: sends %v, want %v", f.sends, want)
 	}
 }
@@ -198,7 +241,7 @@ func TestCoinPageSend(t *testing.T) {
 	pg := testPage(t, f, values.StrSend)
 	pg.refresh()
 
-	fillSend(pg, "wrong")
+	fillSend(t, pg, "wrong")
 	settle(t, pg)
 	if len(f.sends) != 0 {
 		t.Errorf("wrong startup password: sent %v", f.sends)
@@ -216,7 +259,7 @@ func TestCoinPageSend(t *testing.T) {
 	}
 
 	f.verifyErr, f.sendErr = nil, libwallet.ErrTradingAmountTooSmall
-	fillSend(pg, "pass")
+	fillSend(t, pg, "pass")
 	settle(t, pg)
 	if !pg.amount.HasError() {
 		t.Error("too small: no error under the amount")
@@ -229,9 +272,9 @@ func TestCoinPageSend(t *testing.T) {
 	}
 
 	f.sendErr, f.sendTxid = nil, "txid"
-	fillSend(pg, "pass")
+	fillSend(t, pg, "pass")
 	settle(t, pg)
-	if want := []string{"addr 1000000 false pass", "addr 1000000 false pass"}; !slices.Equal(f.sends, want) {
+	if want := []string{"addr 1000000 false 5 pass", "addr 1000000 false 5 pass"}; !slices.Equal(f.sends, want) {
 		t.Errorf("sends %v, want %v", f.sends, want)
 	}
 	if a, m, s := pg.address.Editor.Text(), pg.amount.Editor.Text(), pg.startup.Editor.Text(); a != "" || m != "" || s != "" {
@@ -259,12 +302,12 @@ func TestCoinPageSend(t *testing.T) {
 // later one's.
 func TestCoinPageFeeStale(t *testing.T) {
 	release := make(chan struct{})
-	f := &fakeCoins{running: true, fee: func(atoms uint64) (uint64, bool, error) {
+	f := &fakeCoins{running: true, fee: func(atoms uint64) (uint64, uint64, error) {
 		if atoms == 100 {
 			<-release
-			return 7, true, nil
+			return 7, 1, nil
 		}
-		return 9, true, nil
+		return 9, 1, nil
 	}}
 	pg := testPage(t, f, values.StrSend)
 	pg.address.Editor.SetText("addr")
@@ -272,11 +315,7 @@ func TestCoinPageFeeStale(t *testing.T) {
 	frame(pg)
 	pg.amount.Editor.SetText("0.000002")
 	frame(pg)
-	fee := func() string {
-		pg.mu.Lock()
-		defer pg.mu.Unlock()
-		return pg.fee
-	}
+	fee := func() string { return feeLine(pg) }
 	for deadline := time.Now().Add(5 * time.Second); fee() != "0.00000009 BTC"; time.Sleep(time.Millisecond) {
 		if time.Now().After(deadline) {
 			t.Fatalf("fee %q, want the later form's", fee())
@@ -287,6 +326,566 @@ func TestCoinPageFeeStale(t *testing.T) {
 		if got := fee(); got != "0.00000009 BTC" {
 			t.Fatalf("fee %q after the earlier estimate, want the later form's", got)
 		}
+	}
+}
+
+// feeLine is the fee the Send tab shows.
+func feeLine(pg *CoinPage) string {
+	pg.mu.Lock()
+	defer pg.mu.Unlock()
+	if q := pg.shownFee(); q != nil {
+		return q.line
+	}
+	return ""
+}
+
+// TestCoinPageSendRate: a send pays the rate of the fee shown, a rate of 0
+// (the wallet's fallback) too, though the rate has moved since.
+func TestCoinPageSendRate(t *testing.T) {
+	for _, shown := range []uint64{0, 7} {
+		var rate atomic.Uint64
+		rate.Store(shown)
+		f := &fakeCoins{running: true, sendTxid: "txid", fee: func(uint64) (uint64, uint64, error) { return 9, rate.Load(), nil }}
+		pg := testPage(t, f, values.StrSend)
+		pg.address.Editor.SetText("addr")
+		pg.amount.Editor.SetText("0.01")
+		pg.startup.Editor.SetText("pass")
+		drawFee(t, pg)
+		rate.Store(1000)
+		pg.send.Click()
+		frame(pg)
+		settle(t, pg)
+		if want := []string{fmt.Sprintf("addr 1000000 false %d pass", shown)}; !slices.Equal(f.sent(), want) {
+			t.Errorf("rate %d shown, 1000 now: sends %q, want %q", shown, f.sent(), want)
+		}
+	}
+}
+
+// TestCoinPageLTC: the LTC page asks for the fee and sends in LTC, to the
+// address of the form, and names LTC in the fee line.
+func TestCoinPageLTC(t *testing.T) {
+	f := &fakeCoins{running: true, sendTxid: "txid"}
+	pg := testCoin(t, f, "LTC", values.StrSend)
+	fillSend(t, pg, "pass")
+	fee, _ := pg.sendLines()
+	settle(t, pg)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if want := []string{"fee LTC addr", "send LTC addr"}; !slices.Equal(f.coins, want) || fee != "0.00000001 LTC" {
+		t.Errorf("calls %q, fee line %q; want %q, 0.00000001 LTC", f.coins, fee, want)
+	}
+}
+
+// TestCoinPageOneSend: clicks on the disabled Send until the form clears send
+// nothing more, however the send's end falls between a frame's steps.
+func TestCoinPageOneSend(t *testing.T) {
+	f := &fakeCoins{running: true, sendTxid: "txid"}
+	pg := testPage(t, f, values.StrSend)
+	for i := range 100 {
+		fillSend(t, pg, "pass")
+		for deadline := time.Now().Add(5 * time.Second); pg.address.Editor.Text() != ""; {
+			if time.Now().After(deadline) {
+				t.Fatalf("form %d: not cleared", i+1)
+			}
+			pg.send.Click()
+			pg.HandleUserInteractions(layout.Context{Ops: new(op.Ops)})
+		}
+		settle(t, pg)
+		if n := len(f.sent()); n != i+1 {
+			t.Fatalf("form %d: %d sends, want one per form", i+1, n)
+		}
+	}
+}
+
+// TestCoinPageGreyClick: a click on Send as drawn disabled, handled after the
+// send failed, starts no second one and keeps its error.
+func TestCoinPageGreyClick(t *testing.T) {
+	f := &fakeCoins{running: true, sendErr: errors.New("refused"), sendGate: make(chan struct{})}
+	pg := testPage(t, f, values.StrSend)
+	fillSend(t, pg, "pass")
+	close(f.sendGate)
+	waitFor(t, "send did not finish", func() bool {
+		pg.mu.Lock()
+		defer pg.mu.Unlock()
+		return !pg.sending
+	})
+	pg.send.Click()
+	frame(pg)
+	settle(t, pg)
+	if got := errShown(pg); len(f.sent()) != 1 || got != "refused" {
+		t.Errorf("sends %q, error line %q; want one, refused", f.sent(), got)
+	}
+	f.sendErr, f.sendTxid = nil, "txid"
+	fillSend(t, pg, "pass")
+	settle(t, pg)
+	if got := errShown(pg); len(f.sent()) != 2 || got != "" {
+		t.Errorf("sent again: sends %q, error line %q; want two, none", f.sent(), got)
+	}
+}
+
+// TestCoinPageEmptySend: the Send tab draws with nothing in the form.
+func TestCoinPageEmptySend(t *testing.T) {
+	defer func() {
+		if r := recover(); r != nil {
+			t.Errorf("empty form: panic: %v", r)
+		}
+	}()
+	pg := testPage(t, &fakeCoins{running: true}, values.StrSend)
+	if fee, line := pg.sendLines(); fee != "" || line != "" {
+		t.Errorf("empty form: fee %q, error line %q; want none", fee, line)
+	}
+}
+
+// TestYounger: a fee is a minute's; the computer's sleep counts, though Go's
+// monotonic clock stands still in it.
+func TestYounger(t *testing.T) {
+	now := time.Now()
+	if !younger(now.Add(-59*time.Second), feeAge) || younger(now.Add(-61*time.Second), feeAge) {
+		t.Errorf("feeAge %v, want a minute", feeAge)
+	}
+	// An hour back by the wall clock alone: time.Time's first field holds its
+	// seconds from bit 30.
+	slept := time.Now()
+	*(*uint64)(unsafe.Pointer(&slept)) -= 3600 << 30
+	if d := time.Since(slept); d > time.Minute || time.Now().Round(0).Sub(slept.Round(0)) < time.Hour {
+		t.Fatal("time.Time's layout changed: this test needs another way to age its wall clock")
+	}
+	if younger(slept, feeAge) {
+		t.Error("an hour's sleep: the fee still counts as a new one")
+	}
+}
+
+// TestCoinPageNoFeeShown: a send goes out only at a fee on the screen. While
+// the fee is asked for, Send is disabled; after it failed, a click asks again
+// and shows the error; the click after the fee is drawn sends, at its rate.
+func TestCoinPageNoFeeShown(t *testing.T) {
+	form := func(f *fakeCoins) *CoinPage {
+		pg := testPage(t, f, values.StrSend)
+		pg.address.Editor.SetText("addr")
+		pg.amount.Editor.SetText("0.01")
+		pg.startup.Editor.SetText("pass")
+		frame(pg)
+		return pg
+	}
+	click := func(pg *CoinPage) {
+		pg.send.Click()
+		frame(pg)
+		settle(t, pg)
+	}
+	setFee := func(f *fakeCoins, fee func(uint64) (uint64, uint64, error)) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		f.fee = fee
+	}
+
+	release := make(chan struct{})
+	f := &fakeCoins{running: true, sendTxid: "txid", fee: func(uint64) (uint64, uint64, error) { <-release; return 9, 7, nil }}
+	pg := form(f)
+	if pg.send.Enabled() {
+		t.Error("fee asked for: Send enabled")
+	}
+	click(pg) // the button widget takes a click while disabled
+	close(release)
+	drawFee(t, pg)
+	if n := f.askCount(); n != 1 || len(f.sent()) != 0 {
+		t.Errorf("clicked while the fee is asked for: %d estimates, sends %q; want 1, none", n, f.sent())
+	}
+	if !pg.send.Enabled() || pg.startup.Editor.Text() != "pass" {
+		t.Errorf("fee shown: Send enabled %v, startup password %q; want true, kept", pg.send.Enabled(), pg.startup.Editor.Text())
+	}
+	// The form changes in the frame that handles the click.
+	setFee(f, func(uint64) (uint64, uint64, error) { return 9, 8, nil })
+	pg.amount.Editor.SetText("0.02")
+	click(pg)
+	drawFee(t, pg)
+	if len(f.sent()) != 0 {
+		t.Errorf("clicked as the form changed: sends %q, want none", f.sent())
+	}
+	click(pg)
+	if want := []string{"addr 2000000 false 8 pass"}; !slices.Equal(f.sent(), want) {
+		t.Errorf("clicked at the fee shown: sends %q, want %q", f.sent(), want)
+	}
+
+	// An earlier form's answer does not end the wait for the later one's.
+	first, second := make(chan struct{}), make(chan struct{})
+	f = &fakeCoins{running: true, fee: func(atoms uint64) (uint64, uint64, error) {
+		if atoms == 1000000 {
+			<-first
+			return 1, 1, nil
+		}
+		<-second
+		return 2, 2, nil
+	}}
+	pg = form(f)
+	pg.amount.Editor.SetText("0.02")
+	frame(pg)
+	waitFor(t, "two estimates not asked for", func() bool { return f.askCount() == 2 })
+	close(first)
+	time.Sleep(50 * time.Millisecond) // its answer comes off the frame
+	frame(pg)
+	if pg.send.Enabled() {
+		t.Error("an earlier form's fee answered: Send enabled")
+	}
+	close(second)
+	drawFee(t, pg)
+
+	f = &fakeCoins{running: true, sendTxid: "txid", fee: func(uint64) (uint64, uint64, error) { return 0, 0, errors.New("no rate") }}
+	pg = form(f)
+	drawFee(t, pg)
+	if got := errShown(pg); got != "" || !pg.send.Enabled() {
+		t.Errorf("estimate failed: error line %q, Send enabled %v; want none before a click, true", got, pg.send.Enabled())
+	}
+	click(pg)
+	drawFee(t, pg)
+	if n, got := f.askCount(), errShown(pg); n != 2 || got != "no rate" || len(f.sent()) != 0 {
+		t.Errorf("clicked after a failed estimate: %d estimates, error line %q, sends %q; want 2, its error, none", n, got, f.sent())
+	}
+	// A minute goes by from the failure, not from the asking, before the page
+	// asks by itself: a slow failure would keep Send disabled.
+	pg.feeAsked = time.Now().Add(-feeAge)
+	setFee(f, func(uint64) (uint64, uint64, error) {
+		pg.mu.Lock()
+		pg.feeAsked = time.Now().Add(-feeAge) // the estimate took a minute
+		pg.mu.Unlock()
+		return 0, 0, errors.New("no rate")
+	})
+	drawFee(t, pg)
+	frame(pg)
+	if n := f.askCount(); n != 3 || !pg.send.Enabled() {
+		t.Errorf("a slow estimate failed: %d estimates, Send enabled %v; want 3, true", n, pg.send.Enabled())
+	}
+	// The last send's error stays until a click asks again, then gives way,
+	// also in the frame in which the page asks by itself.
+	for _, ago := range []time.Duration{0, feeAge} {
+		pg.mu.Lock()
+		pg.sendErr, pg.feeAsked = "refused", time.Now().Add(-ago)
+		pg.mu.Unlock()
+		if got := errShown(pg); got != "refused" {
+			t.Errorf("a send refused before: error line %q, want refused", got)
+		}
+		n := f.askCount()
+		click(pg)
+		drawFee(t, pg)
+		if got := f.askCount(); got != n+1 {
+			t.Errorf("clicked, the fee asked for %v ago: asked for %d times more, want once", ago, got-n)
+		}
+		if got := errShown(pg); got != "no rate" {
+			t.Errorf("clicked, the fee asked for %v ago, the estimate failing: error line %q, want its error", ago, got)
+		}
+	}
+	// An error with a field takes the line's place.
+	setFee(f, func(uint64) (uint64, uint64, error) { return 0, 0, libwallet.ErrTradingInsufficientFunds })
+	click(pg)
+	drawFee(t, pg)
+	if got := errShown(pg); got != "" || !pg.amount.HasError() {
+		t.Errorf("funds short after another error: error line %q, under the amount %v; want none, true", got, pg.amount.HasError())
+	}
+	setFee(f, func(uint64) (uint64, uint64, error) { return 9, 6, nil })
+	click(pg)
+	drawFee(t, pg)
+	if got := errShown(pg); got != "" || len(f.sent()) != 0 {
+		t.Errorf("clicked again, the fee there now: error line %q, sends %q; want none, none", got, f.sent())
+	}
+	click(pg)
+	if want := []string{"addr 1000000 false 6 pass"}; !slices.Equal(f.sent(), want) {
+		t.Errorf("clicked at the fee shown after a failure: sends %q, want %q", f.sent(), want)
+	}
+
+	// Clicked while the fee is asked for, Send disabled: nothing changes.
+	for _, refused := range []string{"", "refused"} {
+		release := make(chan struct{})
+		setFee(f, func(uint64) (uint64, uint64, error) { <-release; return 0, 0, errors.New("no rate") })
+		pg = form(f)
+		pg.mu.Lock()
+		pg.sendErr = refused
+		pg.mu.Unlock()
+		click(pg)
+		close(release)
+		drawFee(t, pg)
+		if got := errShown(pg); got != refused {
+			t.Errorf("clicked while asked for: error line %q, want %q as before", got, refused)
+		}
+	}
+
+	// A fee that came since: a later failure waits for a click of its own.
+	setFee(f, func(uint64) (uint64, uint64, error) { return 0, 0, errors.New("no rate") })
+	pg = form(f)
+	drawFee(t, pg)
+	click(pg)
+	drawFee(t, pg)
+	for _, fail := range []bool{false, true} {
+		setFee(f, func(uint64) (uint64, uint64, error) {
+			if fail {
+				return 0, 0, errors.New("no rate")
+			}
+			return 9, 6, nil
+		})
+		pg.mu.Lock()
+		pg.feeAsked = time.Now().Add(-feeAge)
+		pg.mu.Unlock()
+		drawFee(t, pg)
+		if got := errShown(pg); got != "" {
+			t.Errorf("clicked before the fee came, a refresh failing %v: error line %q, want none", fail, got)
+		}
+	}
+
+	// Changing the form takes the failed estimate's error away.
+	pg = form(f)
+	drawFee(t, pg)
+	click(pg)
+	drawFee(t, pg)
+	pg.amount.Editor.SetText("0.03")
+	drawFee(t, pg)
+	if got := errShown(pg); got != "" {
+		t.Errorf("form changed after a failed estimate: error line %q, want none", got)
+	}
+}
+
+// TestCoinPageFeeRefresh: a fee shown for a minute is asked for again and
+// stays until the answer; one twice as old, as after the computer slept, or
+// from before the clock was set back, is neither shown nor paid.
+func TestCoinPageFeeRefresh(t *testing.T) {
+	release := make(chan struct{})
+	f := &fakeCoins{running: true, sendTxid: "txid", fee: func(uint64) (uint64, uint64, error) { return 1, 1, nil }}
+	pg := testPage(t, f, values.StrSend)
+	pg.address.Editor.SetText("addr")
+	pg.amount.Editor.SetText("0.01")
+	frame(pg)
+	const first, second = "0.00000001 BTC", "0.00000002 BTC"
+	waitFor(t, "no fee shown", func() bool { return feeLine(pg) == first })
+	f.mu.Lock()
+	f.fee = func(uint64) (uint64, uint64, error) { <-release; return 2, 2, nil }
+	f.mu.Unlock()
+	age := func(d time.Duration) {
+		pg.mu.Lock()
+		defer pg.mu.Unlock()
+		pg.feeAsked = time.Now().Add(-d)
+		pg.quote.at = pg.feeAsked
+	}
+
+	age(feeAge - 5*time.Second)
+	frame(pg)
+	time.Sleep(50 * time.Millisecond) // an estimate runs off the frame
+	if n := f.askCount(); n != 1 {
+		t.Fatalf("a fee under a minute old: asked for %d times, want 1", n)
+	}
+	age(feeAge)
+	frame(pg)
+	waitFor(t, "a fee a minute old: not asked for again", func() bool { return f.askCount() == 2 })
+	if got := feeLine(pg); got != first {
+		t.Errorf("fee asked for again: %q shown until the answer, want %q", got, first)
+	}
+	if !pg.send.Enabled() {
+		t.Error("fee asked for again, the last one shown: Send disabled")
+	}
+	// A slow answer: asked for again meanwhile, it would never be the last.
+	age(feeAge)
+	frame(pg)
+	time.Sleep(50 * time.Millisecond)
+	if n := f.askCount(); n != 2 {
+		t.Errorf("a minute into the second estimate: asked for %d times, want 2", n)
+	}
+	answered := time.Now()
+	close(release)
+	waitFor(t, "the second estimate not shown", func() bool { return feeLine(pg) == second })
+	pg.mu.Lock()
+	if !pg.quote.at.Before(answered) {
+		t.Error("a fee's age counts from its answer, want from when it was asked for")
+	}
+	pg.mu.Unlock()
+
+	for _, c := range []struct {
+		name string
+		age  time.Duration
+	}{{"two minutes old", 2 * feeAge}, {"from before the clock was set back", -time.Hour}} {
+		age(c.age)
+		if got := feeLine(pg); got != "" {
+			t.Errorf("a fee %s: %q shown, want none", c.name, got)
+		}
+		if got, _ := pg.sendLines(); got != "" {
+			t.Errorf("a fee %s: %q drawn, want none", c.name, got)
+		}
+		n := f.askCount()
+		frame(pg)
+		waitFor(t, "a fee "+c.name+": not asked for again", func() bool { return f.askCount() == n+1 })
+		waitFor(t, "a fee "+c.name+": no new one shown", func() bool { return feeLine(pg) == second })
+	}
+
+	// Nor paid: a click sends nothing until the new fee is drawn.
+	for i, d := range []time.Duration{2 * feeAge, -time.Hour} {
+		pg.address.Editor.SetText("addr")
+		pg.amount.Editor.SetText("0.01")
+		pg.startup.Editor.SetText("pass")
+		drawFee(t, pg)
+		wait := make(chan struct{})
+		f.mu.Lock()
+		f.fee = func(uint64) (uint64, uint64, error) { <-wait; return 9, 9, nil }
+		f.mu.Unlock()
+		age(d)
+		frame(pg)
+		if pg.send.Enabled() {
+			t.Errorf("a fee aged %v, asked for again: Send enabled", d)
+		}
+		pg.send.Click()
+		frame(pg)
+		settle(t, pg)
+		close(wait)
+		drawFee(t, pg)
+		if got := f.sent(); len(got) != i {
+			t.Errorf("a fee aged %v clicked: sends %q, want no new one", d, got)
+		}
+		pg.send.Click()
+		frame(pg)
+		settle(t, pg)
+		if got := f.sent(); len(got) != i+1 || got[i] != "addr 1000000 false 9 pass" {
+			t.Errorf("the fee asked for again clicked: sends %q, want one more, at 9", got)
+		}
+	}
+
+	// A refresh that fails takes the fee away.
+	pg.address.Editor.SetText("addr")
+	pg.amount.Editor.SetText("0.01")
+	drawFee(t, pg)
+	f.mu.Lock()
+	f.fee = func(uint64) (uint64, uint64, error) { return 0, 0, errors.New("no rate") }
+	f.mu.Unlock()
+	age(feeAge)
+	drawFee(t, pg)
+	if got := feeLine(pg); got != "" {
+		t.Errorf("the refresh failed: %q shown, want none", got)
+	}
+}
+
+// TestCoinPageDrawnFee: a click made on a fee that was replaced, or got too
+// old, before the frame that handles it sends nothing; the next click, made on
+// the fee drawn then, does. A new estimate of the same fee does not stop it.
+func TestCoinPageDrawnFee(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		now   feeQuote
+		age   time.Duration
+		sends []string
+	}{
+		{"same fee", feeQuote{line: "fee", rate: 7}, 0, []string{"addr 1000000 false 7 pass"}},
+		{"another fee", feeQuote{line: "more", rate: 7}, 0, nil},
+		{"another rate", feeQuote{line: "fee", rate: 8}, 0, nil},
+		{"too old", feeQuote{line: "fee", rate: 7}, 2 * feeAge, nil},
+		{"none drawn", feeQuote{line: "fee", rate: 7}, 0, nil},
+	} {
+		// The form's own estimate does not answer: the test sets the fees.
+		wait := make(chan struct{})
+		f := &fakeCoins{running: true, sendTxid: "txid", fee: func(uint64) (uint64, uint64, error) { <-wait; return 0, 0, errors.New("late") }}
+		pg := testPage(t, f, values.StrSend)
+		pg.address.Editor.SetText("addr")
+		pg.amount.Editor.SetText("0.01")
+		pg.startup.Editor.SetText("pass")
+		frame(pg)
+		set := func(q feeQuote, age time.Duration) {
+			q.at = time.Now().Add(-age)
+			pg.mu.Lock()
+			pg.quote = &q
+			pg.mu.Unlock()
+		}
+		if c.name != "none drawn" {
+			set(feeQuote{line: "fee", rate: 7}, 0)
+		} else { // Send is enabled with no fee once an estimate has failed
+			pg.mu.Lock()
+			pg.feeWait = false
+			pg.mu.Unlock()
+		}
+		frame(pg)
+		if !pg.send.Enabled() {
+			t.Fatalf("%s: Send disabled before the click", c.name)
+		}
+		set(c.now, c.age)
+		pg.send.Click()
+		frame(pg)
+		settle(t, pg)
+		if got := f.sent(); !slices.Equal(got, c.sends) {
+			t.Errorf("%s: sends %q, want %q", c.name, got, c.sends)
+		}
+		if c.sends == nil {
+			set(c.now, 0)
+			frame(pg)
+			pg.send.Click()
+			frame(pg)
+			settle(t, pg)
+			if got, want := f.sent(), []string{fmt.Sprintf("addr 1000000 false %d pass", c.now.rate)}; !slices.Equal(got, want) {
+				t.Errorf("%s, clicked again on it: sends %q, want %q", c.name, got, want)
+			}
+		}
+		close(wait)
+	}
+}
+
+// TestCoinPageNoRefreshSending: a fee that turns a minute old during a send is
+// asked for again only after it: the coins the send took would read as funds
+// short.
+func TestCoinPageNoRefreshSending(t *testing.T) {
+	f := &fakeCoins{running: true, sendErr: errors.New("refused"), sendGate: make(chan struct{})}
+	pg := testPage(t, f, values.StrSend)
+	pg.address.Editor.SetText("addr")
+	pg.amount.Editor.SetText("0.01")
+	pg.startup.Editor.SetText("pass")
+	drawFee(t, pg)
+	pg.send.Click()
+	frame(pg)
+	waitFor(t, "nothing sent", func() bool { return len(f.sent()) == 1 })
+	pg.feeAsked = time.Now().Add(-feeAge)
+	frame(pg)
+	time.Sleep(50 * time.Millisecond) // an estimate runs off the frame
+	if n := f.askCount(); n != 1 {
+		t.Errorf("a fee a minute old during a send: asked for %d times, want 1", n)
+	}
+	close(f.sendGate)
+	settle(t, pg)
+	waitFor(t, "after the send: not asked for again", func() bool { return f.askCount() == 2 })
+}
+
+// TestCoinPageRefreshClearsErr: funds short, then a deposit: the refreshed fee
+// takes the error under the amount away.
+func TestCoinPageRefreshClearsErr(t *testing.T) {
+	f := &fakeCoins{running: true, fee: func(uint64) (uint64, uint64, error) { return 0, 0, libwallet.ErrTradingInsufficientFunds }}
+	pg := testPage(t, f, values.StrSend)
+	pg.address.Editor.SetText("addr")
+	pg.amount.Editor.SetText("0.01")
+	frame(pg)
+	waitFor(t, "funds short: no error under the amount", func() bool { frame(pg); return pg.amount.HasError() })
+	if got := feeLine(pg); got != "" {
+		t.Errorf("funds short: fee %q shown", got)
+	}
+	refresh := func(fee func(uint64) (uint64, uint64, error)) {
+		f.mu.Lock()
+		f.fee = fee
+		f.mu.Unlock()
+		pg.feeAsked = time.Now().Add(-feeAge)
+		drawFee(t, pg)
+	}
+	refresh(func(uint64) (uint64, uint64, error) { return 0, 0, errors.New("no rate") })
+	if !pg.amount.HasError() {
+		t.Error("a refresh failing for another reason: the funds error gone")
+	}
+	refresh(nil)
+	if feeLine(pg) == "" || pg.amount.HasError() {
+		t.Errorf("funds there: fee %q, the error kept %v; want a fee, false", feeLine(pg), pg.amount.HasError())
+	}
+
+	// Once only: a send's refusal after it stays, one set in the same frame too.
+	f.sendErr = libwallet.ErrTradingInsufficientFunds
+	fillSend(t, pg, "pass")
+	settle(t, pg)
+	frame(pg)
+	frame(pg)
+	if !pg.amount.HasError() {
+		t.Error("a send refused after the refresh: its error gone")
+	}
+	pg.amount.SetError("")
+	pg.mu.Lock()
+	pg.clearErrs, pg.amountErr = true, "refused"
+	pg.mu.Unlock()
+	frame(pg)
+	if !pg.amount.HasError() {
+		t.Error("a send refused as a refresh answers: its error gone")
 	}
 }
 
@@ -457,7 +1056,7 @@ func TestCoinPageReadLoop(t *testing.T) {
 // address field, from the estimate or the send; any other send error shows
 // as the form's error line.
 func TestCoinPageErrors(t *testing.T) {
-	f := &fakeCoins{running: true, wallet: &libwallet.CoinWallet{Available: 1e8}, fee: func(uint64) (uint64, bool, error) { return 0, false, nil }}
+	f := &fakeCoins{running: true, wallet: &libwallet.CoinWallet{Available: 1e8}, fee: func(uint64) (uint64, uint64, error) { return 0, 0, errors.New(utils.ErrInvalidAddress) }}
 	pg := testPage(t, f, values.StrSend)
 	pg.address.Editor.SetText("not an address")
 	pg.amount.Editor.SetText("0.01")
@@ -480,7 +1079,7 @@ func TestCoinPageErrors(t *testing.T) {
 	}
 
 	f.mu.Lock()
-	f.fee = func(uint64) (uint64, bool, error) { return 0, false, libwallet.ErrTradingInsufficientFunds }
+	f.fee = func(uint64) (uint64, uint64, error) { return 0, 0, libwallet.ErrTradingInsufficientFunds }
 	f.mu.Unlock()
 	pg.amount.Editor.SetText("2")
 	frame(pg)
@@ -503,7 +1102,7 @@ func TestCoinPageErrors(t *testing.T) {
 		f.mu.Unlock()
 		pg.address.SetError("")
 		pg.amount.SetError("")
-		fillSend(pg, "pass")
+		fillSend(t, pg, "pass")
 		settle(t, pg)
 		pg.mu.Lock()
 		line := pg.sendErr != ""
@@ -586,14 +1185,14 @@ func TestCoinPageSendGuards(t *testing.T) {
 
 	gate := make(chan struct{})
 	f.sendGate = gate
-	fillSend(pg, "pass")
+	fillSend(t, pg, "pass")
 	waitFor(t, "send not started", func() bool { return len(f.sent()) > 0 })
 	frame(pg)
 	if pg.send.Enabled() {
 		t.Error("send running: Send enabled")
 	}
 	pg.startup.Editor.SetText("pass")
-	pg.send.Click() // a disabled button still takes the click: the send guard drops it
+	pg.send.Click() // the button widget takes a click while disabled: the page drops it
 	frame(pg)
 	close(gate)
 	settle(t, pg)
@@ -683,7 +1282,7 @@ func TestCoinPageWakes(t *testing.T) {
 	}{
 		{"tab switch", func() { pg.SelectTab(values.StrTransactions) }},
 		{"page click", func() { pg.nextPage.Click(); frame(pg) }},
-		{"send", func() { fillSend(pg, "pass"); settle(t, pg) }},
+		{"send", func() { fillSend(t, pg, "pass"); settle(t, pg) }},
 		{"Next address", func() { pg.nextAddr.Click(); frame(pg) }},
 	} {
 		n := settledReads(t, f)
@@ -702,7 +1301,7 @@ func TestCoinPageWakes(t *testing.T) {
 // TestCoinPageFeeForm: the estimate follows "Subtract fee" alone, and the fee
 // line clears while the amount does not parse or the address is empty.
 func TestCoinPageFeeForm(t *testing.T) {
-	f := &fakeCoins{running: true, fee: func(uint64) (uint64, bool, error) { return 5, true, nil }}
+	f := &fakeCoins{running: true, fee: func(uint64) (uint64, uint64, error) { return 5, 1, nil }}
 	pg := testPage(t, f, values.StrSend)
 	pg.address.Editor.SetText("addr")
 	pg.amount.Editor.SetText("0.01")
@@ -718,11 +1317,7 @@ func TestCoinPageFeeForm(t *testing.T) {
 	pg.subtract.Value = true
 	frame(pg)
 	waitFor(t, "subtract: not estimated again", asks("1000000 false", "1000000 true"))
-	fee := func() string {
-		pg.mu.Lock()
-		defer pg.mu.Unlock()
-		return pg.fee
-	}
+	fee := func() string { return feeLine(pg) }
 	waitFor(t, "no fee shown", func() bool { return fee() != "" })
 	for _, c := range []struct{ name, addr, amount string }{{"bad amount", "addr", "abc"}, {"no address", "", "0.01"}} {
 		pg.address.Editor.SetText("addr")
@@ -731,7 +1326,15 @@ func TestCoinPageFeeForm(t *testing.T) {
 		waitFor(t, c.name+": no fee before", func() bool { return fee() != "" })
 		pg.address.Editor.SetText(c.addr)
 		pg.amount.Editor.SetText(c.amount)
+		n := f.askCount()
 		frame(pg)
+		if !pg.send.Enabled() {
+			t.Errorf("%s: Send disabled, so a click shows no error", c.name)
+		}
+		time.Sleep(50 * time.Millisecond) // an estimate runs off the frame
+		if got := f.askCount(); got != n {
+			t.Errorf("%s: a fee asked for", c.name)
+		}
 		if got := fee(); got != "" {
 			t.Errorf("%s: fee line %q kept", c.name, got)
 		}
@@ -745,7 +1348,7 @@ func TestCoinPageStartupCheckErr(t *testing.T) {
 	failed := errors.New("config read failed")
 	f := &fakeCoins{running: true, wallet: &libwallet.CoinWallet{Available: 1e8}, verifyErr: failed}
 	pg := testPage(t, f, values.StrSend)
-	fillSend(pg, "pass")
+	fillSend(t, pg, "pass")
 	settle(t, pg)
 	pg.mu.Lock()
 	line := pg.sendErr

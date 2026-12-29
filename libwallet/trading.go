@@ -383,12 +383,13 @@ func (mgr *AssetsManager) discover(c accountFinder, appPW []byte, progress func(
 	}
 	if found && !held {
 		// shortcut: a stop between the discovery and this leaves renewal
-		// off, as a later start finds the account held; the Bond screen's
-		// renewal switch turns it on. The live bonds discovery lists for the
-		// account, which a found one holds: core's database, and its expired
-		// list, can also hold the bonds of a key it skipped, whose coin is not
-		// this account's.
-		renewalOn(c, x.Auth.LiveBonds, host)
+		// off, as a later start finds the account held; so does a server that
+		// raises its bond amount in between, as core then refuses the limit.
+		// The Bond screen's renewal switch turns it on. The live bonds
+		// discovery lists for the account, which a found one holds: core's
+		// database, and its expired list, can also hold the bonds of a key it
+		// skipped, whose coin is not this account's.
+		renewalOn(c, x, host)
 	}
 	if err := mgr.params.DB.Set(appConfigBucketName, tradingDiscoveredKey, true); err != nil {
 		return fmt.Errorf("marking the VARDEX account restored: %w", err)
@@ -413,16 +414,24 @@ type bondRenewer interface {
 }
 
 // renewalOn sets a discovered account's target tier to 1 in the asset of its
-// bond; a failure is only logged: the bonds found are kept either way.
-func renewalOn(c bondRenewer, bonds []*db.Bond, host string) {
+// bond, with the Bond page's limit on what bonds hold; a failure is only
+// logged: the bonds found are kept either way.
+func renewalOn(c bondRenewer, x *core.Exchange, host string) {
 	// Discovery leaves the account's bond asset 0, which is BTC's.
-	assetID, ok := bondAssetToRenew(bonds)
+	assetID, ok := bondAssetToRenew(x.Auth.LiveBonds)
 	if !ok {
 		log.Warnf("The restored VARDEX account holds no bond to renew")
 		return
 	}
 	tier := uint64(1)
-	if err := c.UpdateBondOptions(&core.BondOptionsForm{Host: host, TargetTier: &tier, BondAssetID: &assetID}); err != nil {
+	form := &core.BondOptionsForm{Host: host, TargetTier: &tier, BondAssetID: &assetID}
+	// Without one core's own limit applies, which a bond from before the server
+	// lowered its amount can fill, so that nothing is renewed.
+	if a := x.BondAssets[dex.BipIDSymbol(assetID)]; a != nil && a.ID == assetID && a.Amt > 0 && a.Amt <= maxBondAtoms {
+		_, held := bonded(x, a)
+		form.MaxBondedAmt = bondCap(&BondChoice{Amount: a.Amt, Held: held}, tier, x.Auth.PenaltyComps)
+	}
+	if err := c.UpdateBondOptions(form); err != nil {
 		log.Errorf("Turning bond renewal on for the restored VARDEX account: %v", err)
 	}
 }

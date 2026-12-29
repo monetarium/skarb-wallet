@@ -1275,10 +1275,19 @@ func dexServer(t *testing.T, start bool) {
 	waitFor(t, fmt.Sprintf("the VARDEX server up=%v", start), time.Minute, func() bool {
 		return dexServerUp() == start
 	})
+	if start { // its admin port, which dexadm asks, opens after the clients' one
+		waitFor(t, "the VARDEX server's admin port", time.Minute, func() bool {
+			return portOpen("127.0.0.1:16542")
+		})
+	}
 }
 
 func dexServerUp() bool {
-	conn, err := net.DialTimeout("tcp", vardexHosts[utils.Simulation], time.Second)
+	return portOpen(vardexHosts[utils.Simulation])
+}
+
+func portOpen(addr string) bool {
+	conn, err := net.DialTimeout("tcp", addr, time.Second)
 	if err == nil {
 		conn.Close()
 	}
@@ -2151,10 +2160,9 @@ func TestTradingOffReset(t *testing.T) {
 // TestTradingOffResetResendsCancel: with trading off and an order booked, a
 // reset check's blind cancel is lost (the server stops before the cancel's
 // epoch closes), so the server still books the order when it is back. A check
-// two epochs after the first restarts the kept core, whose login would not
-// send the cancel again, but not with a wrong startup passphrase, and the new
-// core's login does: the order goes off
-// the book within 30 seconds, well before the server's start-up timeout for
+// two epochs after the first restarts the kept core, but not with a wrong
+// startup passphrase, and the new core's login sends the cancel again: the
+// order goes off the book within 30 seconds, well before the server's start-up timeout for
 // an account that does not log in.
 func TestTradingOffResetResendsCancel(t *testing.T) {
 	mgr, _, check := tradingOffWithOrder(t)

@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 	"unicode"
 
 	"gioui.org/font"
@@ -42,8 +43,8 @@ type coinBackend interface {
 	TradingCoinWallet(symbol string) (*libwallet.CoinWallet, error)
 	TradingCoinTxs(symbol string, n int, before string) ([]libwallet.CoinTx, error)
 	TradingCoinNextAddress(symbol string) (string, error)
-	TradingCoinSendFee(symbol, address string, atoms uint64, subtract bool) (uint64, bool, error)
-	TradingCoinSend(symbol, address string, atoms uint64, subtract bool, startupPass string) (string, error)
+	TradingCoinSendFee(symbol, address string, atoms uint64, subtract bool) (fee, rate uint64, err error)
+	TradingCoinSend(symbol, address string, atoms uint64, subtract bool, rate uint64, startupPass string) (string, error)
 	VerifyStartupPassphrase(pass string) error
 }
 
@@ -57,6 +58,25 @@ type coinState struct {
 	more bool
 	// before: the page of Transactions read, as pages holds it.
 	before string
+}
+
+// feeAge is how old a fee shown gets before the page asks for it again.
+const feeAge = time.Minute
+
+// feeQuote is a fee estimate: its line, and the rate it is at, which the send
+// pays.
+type feeQuote struct {
+	line string
+	rate uint64
+	at   time.Time // when it was asked for
+}
+
+// younger is whether at is less than d ago by the computer's clock, which,
+// unlike time.Since on its own, counts its sleep; a time ahead of the clock,
+// set back since, is not.
+func younger(at time.Time, d time.Duration) bool {
+	age := time.Now().Round(0).Sub(at.Round(0))
+	return age >= 0 && age < d
 }
 
 // CoinPage is a BTC or LTC wallet of core's: Info, Send, Receive and
@@ -79,14 +99,21 @@ type CoinPage struct {
 	qr    image.Image
 	qrFor string
 	// Send's state, set by its goroutines.
-	fee     string // the estimate's line
-	feeSeq  int    // the last estimate asked for
-	sendErr string
-	sending bool
+	quote    *feeQuote // the last estimate; nil with none for the form
+	drawn    *feeQuote // the one the last frame showed; the frame's alone
+	feeSeq   int       // the last estimate asked for
+	feeWait  bool      // it has not answered yet
+	feeAsked time.Time // when, or when it failed
+	feeErr   string    // its error, when it names no field
+	// feeClicked: Send was clicked with no fee shown, so feeErr shows.
+	feeClicked bool
+	sendErr    string
+	sending    bool
 	// The fields' errors and the form's clearing, set off the frame and
 	// applied on it: an editor is the frame's alone.
 	addrErr, amountErr, startupErr string
 	clearForm, clearStartup        bool
+	clearErrs                      bool // a refreshed fee: the form is good now
 
 	viewAll, copyAddr, nextAddr, prevPage, nextPage *cryptomaterial.Clickable
 	address, amount, startup                        cryptomaterial.Editor
@@ -263,11 +290,19 @@ func (pg *CoinPage) HandleUserInteractions(gtx C) {
 // the send.
 func (pg *CoinPage) handleSend(gtx C) {
 	pg.mu.Lock()
-	w, sending := pg.state.wallet, pg.sending
+	w, sending, feeWait, feeAsked := pg.state.wallet, pg.sending, pg.feeWait, pg.feeAsked
+	// Disabled too while a fee is asked for with none shown: a send goes out
+	// only at one on the screen.
+	defer func() {
+		pg.mu.Lock()
+		defer pg.mu.Unlock()
+		pg.send.SetEnabled(!pg.sending && (!pg.feeWait || pg.shownFee() != nil))
+	}()
 	addrErr, amountErr, startupErr, clear, clearStartup := pg.addrErr, pg.amountErr, pg.startupErr, pg.clearForm, pg.clearStartup
 	pg.addrErr, pg.amountErr, pg.startupErr, pg.clearForm, pg.clearStartup = "", "", "", false, false
+	clearErrs := pg.clearErrs
+	pg.clearErrs = false
 	pg.mu.Unlock()
-	pg.send.SetEnabled(!sending)
 	if clear {
 		pg.address.Editor.SetText("")
 		pg.amount.Editor.SetText("")
@@ -286,11 +321,17 @@ func (pg *CoinPage) handleSend(gtx C) {
 		pg.amount.SetError("")
 		pg.address.SetError("")
 		addrErr, amountErr = "", "" // of the form before the change
-		pg.estimateFee(addr)
+		pg.estimateFee(addr, false)
+	} else if !sending && !feeWait && !younger(feeAsked, feeAge) { // core can take a minute to answer
+		pg.estimateFee(addr, true)
 	}
 	if startup := pg.startup.Editor.Text(); startup != pg.lastStartup {
 		pg.lastStartup = startup
 		pg.startup.SetError("")
+	}
+	if clearErrs {
+		pg.amount.SetError("")
+		pg.address.SetError("")
 	}
 	if addrErr != "" {
 		pg.address.SetError(addrErr)
@@ -301,7 +342,9 @@ func (pg *CoinPage) handleSend(gtx C) {
 	if startupErr != "" {
 		pg.startup.SetError(startupErr)
 	}
-	if !pg.send.Clicked(gtx) {
+	// Clicked as drawn disabled, it does nothing: a send that ended since has
+	// yet to clear the form or show its error.
+	if !pg.send.Clicked(gtx) || !pg.send.Enabled() {
 		return
 	}
 	atoms, err := parseCoinAmount(pg.amount.Editor.Text())
@@ -316,14 +359,25 @@ func (pg *CoinPage) handleSend(gtx C) {
 	startup := pg.startup.Editor.Text()
 	subtract := pg.subtract.Value
 	pg.mu.Lock()
-	if pg.sending {
+	// No fee was on the screen, or it was replaced since the last frame or is
+	// too old: nothing is sent. This frame shows the fee there is, or asks for
+	// one, for another click.
+	quote, d := pg.shownFee(), pg.drawn
+	if quote == nil || d == nil || quote.line != d.line || quote.rate != d.rate {
+		if quote == nil {
+			pg.feeClicked, pg.sendErr = true, ""
+		}
+		ask := quote == nil && !pg.feeWait
 		pg.mu.Unlock()
+		if ask {
+			pg.estimateFee(addr, true)
+		}
 		return
 	}
 	pg.sending, pg.sendErr = true, ""
 	pg.mu.Unlock()
 	go func() {
-		txid, startupErr, err := sendCoins(pg.be, pg.symbol, addr, atoms, subtract, startup)
+		txid, startupErr, err := sendCoins(pg.be, pg.symbol, addr, atoms, subtract, quote.rate, startup)
 		pg.mu.Lock()
 		pg.sending = false
 		pg.startupErr = startupErr
@@ -357,45 +411,81 @@ func (pg *CoinPage) setFieldErr(err error) bool {
 	return true
 }
 
+// shownFee is the estimate Send shows, and a send now pays the rate of: none
+// for one its refresh has not replaced in time, as after the computer slept.
+// pg.mu is held.
+func (pg *CoinPage) shownFee() *feeQuote {
+	if pg.quote == nil || !younger(pg.quote.at, 2*feeAge) {
+		return nil
+	}
+	return pg.quote
+}
+
+// sendLines is the fee and the error line the Send tab draws now; a click can
+// send at that fee.
+func (pg *CoinPage) sendLines() (fee, failed string) {
+	pg.mu.Lock()
+	defer pg.mu.Unlock()
+	if pg.drawn = pg.shownFee(); pg.drawn != nil {
+		fee = pg.drawn.line
+	}
+	if pg.sendErr == "" && pg.feeClicked {
+		return fee, pg.feeErr
+	}
+	return fee, pg.sendErr
+}
+
 // sendCoins checks the startup password, a wrong one returned as its field's
-// error, then sends.
-func sendCoins(mgr coinBackend, symbol, addr string, atoms uint64, subtract bool, startup string) (txid, startupErr string, err error) {
+// error, then sends at rate, that of the fee shown.
+func sendCoins(mgr coinBackend, symbol, addr string, atoms uint64, subtract bool, rate uint64, startup string) (txid, startupErr string, err error) {
 	if err := mgr.VerifyStartupPassphrase(startup); err != nil {
 		if err.Error() != utils.ErrInvalidPassphrase {
 			return "", "", err
 		}
 		return "", values.String(values.StrTradingStartupInvalid), nil
 	}
-	txid, err = mgr.TradingCoinSend(symbol, addr, atoms, subtract, startup)
+	txid, err = mgr.TradingCoinSend(symbol, addr, atoms, subtract, rate, startup)
 	return txid, "", err
 }
 
 // estimateFee asks core for the fee of the send the form holds, off the
-// frame; a later estimate replaces it.
-func (pg *CoinPage) estimateFee(addr string) {
+// frame; a later estimate replaces it. With keep, the form as it was, the fee
+// shown stays until the answer.
+func (pg *CoinPage) estimateFee(addr string, keep bool) {
+	asked := time.Now()
 	atoms, err := parseCoinAmount(pg.amount.Editor.Text())
 	pg.mu.Lock()
+	pg.feeAsked = asked
 	pg.feeSeq++
 	seq := pg.feeSeq
-	pg.fee = ""
+	if !keep {
+		pg.quote, pg.feeErr, pg.feeClicked = nil, "", false
+	}
+	pg.feeWait = err == nil && addr != ""
+	ask := pg.feeWait
 	pg.mu.Unlock()
-	if err != nil || addr == "" {
+	if !ask {
 		return
 	}
 	subtract := pg.subtract.Value
 	go func() {
-		fee, valid, err := pg.be.TradingCoinSendFee(pg.symbol, addr, atoms, subtract)
-		line := ""
-		if err == nil && valid {
-			line = coinAmount(fee, pg.symbol)
-		}
-		if err == nil && !valid {
-			err = errors.New(utils.ErrInvalidAddress)
+		fee, rate, err := pg.be.TradingCoinSendFee(pg.symbol, addr, atoms, subtract)
+		var quote *feeQuote
+		if err == nil {
+			quote = &feeQuote{line: coinAmount(fee, pg.symbol), rate: rate, at: asked}
 		}
 		pg.mu.Lock()
 		if seq == pg.feeSeq {
-			pg.fee = line
-			pg.setFieldErr(err)
+			pg.quote, pg.feeWait, pg.feeErr = quote, false, ""
+			if err == nil {
+				pg.feeClicked = false
+			} else {
+				pg.feeAsked = time.Now() // else a slow failure is asked for again at once
+				if !pg.setFieldErr(err) {
+					pg.feeErr = errLine(err)
+				}
+			}
+			pg.clearErrs = keep && err == nil
 		}
 		pg.mu.Unlock()
 		pg.reload()
@@ -591,9 +681,7 @@ func (pg *CoinPage) layoutReceive(gtx C) D {
 }
 
 func (pg *CoinPage) layoutSend(gtx C) D {
-	pg.mu.Lock()
-	fee, sendErr := pg.fee, pg.sendErr
-	pg.mu.Unlock()
+	fee, sendErr := pg.sendLines()
 	gap := layout.Rigid(layout.Spacer{Height: values.MarginPadding12}.Layout)
 	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 		layout.Rigid(pg.heading(values.String(values.StrSend))),

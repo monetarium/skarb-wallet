@@ -14,11 +14,11 @@ func (mgr *AssetsManager) TradingCoinNextAddress(symbol string) (string, error) 
 	return "", ErrTradingNotAvailable
 }
 
-func (mgr *AssetsManager) TradingCoinSendFee(symbol, address string, atoms uint64, subtract bool) (uint64, bool, error) {
-	return 0, false, ErrTradingNotAvailable
+func (mgr *AssetsManager) TradingCoinSendFee(symbol, address string, atoms uint64, subtract bool) (fee, rate uint64, err error) {
+	return 0, 0, ErrTradingNotAvailable
 }
 
-func (mgr *AssetsManager) TradingCoinSend(symbol, address string, atoms uint64, subtract bool, startupPass string) (string, error) {
+func (mgr *AssetsManager) TradingCoinSend(symbol, address string, atoms uint64, subtract bool, rate uint64, startupPass string) (string, error) {
 	return "", ErrTradingNotAvailable
 }
 
