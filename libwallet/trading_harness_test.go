@@ -1323,9 +1323,9 @@ func (h *tradingHarness) restart(t *testing.T) *tradingHarness {
 	}
 	waitFor(t, "the restarted wallet synced", 2*time.Minute, func() bool { return w.IsSynced() })
 	c := mgr.dex.core
-	waitFor(t, "core's VAR wallet with peers", time.Minute, func() bool {
+	waitFor(t, "core's VAR wallet synced, with peers", time.Minute, func() bool {
 		st := c.WalletState(mon.BipID)
-		return st != nil && st.PeerCount > 0
+		return st != nil && st.Synced && st.PeerCount > 0
 	})
 	return &tradingHarness{mgr: mgr, w: w, acct: h.acct, core: c}
 }

@@ -359,13 +359,13 @@ func TestOrderFees(t *testing.T) {
 	if swap, failed := pg.feesShown(); swap != 0 || failed != "no fee rate" {
 		t.Errorf("a failed estimate: fee %d, line %q", swap, failed)
 	}
+	f.omu.Lock()
+	f.feeErr = nil // before the click, which asks again at once
+	f.omu.Unlock()
 	if n := click(); n != 0 {
 		t.Error("a failed estimate: a dialog")
 	}
-	f.omu.Lock()
-	f.feeErr = nil
-	f.omu.Unlock()
-	formSettle(t, pg) // the click asked again
+	formSettle(t, pg)
 	if swap, failed := pg.feesShown(); swap == 0 || failed != "" {
 		t.Errorf("asked again: fee %d, line %q", swap, failed)
 	}

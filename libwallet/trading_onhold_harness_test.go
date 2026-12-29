@@ -29,7 +29,7 @@ func TestSwapOnHold(t *testing.T) { testSwapOnHold(t, false) }
 // TestUnloadedStart: a start with the server in reach leaves the BTC wallet a
 // swap needs where it is, and makes the LTC one again.
 func TestUnloadedStart(t *testing.T) {
-	mgr, _ := unloadedWallets(t, false, true)
+	mgr, _ := unloadedWallets(t, false, true, false)
 	mgr.stopCore(false)
 	if err := mgr.StartTrading(unloadedStartup, nil); err != nil {
 		t.Fatal(err)
@@ -43,7 +43,7 @@ func TestUnloadedStart(t *testing.T) {
 // TestUnloadedTurnOn: the same for a turn-on on core's kept data, the wallets'
 // folders gone.
 func TestUnloadedTurnOn(t *testing.T) {
-	mgr, _ := unloadedWallets(t, true, true)
+	mgr, _ := unloadedWallets(t, true, true, false)
 	id := mgr.TradingWalletID()
 	mgr.stopCore(false)
 	if err := mgr.params.DB.Delete(appConfigBucketName, tradingWalletKey); err != nil {
