@@ -248,10 +248,14 @@ func testRepairStuck(t *testing.T, quote uint32) {
 	st := r.h.core.WalletState(quote)
 	stuck := &core.WalletState{Running: true, Open: true, PeerCount: 1, SyncStatus: st.SyncStatus}
 	stuckCore := &stuckStub{Core: r.h.core, id: quote, st: stuck}
-	for range stuckLooks + 1 {
-		r.h.mgr.dex.repair.look(quote, stuck, true)
+	run := func() (bool, error) {
+		// Anew each time: Skarb's own look, once a minute, sees the real wallet
+		// synced and ends the count.
+		for range stuckLooks + 1 {
+			r.h.mgr.dex.repair.look(quote, stuck, true)
+		}
+		return r.h.mgr.dex.repair.run(stuckCore, quote, []byte(hStartup), plenty, noDB)
 	}
-	run := func() (bool, error) { return r.h.mgr.dex.repair.run(stuckCore, quote, []byte(hStartup), plenty, noDB) }
 	if repaired, err := run(); repaired || !errors.Is(err, ErrTradingRepairOrders) {
 		t.Errorf("an order booked: %v, %v", repaired, err)
 	}
