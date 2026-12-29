@@ -25,8 +25,8 @@ const scanSpace = 1_000_000_000
 
 // A wallet's sync stands still after stuckLooks looks, stuckTick apart, with the
 // computer online and no new block; looks offline in between do not count. A
-// sound one gets headers every few
-// seconds and scans 2,000 blocks a minute, or in more on a slow line.
+// sound one gets headers every few seconds and scans 2,000 blocks a minute, or in
+// more on a slow line.
 //
 // A repaired wallet has synced once syncedLooks looks in a row found it so: the
 // LTC wallet reports a batch of 2,000 blocks before it has scanned it.
@@ -53,6 +53,69 @@ type repairState struct {
 	// the sync.
 	repaired map[uint32][]string
 	looks    map[uint32]syncLook
+
+	// waiting is whether a turn-on waits for the wallets' syncs: one repair at a
+	// time then runs beside it, the turn-on lock held by the wait.
+	waiting bool
+	beside  chan struct{} // closed as that repair ends; nil with none
+	turns   int           // the begins and ends of such repairs
+}
+
+// startBeside starts a repair beside a turn-on's wait, which does not end before
+// end is called. ok is false with no such wait, or another repair in it.
+func (r *repairState) startBeside() (end func(), ok bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.waiting || r.beside != nil {
+		return nil, false
+	}
+	done := make(chan struct{})
+	r.beside = done
+	r.turns++
+	return func() {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		r.beside = nil
+		r.turns++
+		close(done)
+	}, true
+}
+
+// startWait lets repairs in beside a turn-on's wait.
+func (r *repairState) startWait() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.waiting = true
+}
+
+func (r *repairState) turn() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.turns
+}
+
+// endWait ends the wait, unless a repair runs or ran since turn: the states read
+// since are then of a wallet that is gone.
+func (r *repairState) endWait(turn int) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.beside != nil || r.turns != turn {
+		return false
+	}
+	r.waiting = false
+	return true
+}
+
+// quitWait ends the wait as core stopped, once the repair beside it returned: a
+// shutdown closes the databases after the turn-on lock is free.
+func (r *repairState) quitWait() {
+	r.mu.Lock()
+	r.waiting = false
+	beside := r.beside
+	r.mu.Unlock()
+	if beside != nil {
+		<-beside
+	}
 }
 
 // syncLook is a height, how many looks in a row found the wallet at it, and how
@@ -104,16 +167,17 @@ func (mgr *AssetsManager) TradingWalletRepair(symbol string) WalletRepair {
 // false for a wallet that only had to be opened. The new wallet still has to
 // sync. Core checks the startup passphrase, its app password.
 //
-// It holds the turn-on lock: an order that a login loads meanwhile would be left
-// out until the next start.
+// No login runs beside it: an order that one loads meanwhile would be left out
+// until the next start.
 func (mgr *AssetsManager) RepairTradingWallet(symbol, startupPass string) (repaired bool, err error) {
 	if startupPass == "" {
 		return false, ErrStartupPassphraseRequired
 	}
-	if !mgr.dex.turnOn.TryLock() {
+	unlock, ok := mgr.lockRepair()
+	if !ok {
 		return false, ErrTradingTurningOn
 	}
-	defer mgr.dex.turnOn.Unlock()
+	defer unlock()
 	c, id, err := mgr.coinCore(symbol)
 	if err != nil {
 		return false, err
@@ -130,6 +194,16 @@ func (mgr *AssetsManager) RepairTradingWallet(symbol, startupPass string) (repai
 	})
 	log.Infof("Repair of the DEX's %s wallet: made again %v, error: %v", symbol, repaired, err)
 	return repaired, err
+}
+
+// lockRepair keeps logins, turn-ons, resets and other repairs out until unlock. A
+// turn-on that only waits for the wallets' syncs lets it in: with a stuck wallet
+// that wait has no other end.
+func (mgr *AssetsManager) lockRepair() (unlock func(), ok bool) {
+	if mgr.dex.turnOn.TryLock() {
+		return mgr.dex.turnOn.Unlock, true
+	}
+	return mgr.dex.repair.startBeside()
 }
 
 // closedWallet is whether core can do nothing with the wallet: not connected,

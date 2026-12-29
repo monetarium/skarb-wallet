@@ -10,6 +10,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -20,6 +22,10 @@ import (
 	"decred.org/dcrdex/dex"
 	"decred.org/dcrdex/dex/config"
 	"decred.org/dcrdex/dex/order"
+
+	"github.com/monetarium/skarb-wallet/libwallet/assets/dcr"
+	sharedW "github.com/monetarium/skarb-wallet/libwallet/assets/wallet"
+	"github.com/monetarium/skarb-wallet/libwallet/utils"
 )
 
 // repairRig is a swapRig against BTC or LTC, core's native wallet of which
@@ -351,5 +357,113 @@ func testRepairFiles(t *testing.T, quote uint32) {
 			t.Errorf("%s: state %d", when, got)
 		}
 		r.synced(when)
+	}
+}
+
+// TestRepairCutShortTurnOn: a restore's turn-on is cut short at the wallets'
+// sync, and BTC's last block headers are then damaged, so that its sync stands
+// still, here by looks told to Skarb. The next start waits for it, holding the
+// turn-on lock; the repair runs beside that wait, and the restore then finds the
+// account and its bond.
+func TestRepairCutShortTurnOn(t *testing.T) {
+	old := newTradingHarness(t)
+	old.postBond(t)
+	bond := old.bondIDs(t)
+	seed, err := old.w.DecryptSeed(hSpend)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shutdown(old.mgr)
+
+	mgr := newHarnessManager(t)
+	rw := restoreSynced(t, mgr, "restored", seed)
+	var cut sync.Once
+	turnOn := make(chan error, 1)
+	go func() {
+		turnOn <- mgr.TurnOnTrading(rw.GetWalletID(), hSpend, hStartup, func(p TradingProgress) {
+			if slices.ContainsFunc(p.Syncs, func(s WalletSync) bool { return s.Symbol == "BTC" && s.Synced }) {
+				cut.Do(func() {
+					done := mgr.coreDone()
+					go shutdown(mgr)
+					<-done
+				})
+			}
+		})
+	}()
+	select {
+	case err := <-turnOn:
+		if err == nil {
+			t.Fatal("the turn-on finished")
+		}
+	case <-time.After(5 * time.Minute):
+		t.Fatal("the turn-on cut short did not return")
+	}
+	shutdown(mgr) // waits for the one under way
+
+	files, _ := filepath.Glob(filepath.Join(mgr.dexDir(), "assetdb", "btc", "*", "block_headers.bin"))
+	if len(files) != 1 {
+		t.Fatalf("BTC's header files: %v, want one", files)
+	}
+	fi, err := os.Stat(files[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	const damaged = 20 * 80 // neutrino then drops each peer (its headers do not connect)
+	if fi.Size() <= damaged {
+		t.Fatalf("BTC's header file has %d bytes", fi.Size())
+	}
+	overwrite(t, files[0], fi.Size()-damaged, damaged)
+	mineAll(t)
+
+	dir := filepath.Dir(mgr.params.RootDir) // RootDir is under the network's folder
+	mgr, err = NewAssetsManager(dir, filepath.Join(dir, "logs"), utils.Simulation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { shutdown(mgr) })
+	if err := mgr.OpenWallets(hStartup); err != nil {
+		t.Fatal(err)
+	}
+	w := mgr.WalletWithID(rw.GetWalletID()).(*dcr.Asset)
+	w.SaveUserConfigValue(sharedW.SpvPersistentPeerAddressesConfigKey, "127.0.0.1:19660;127.0.0.1:19670")
+	if err := w.SpvSync(); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the reopened wallet's sync", 2*time.Minute, w.IsSynced)
+	if err := mgr.StartTrading(hStartup, nil); err != nil {
+		t.Fatal(err)
+	}
+	h := &tradingHarness{mgr: mgr, w: w, core: mgr.dex.core}
+	h.ltcSynced(t)
+	time.Sleep(20 * time.Second) // a sound BTC wallet syncs within these on simnet
+	st := h.core.WalletState(btc.BipID)
+	if st == nil || !st.Running || st.Synced || st.SyncStatus == nil {
+		t.Fatalf("BTC's wallet with damaged headers: %+v, want it running and not synced", st)
+	}
+	if mgr.dex.turnOn.TryLock() {
+		mgr.dex.turnOn.Unlock()
+		t.Fatal("the start does not wait for the stuck wallet")
+	}
+	for range stuckLooks + 1 {
+		mgr.dex.repair.look(btc.BipID, st, true)
+	}
+	if got := mgr.TradingWalletRepair("BTC"); got != RepairStuck {
+		t.Fatalf("state %d, want stuck", got)
+	}
+	start := time.Now()
+	if repaired, err := mgr.RepairTradingWallet("BTC", hStartup); !repaired || err != nil {
+		t.Fatalf("the repair beside the start's wait: %v, %v", repaired, err)
+	}
+	t.Logf("repaired in %v", time.Since(start))
+	waitFor(t, "the restore finished", 5*time.Minute, func() bool {
+		if !mgr.dex.turnOn.TryLock() {
+			return false
+		}
+		mgr.dex.turnOn.Unlock()
+		return true
+	})
+	h.holdsAccount(t, "after the repair")
+	if ids := h.bondIDs(t); !slices.Contains(ids, bond[0]) {
+		t.Errorf("core's bonds %v, want %s", ids, bond[0])
 	}
 }

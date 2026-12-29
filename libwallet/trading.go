@@ -114,7 +114,9 @@ func cancelWait(d time.Duration, progress func(TradingProgress), quit <-chan str
 // dexState is the DEX client of the manager's network: none until trading is
 // turned on, or at start with trading on.
 type dexState struct {
-	turnOn sync.Mutex // held through a turn-on, a login and a repair
+	// turnOn is held through a turn-on, a login and a repair; one repair can
+	// run beside a turn-on that waits for the wallets' syncs.
+	turnOn sync.Mutex
 	// placing is set while core places an order, which may outlive the page
 	// that asked for it.
 	placing atomic.Bool
@@ -365,7 +367,7 @@ func (mgr *AssetsManager) TurnOnTrading(walletID int, spendingPass, startupPass 
 // it: discovery leaves the target tier at 0; an account core held keeps its
 // own. Its return is stored, for a start to finish one cut short.
 func (mgr *AssetsManager) discover(c accountFinder, appPW []byte, progress func(TradingProgress)) error {
-	if err := waitSyncs(c.WalletState, progress, mgr.coreDone(), time.Second); err != nil {
+	if err := mgr.dex.repair.waitSyncs(c.WalletState, progress, mgr.coreDone(), time.Second); err != nil {
 		return err
 	}
 	if progress != nil {
@@ -468,13 +470,19 @@ func bondAssetToRenew(bonds []*db.Bond) (assetID uint32, ok bool) {
 // waitSyncs reports the sync of each wallet core holds and runs, every poll,
 // until each has synced, or quit closes: core stopped. A wallet held but not
 // running is one that did not open, not waited for: a BTC or LTC one, as the
-// VAR wallet's failure stops the turn-on.
-func waitSyncs(state func(assetID uint32) *core.WalletState, progress func(TradingProgress), quit <-chan struct{}, poll time.Duration) error {
+// VAR wallet's failure stops the turn-on. One under repair counts as not synced,
+// and the wait does not end before the repair does.
+func (r *repairState) waitSyncs(state func(assetID uint32) *core.WalletState, progress func(TradingProgress), quit <-chan struct{}, poll time.Duration) error {
+	r.startWait()
 	for {
+		turn := r.turn()
 		var syncs []WalletSync
 		synced := true
 		for _, id := range append([]uint32{mon.BipID}, nativeWallets...) {
 			st := state(id)
+			if r.isRunning(id) {
+				st = &core.WalletState{Running: true}
+			}
 			if st == nil || !st.Running {
 				continue
 			}
@@ -484,11 +492,12 @@ func waitSyncs(state func(assetID uint32) *core.WalletState, progress func(Tradi
 		if progress != nil {
 			progress(TradingProgress{Stage: TradingStageSync, Syncs: syncs})
 		}
-		if synced {
+		if synced && r.endWait(turn) {
 			return nil
 		}
 		select {
 		case <-quit:
+			r.quitWait()
 			return errors.New("the DEX client stopped while its wallets synced")
 		case <-time.After(poll):
 		}

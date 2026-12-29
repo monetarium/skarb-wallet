@@ -5,8 +5,10 @@ package libwallet
 import (
 	"errors"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -17,6 +19,7 @@ import (
 	"decred.org/dcrdex/client/core"
 	"decred.org/dcrdex/dex"
 	"decred.org/dcrdex/dex/order"
+	"github.com/asdine/storm"
 
 	sharedW "github.com/monetarium/skarb-wallet/libwallet/assets/wallet"
 	"github.com/monetarium/skarb-wallet/libwallet/utils"
@@ -412,5 +415,207 @@ func TestClosedWalletBalance(t *testing.T) {
 	})
 	if !errors.Is(err, ErrTradingWalletNotOpened) {
 		t.Errorf("error %v", err)
+	}
+}
+
+// waitCore is core for a turn-on's discovery and a repair of the BTC wallet; the
+// other wallets are synced.
+type waitCore struct {
+	finder
+	btc        atomic.Pointer[core.WalletState]
+	recover    func()
+	discovered chan struct{}
+	atDiscover func()
+}
+
+func (c *waitCore) WalletState(id uint32) *core.WalletState {
+	if id == btc.BipID {
+		return c.btc.Load()
+	}
+	return walletAt(9, 3, true)
+}
+
+func (c *waitCore) DiscoverAccount(host string, pw []byte, cert any) (*core.Exchange, bool, error) {
+	c.atDiscover()
+	close(c.discovered)
+	return c.finder.DiscoverAccount(host, pw, cert)
+}
+
+func (c *waitCore) OpenWallet(uint32, []byte) error { return errors.New("damaged") }
+
+func (c *waitCore) RecoverWallet(uint32, []byte, bool) error {
+	c.btc.Store(nil)
+	c.recover()
+	c.btc.Store(walletAt(1, 3, false))
+	return nil
+}
+
+func (c *waitCore) ActiveOrders() (map[string][]*core.Order, map[string][]*core.InFlightOrder, error) {
+	return nil, nil, nil
+}
+
+// waitingTurnOn is a manager whose turn-on waits for a stuck BTC wallet, and the
+// unlock of a repair started beside it.
+func waitingTurnOn(t *testing.T) (mgr *AssetsManager, c *waitCore, unlock func()) {
+	t.Helper()
+	db, err := storm.Open(filepath.Join(t.TempDir(), "app.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr = &AssetsManager{params: &sharedW.InitParams{NetType: utils.Simulation, DB: db}}
+	mgr.dex.done = make(chan struct{})
+	stuckAt(&mgr.dex.repair, 5)
+	c = &waitCore{discovered: make(chan struct{}), atDiscover: func() {}}
+	c.btc.Store(walletAt(5, 3, false))
+	over := make(chan struct{})
+	mgr.dex.turnOn.Lock()
+	if _, ok := mgr.lockRepair(); ok {
+		t.Error("a repair started beside a turn-on before its wait")
+	}
+	go func() {
+		defer close(over)
+		defer mgr.dex.turnOn.Unlock()
+		_ = mgr.discover(c, nil, nil)
+	}()
+	t.Cleanup(func() {
+		<-over
+		db.Close()
+	})
+	for end := time.Now().Add(10 * time.Second); ; time.Sleep(time.Millisecond) {
+		if unlock, ok := mgr.lockRepair(); ok {
+			return mgr, c, unlock
+		}
+		if time.Now().After(end) {
+			close(mgr.dex.done)
+			t.Fatal("no repair starts beside a turn-on that waits for the syncs")
+		}
+	}
+}
+
+// TestRepairBesideWait: with a turn-on waiting for a stuck wallet, that wallet
+// is repaired; the account's discovery starts only after the repair and the new
+// wallet's sync, though core has no such wallet meanwhile and the others are
+// synced. A second repair is refused during the first, and one during the
+// discovery.
+func TestRepairBesideWait(t *testing.T) {
+	mgr, c, unlock := waitingTurnOn(t)
+	c.atDiscover = func() {
+		if _, ok := mgr.lockRepair(); ok {
+			t.Error("a repair started beside the discovery")
+		}
+	}
+	notYet := func(when string) {
+		select {
+		case <-c.discovered:
+			t.Errorf("%s: the discovery started", when)
+		case <-time.After(2500 * time.Millisecond): // two polls of the wait
+		}
+	}
+	c.recover = func() {
+		if _, ok := mgr.lockRepair(); ok {
+			t.Error("a second repair started beside the first")
+		}
+		notYet("during the repair")
+	}
+	if repaired, err := mgr.dex.repair.run(c, btc.BipID, []byte("pw"), plenty); !repaired || err != nil {
+		t.Errorf("the repair: %v, %v", repaired, err)
+	}
+	unlock()
+	notYet("during the scan")
+	again, ok := mgr.lockRepair()
+	if !ok {
+		t.Fatal("no second repair after the first, the wait still on")
+	}
+	again()
+	c.btc.Store(walletAt(9, 3, true))
+	select {
+	case <-c.discovered:
+	case <-time.After(10 * time.Second):
+		close(mgr.dex.done)
+		t.Fatal("no discovery with every wallet synced")
+	}
+}
+
+// TestRepairBesideWaitShutdown: core stopped during a repair beside a turn-on's
+// wait, a shutdown goes on, to close the databases, only once the repair
+// returned. No repair starts after that, and no discovery.
+func TestRepairBesideWaitShutdown(t *testing.T) {
+	mgr, c, unlock := waitingTurnOn(t)
+	close(mgr.dex.done)
+	over := make(chan struct{})
+	go func() {
+		mgr.waitTurnOn()
+		close(over)
+	}()
+	select {
+	case <-over:
+		t.Error("the shutdown went on beside a repair")
+	case <-time.After(2 * time.Second): // past the wait's next poll
+	}
+	unlock()
+	select {
+	case <-over:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the shutdown still waits after the repair")
+	}
+	if _, ok := mgr.dex.repair.startBeside(); ok {
+		t.Error("a repair started after the wait")
+	}
+	if c.tries != 0 {
+		t.Error("a discovery on a stopped core")
+	}
+}
+
+// TestRepairAsWaitEnds: a repair that begins and returns while the wait reads the
+// states makes it read them again; one asked for in the instant the wait ends
+// either keeps it from ending or is refused.
+func TestRepairAsWaitEnds(t *testing.T) {
+	var r repairState
+	reads := 0
+	quit := make(chan struct{})
+	state := func(id uint32) *core.WalletState {
+		if id == btc.BipID {
+			if reads++; reads == 2 {
+				return walletAt(1, 3, false) // the new wallet
+			}
+		}
+		if id == ltc.BipID && reads == 1 { // BTC's old state is read
+			end, ok := r.startBeside()
+			if !ok {
+				t.Error("no repair during the wait")
+				return nil
+			}
+			end()
+		}
+		return walletAt(9, 3, true)
+	}
+	if err := r.waitSyncs(state, nil, quit, time.Millisecond); err != nil || reads != 3 {
+		t.Errorf("a repair within a poll: %v, %d reads, want 3", err, reads)
+	}
+
+	synced := func(uint32) *core.WalletState { return walletAt(9, 3, true) }
+	for range 500 {
+		var r repairState
+		var over atomic.Bool
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_ = r.waitSyncs(synced, nil, quit, time.Microsecond)
+			over.Store(true)
+		}()
+		for !over.Load() {
+			if end, ok := r.startBeside(); ok {
+				time.Sleep(10 * time.Microsecond)
+				if over.Load() {
+					t.Fatal("the wait ended beside a repair")
+				}
+				end()
+				break
+			}
+		}
+		<-done
+		if _, ok := r.startBeside(); ok {
+			t.Fatal("a repair started after the wait")
+		}
 	}
 }
