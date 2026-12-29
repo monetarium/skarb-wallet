@@ -868,15 +868,13 @@ func (mgr *AssetsManager) openDEXWallets(c repairCore, appPW []byte) error {
 		if c.WalletState(assetID) == nil {
 			continue
 		}
-		err := c.OpenWallet(assetID, appPW)
 		if assetID != mon.BipID {
-			if err != nil {
+			if err := mgr.dex.repair.open(c, assetID, appPW); err != nil {
 				log.Errorf("The DEX's %s wallet did not open: %v", dex.BipIDSymbol(assetID), err)
 			}
-			mgr.dex.repair.setBroken(assetID, err != nil && !closedWallet(c.WalletState(assetID)))
 			continue
 		}
-		if err != nil {
+		if err := c.OpenWallet(assetID, appPW); err != nil {
 			if errors.Is(err, werrors.Passphrase) {
 				err = fmt.Errorf("%w: %w", ErrTradingPasswordMismatch, err)
 			}

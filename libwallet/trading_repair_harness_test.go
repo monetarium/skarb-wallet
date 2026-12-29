@@ -251,7 +251,7 @@ func testRepairStuck(t *testing.T, quote uint32) {
 	for range stuckLooks + 1 {
 		r.h.mgr.dex.repair.look(quote, stuck, true)
 	}
-	run := func() (bool, error) { return r.h.mgr.dex.repair.run(stuckCore, quote, []byte(hStartup), plenty) }
+	run := func() (bool, error) { return r.h.mgr.dex.repair.run(stuckCore, quote, []byte(hStartup), plenty, noDB) }
 	if repaired, err := run(); repaired || !errors.Is(err, ErrTradingRepairOrders) {
 		t.Errorf("an order booked: %v, %v", repaired, err)
 	}
@@ -289,7 +289,7 @@ func TestRepairFilesBTC(t *testing.T) { testRepairFiles(t, btc.BipID) }
 func TestRepairFilesLTC(t *testing.T) { testRepairFiles(t, ltc.BipID) }
 
 // testRepairFiles, with no swap: a wallet with short header files or a damaged
-// key does not open and is made again; one whose file another program holds is left as it is
+// key or coin does not open and is made again; one whose file another program holds is left as it is
 // and opens once that ends; a quit during the repair leaves a wallet that opens
 // or can be repaired.
 func testRepairFiles(t *testing.T, quote uint32) {
@@ -308,29 +308,40 @@ func testRepairFiles(t *testing.T, quote uint32) {
 		r.synced("short " + file)
 	}
 
-	// A sound file with a damaged key inside: the wallet connects and does not
-	// unlock. Trading starts without it.
-	shutdown(r.h.mgr)
-	keys, err := bbolt.Open(filepath.Join(r.folder(), "wallet.db"), 0o600, &bbolt.Options{Timeout: time.Second})
-	if err != nil {
-		t.Fatal(err)
+	// Sound files with damage inside: the wallet connects, and does not unlock
+	// or give its balance. Trading starts without it.
+	for _, c := range []struct {
+		when   string
+		open   bool
+		damage func(tx *bbolt.Tx) error
+	}{
+		{"a damaged key", false, func(tx *bbolt.Tx) error {
+			main := tx.Bucket([]byte("waddrmgr")).Bucket([]byte("main"))
+			b := make([]byte, len(main.Get([]byte("mpriv"))))
+			rand.Read(b)
+			return main.Put([]byte("mpriv"), b)
+		}},
+		{"a damaged coin", true, func(tx *bbolt.Tx) error {
+			return tx.Bucket([]byte("wtxmgr")).Bucket([]byte("u")).Put([]byte{1}, []byte{1})
+		}},
+	} {
+		shutdown(r.h.mgr)
+		d, err := bbolt.Open(filepath.Join(r.folder(), "wallet.db"), 0o600, &bbolt.Options{Timeout: time.Second})
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = d.Update(c.damage)
+		if cerr := d.Close(); err != nil || cerr != nil {
+			t.Fatal(err, cerr)
+		}
+		r.h = r.h.restart(t)
+		if st := r.h.mgr.runningCore().WalletState(quote); st == nil || !st.Running || st.Open != c.open {
+			t.Errorf("%s: the wallet is %+v, want it connected, open %v", c.when, st, c.open)
+		}
+		r.state(c.when, RepairNotOpened)
+		r.repair(c.when)
+		r.synced(c.when)
 	}
-	err = keys.Update(func(tx *bbolt.Tx) error {
-		main := tx.Bucket([]byte("waddrmgr")).Bucket([]byte("main"))
-		b := make([]byte, len(main.Get([]byte("mpriv"))))
-		rand.Read(b)
-		return main.Put([]byte("mpriv"), b)
-	})
-	if cerr := keys.Close(); err != nil || cerr != nil {
-		t.Fatal(err, cerr)
-	}
-	r.h = r.h.restart(t)
-	if st := r.h.mgr.runningCore().WalletState(quote); st == nil || !st.Running || st.Open {
-		t.Errorf("a damaged key: the wallet is %+v, want it connected and locked", st)
-	}
-	r.state("a damaged key", RepairNotOpened)
-	r.repair("a damaged key")
-	r.synced("a damaged key")
 
 	// Held: a second Skarb's open has the lock core asks for.
 	shutdown(r.h.mgr)

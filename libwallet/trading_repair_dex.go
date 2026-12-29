@@ -5,6 +5,8 @@ package libwallet
 import (
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"sync"
 	"time"
@@ -12,6 +14,7 @@ import (
 	"decred.org/dcrdex/client/asset"
 	"decred.org/dcrdex/client/asset/mon"
 	"decred.org/dcrdex/client/core"
+	"decred.org/dcrdex/dex"
 	"github.com/shirou/gopsutil/disk"
 )
 
@@ -197,6 +200,13 @@ func (mgr *AssetsManager) RepairTradingWallet(symbol, startupPass string) (repai
 			return 0, err
 		}
 		return u.Free, nil
+	}, func() os.FileInfo {
+		files, _ := filepath.Glob(filepath.Join(mgr.dexDir(), "assetdb", dex.BipIDSymbol(id), "*", "wallet.db"))
+		if len(files) != 1 {
+			return nil
+		}
+		fi, _ := os.Stat(files[0])
+		return fi
 	})
 	log.Infof("Repair of the DEX's %s wallet: made again %v, error: %v", symbol, repaired, err)
 	return repaired, err
@@ -216,16 +226,36 @@ func (mgr *AssetsManager) lockRepair() (unlock func(), ok bool) {
 // or connected since by a read without the password.
 func closedWallet(st *core.WalletState) bool { return notOpened(st) || !st.Open }
 
-func (r *repairState) run(c repairCore, id uint32, appPW []byte, free func() (uint64, error)) (repaired bool, err error) {
+// open opens core's native wallet with the password. One left open with an error
+// is broken: its balance does not read. With the balance read since, the error is
+// of core's own database, and the wallet is sound.
+func (r *repairState) open(c repairCore, id uint32, appPW []byte) error {
+	start := time.Now()
+	err := c.OpenWallet(id, appPW)
+	if errors.Is(err, ErrTradingNotRunning) {
+		return err
+	}
+	st := c.WalletState(id)
+	if err != nil && !closedWallet(st) && st.Balance != nil && st.Balance.Balance != nil && !st.Balance.Stamp.Before(start) {
+		log.Errorf("The DEX's %s wallet opened, with an error: %v", coinSymbol(id), err)
+		err = nil
+	}
+	r.setBroken(id, err != nil && !closedWallet(st))
+	return err
+}
+
+// run repairs the wallet. free is the free disk space, and db the wallet's
+// wallet.db, nil with none.
+func (r *repairState) run(c repairCore, id uint32, appPW []byte, free func() (uint64, error), db func() os.FileInfo) (repaired bool, err error) {
 	r.setRunning(id, true)
 	defer r.setRunning(id, false)
 	st := c.WalletState(id)
 	if st == nil {
 		return false, ErrTradingWalletNotLoaded
 	}
-	closed := closedWallet(st) || r.isBroken(id)
-	if closed {
-		err := c.OpenWallet(id, appPW)
+	toOpen := closedWallet(st) || r.isBroken(id)
+	if toOpen {
+		err := r.open(c, id, appPW)
 		if errors.Is(err, asset.ErrWalletInUse) {
 			return false, ErrTradingWalletInUse
 		}
@@ -233,12 +263,12 @@ func (r *repairState) run(c repairCore, id uint32, appPW []byte, free func() (ui
 			return false, err
 		}
 		if err == nil {
-			r.setBroken(id, false)
 			// After a repair that failed it can be the new files that opened,
 			// which still have to sync.
 			return r.isRepaired(id), nil
 		}
 		log.Errorf("The DEX's %s wallet does not open, making it again: %v", coinSymbol(id), err)
+		st = c.WalletState(id)
 	} else if !r.stuck(id, st, online(c.WalletState)) {
 		return false, nil
 	}
@@ -246,7 +276,7 @@ func (r *repairState) run(c repairCore, id uint32, appPW []byte, free func() (ui
 	if err != nil {
 		return false, fmt.Errorf("reading the DEX's orders: %w", err)
 	}
-	if !closed && bookedIn(orders, id) {
+	if !closedWallet(st) && bookedIn(orders, id) {
 		return false, ErrTradingRepairOrders
 	}
 	if n, err := free(); err != nil {
@@ -255,18 +285,25 @@ func (r *repairState) run(c repairCore, id uint32, appPW []byte, free func() (ui
 		return false, ErrTradingRepairSpace
 	}
 	unsent := unsentSwaps(orders, id)
+	old := db()
 	err = c.RecoverWallet(id, appPW, true)
-	r.setRepaired(id, unsent)
 	if err == nil {
+		r.setRepaired(id, unsent)
 		r.setBroken(id, false)
 		return true, nil
 	}
-	// Connected and locked, the new wallet is in place: only its unlock failed.
-	if st := c.WalletState(id); notOpened(st) || st.Open {
-		r.setFailed(id)
-		if !closed { // the wallet core held before, connected again
-			r.stillStuck(id, st)
+	st = c.WalletState(id)
+	// Core moves wallet.db last: with the same one there, the old wallet is
+	// still in place, and core has its coins set aside as before.
+	if !os.SameFile(old, db()) {
+		r.setRepaired(id, unsent)
+		// Connected and locked, the new wallet is in place: only its unlock failed.
+		if notOpened(st) || st.Open {
+			r.setFailed(id)
 		}
+	}
+	if !toOpen && !closedWallet(st) { // the wallet core held before, connected again
+		r.stillStuck(id, st)
 	}
 	if errors.Is(err, asset.ErrWalletInUse) {
 		return false, ErrTradingWalletInUse
@@ -430,11 +467,11 @@ func (r *repairState) spendable(c repairCore, id uint32) error {
 	return err
 }
 
-// settling is the market's broken or repaired wallet that an order has to wait
+// settling is the market's locked, broken or repaired wallet that an order has to wait
 // for though core has both ready.
 func (r *repairState) settling(c repairCore, m *TradingMarket) WalletWait {
 	for _, id := range []uint32{m.BaseID, m.QuoteID} {
-		if r.isBroken(id) {
+		if slices.Contains(nativeWallets, id) && (r.isBroken(id) || closedWallet(c.WalletState(id))) {
 			return WalletWait{Coin: coinSymbol(id), State: WalletNotOpened}
 		}
 		if r.scans(id) {

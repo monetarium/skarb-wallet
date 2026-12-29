@@ -384,14 +384,27 @@ func (mgr *AssetsManager) bondChoice(symbol string, atoms uint64) (*BondStatus, 
 	if err != nil {
 		return nil, nil, err
 	}
-	c := st.Choice(symbol)
-	if c == nil || c.Amount != atoms {
-		return nil, nil, ErrTradingBondAmount
+	dexc := mgr.runningCore()
+	if dexc == nil {
+		return nil, nil, ErrTradingNotRunning
 	}
-	if dexc, id, err := mgr.coinCore(symbol); err == nil && mgr.dex.repair.spendable(dexc, id) != nil { // VAR has no repair
-		return nil, nil, ErrTradingBalanceUnread
+	c, err := mgr.dex.repair.bondChoice(dexc, st, symbol, atoms)
+	if err != nil {
+		return nil, nil, err
 	}
 	return st, c, nil
+}
+
+func (r *repairState) bondChoice(dexc repairCore, st *BondStatus, symbol string, atoms uint64) (*BondChoice, error) {
+	c := st.Choice(symbol)
+	if c == nil || c.Amount != atoms {
+		return nil, ErrTradingBondAmount
+	}
+	id, err := bondCoinID(symbol)
+	if err != nil {
+		return nil, err
+	}
+	return c, r.spendable(dexc, id)
 }
 
 // bondCoinForm is core's form for renewal in c, with its cap, which core
