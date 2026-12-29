@@ -41,18 +41,23 @@ var swapWarnButtons = map[SwapWarning][2]string{
 	WarnOnHoldAtStart:  {"", values.StrGotIt}, // the modal draws no button without a text
 }
 
-// allOnHold is whether there are matches and none is running.
-func allOnHold(matches []libwallet.ActiveMatch) bool {
-	return len(matches) > 0 && !slices.ContainsFunc(matches, func(m libwallet.ActiveMatch) bool { return m.OnHold == "" })
+// allOnHold is whether there are swaps and none is running: matches on hold, or,
+// with no order open, only those of the coins core did not load.
+func allOnHold(matches []libwallet.ActiveMatch, orders int, unloaded []string) bool {
+	if len(matches) == 0 {
+		return len(unloaded) > 0 && orders == 0
+	}
+	return !slices.ContainsFunc(matches, func(m libwallet.ActiveMatch) bool { return m.OnHold == "" })
 }
 
 // swapWarningLabels are the warning's title and its "keep" and "go ahead"
-// buttons. With every match on hold a quit harms none of them, and a restart is
+// buttons. With every swap on hold a quit harms none of them, and a restart is
 // what helps; "Cancel" would read as cancelling the open orders named above it.
-func swapWarningLabels(matches []libwallet.ActiveMatch, kind SwapWarning) (title string, buttons [2]string) {
+func swapWarningLabels(matches []libwallet.ActiveMatch, orders int, unloaded []string, kind SwapWarning) (title string, buttons [2]string) {
 	title, buttons = values.StrSwapWarnTitle, swapWarnButtons[kind]
+	onHold := allOnHold(matches, orders, unloaded)
 	switch {
-	case kind == WarnOnHoldAtStart || allOnHold(matches):
+	case kind == WarnOnHoldAtStart || onHold:
 		title = values.StrSwapsOnHold
 	case len(matches) == 0:
 		title = values.StrSwapWarnOrdersTitle
@@ -60,19 +65,22 @@ func swapWarningLabels(matches []libwallet.ActiveMatch, kind SwapWarning) (title
 	if kind == WarnOnHoldAtStart && slices.ContainsFunc(matches, func(m libwallet.ActiveMatch) bool { return m.Repairable }) {
 		buttons = [2]string{values.StrGotIt, values.StrRepairWallet}
 	}
-	if kind == WarnQuit && allOnHold(matches) {
+	if kind == WarnQuit && onHold {
 		buttons = [2]string{values.StrBack, values.StrExit}
 	}
 	return title, buttons
 }
 
-// NothingOpen is whether OpenTrades found nothing that a stop would leave
-// waiting.
-func NothingOpen(matches []libwallet.ActiveMatch, orders int) bool {
-	return len(matches) == 0 && orders == 0
+// NothingOpen is whether a quit would leave nothing waiting, so that WarnQuit's
+// dialog would not show.
+func NothingOpen(be OpenSwaps) bool {
+	matches, orders := be.OpenTrades()
+	return !swapWarningDue(matches, orders, be.TradingUnloadedCoins(), WarnQuit)
 }
 
-// SwapsActive is whether it found a match, whose swap needs the computer awake.
+// SwapsActive is whether OpenTrades found a match, whose swap needs the computer
+// awake. A coin core did not load does not count: core cannot run its swaps
+// before a restart.
 func SwapsActive(matches []libwallet.ActiveMatch, _ int) bool { return len(matches) > 0 }
 
 // OpenSwaps is what the warning asks of libwallet.
@@ -82,12 +90,13 @@ type OpenSwaps interface {
 	NetType() libutils.NetworkType
 }
 
-// ShowSwapWarning shows the warning when the DEX client has an active match or
-// an order the server can still match, and returns it; proceed runs once the
-// user confirms. With neither it shows nothing, returns nil and leaves proceed to the caller. newNet is the
-// network a switch goes to. WarnOnHoldAtStart shows for a match on hold or a
-// coin core did not load, and for no other match or order; its proceed opens the
-// repair, so it runs only with a wallet to repair.
+// ShowSwapWarning shows the warning when the DEX client has an active match, an
+// order the server can still match or a coin core did not load, and returns it;
+// proceed runs once the user confirms. With none of them it shows nothing,
+// returns nil and leaves proceed to the caller. newNet is the network a switch
+// goes to. Of the start's two, WarnSyncOffAtStart does not show for such a coin
+// alone, and WarnOnHoldAtStart shows only for one or for a match on hold; its
+// proceed opens the repair, so it runs only with a wallet to repair.
 func ShowSwapWarning(l *load.Load, nav app.WindowNavigator, kind SwapWarning, newNet libutils.NetworkType, proceed func()) app.Modal {
 	return SwapWarningOf(l, l.AssetsManager, nav, kind, newNet, proceed)
 }
@@ -95,14 +104,11 @@ func ShowSwapWarning(l *load.Load, nav app.WindowNavigator, kind SwapWarning, ne
 // SwapWarningOf is ShowSwapWarning for what be has open.
 func SwapWarningOf(l *load.Load, be OpenSwaps, nav app.WindowNavigator, kind SwapWarning, newNet libutils.NetworkType, proceed func()) app.Modal {
 	matches, orders := be.OpenTrades()
-	var unloaded []string
-	if kind == WarnSyncOffAtStart || kind == WarnOnHoldAtStart {
-		unloaded = be.TradingUnloadedCoins()
-	}
+	unloaded := be.TradingUnloadedCoins()
 	if !swapWarningDue(matches, orders, unloaded, kind) {
 		return nil
 	}
-	title, buttons := swapWarningLabels(matches, kind)
+	title, buttons := swapWarningLabels(matches, orders, unloaded, kind)
 	m := swapWarningModal{modal.NewCustomModal(l).
 		Title(values.String(title)).
 		Body(swapWarningText(matches, orders, unloaded, kind, be.NetType().Display(), newNet.Display())).
@@ -121,7 +127,7 @@ func SwapWarningOf(l *load.Load, be OpenSwaps, nav app.WindowNavigator, kind Swa
 
 func swapWarningDue(matches []libwallet.ActiveMatch, orders int, unloaded []string, kind SwapWarning) bool {
 	if kind != WarnOnHoldAtStart {
-		return !NothingOpen(matches, orders)
+		return len(matches) > 0 || orders > 0 || len(unloaded) > 0 && kind != WarnSyncOffAtStart
 	}
 	return len(unloaded) > 0 || slices.ContainsFunc(matches, func(m libwallet.ActiveMatch) bool { return m.OnHold != "" })
 }

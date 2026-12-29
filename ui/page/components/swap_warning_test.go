@@ -1,12 +1,23 @@
 package components
 
 import (
+	"image"
 	"strings"
 	"testing"
 	"time"
 
+	"gioui.org/io/input"
+	"gioui.org/io/key"
+	"gioui.org/layout"
+	"gioui.org/op"
+	"gioui.org/unit"
+
+	"github.com/monetarium/skarb-wallet/app"
 	"github.com/monetarium/skarb-wallet/libwallet"
 	libutils "github.com/monetarium/skarb-wallet/libwallet/utils"
+	"github.com/monetarium/skarb-wallet/ui/assets"
+	"github.com/monetarium/skarb-wallet/ui/cryptomaterial"
+	"github.com/monetarium/skarb-wallet/ui/load"
 	"github.com/monetarium/skarb-wallet/ui/values"
 	"github.com/monetarium/skarb-wallet/ui/values/localizable"
 )
@@ -134,17 +145,74 @@ func TestSwapWarningLocalTime(t *testing.T) {
 	}
 }
 
-// TestWhatIsOpen: a match or an order alone is enough for the warning, and only
-// a match, on hold or not, keeps the computer awake.
+// openSwaps is libwallet to the warnings.
+type openSwaps struct {
+	matches  []libwallet.ActiveMatch
+	orders   int
+	unloaded []string
+}
+
+func (f openSwaps) OpenTrades() ([]libwallet.ActiveMatch, int) { return f.matches, f.orders }
+func (f openSwaps) TradingUnloadedCoins() []string             { return f.unloaded }
+func (f openSwaps) NetType() libutils.NetworkType              { return libutils.Simulation }
+
+// TestWhatIsOpen: a match, an order or a coin core did not load is alone enough
+// for a quit to warn, and only a match, on hold or not, keeps the computer awake.
 func TestWhatIsOpen(t *testing.T) {
 	match, held := make([]libwallet.ActiveMatch, 1), []libwallet.ActiveMatch{{OnHold: "BTC"}}
 	for _, c := range []struct {
-		matches        []libwallet.ActiveMatch
-		orders         int
+		openSwaps
 		nothing, awake bool
-	}{{nil, 0, true, false}, {nil, 1, false, false}, {match, 0, false, true}, {match, 1, false, true}, {held, 0, false, true}} {
-		if nothing, awake := NothingOpen(c.matches, c.orders), SwapsActive(c.matches, c.orders); nothing != c.nothing || awake != c.awake {
-			t.Errorf("%d matches, %d orders: nothing open %v, awake %v", len(c.matches), c.orders, nothing, awake)
+	}{
+		{openSwaps{}, true, false}, {openSwaps{orders: 1}, false, false}, {openSwaps{matches: match}, false, true},
+		{openSwaps{matches: match, orders: 1}, false, true}, {openSwaps{matches: held}, false, true}, {openSwaps{unloaded: []string{"BTC"}}, false, false},
+	} {
+		if nothing, awake := NothingOpen(c), SwapsActive(c.OpenTrades()); nothing != c.nothing || awake != c.awake {
+			t.Errorf("%d matches, %d orders, not loaded %v: nothing open %v, awake %v", len(c.matches), c.orders, c.unloaded, nothing, awake)
+		}
+	}
+}
+
+// TestCoinNotLoadedWarns: with nothing open but a coin core did not load, a quit,
+// sync off and a network switch each show the dialog and go on only at its button.
+func TestCoinNotLoadedWarns(t *testing.T) {
+	const held = "The LTC wallet for trading did not open, so swaps with LTC are on hold."
+	for kind, want := range map[SwapWarning][]string{
+		WarnQuit:          {"Swaps on hold", held, "Back", "Exit"},
+		WarnSyncOff:       {"Swaps on hold", held, "Keep sync on", "Turn sync off"},
+		WarnNetworkSwitch: {"Swaps on hold", "Swaps on Simulation do not progress while Skarb is on Testnet.", held, "Keep network", "Switch anyway"},
+	} {
+		for _, pressed := range []key.Name{key.NameEscape, key.NameReturn} {
+			nav, went := app.NewSimpleWindowNavigator(func() {}), make(chan bool, 2)
+			l := &load.Load{AppInfo: &load.AppInfo{}, Theme: cryptomaterial.NewTheme(assets.FontCollection(), assets.DecredIcons, false)}
+			m := SwapWarningOf(l, openSwaps{unloaded: []string{"LTC"}}, nav, kind, libutils.Testnet, func() { went <- true })
+			if m == nil || nav.TopModal() != m {
+				t.Errorf("step %d: no dialog", kind)
+				break
+			}
+			router := new(input.Router)
+			gtx := layout.Context{Ops: new(op.Ops), Source: router.Source(), Metric: unit.Metric{PxPerDp: 1, PxPerSp: 1}, Constraints: layout.Exact(image.Pt(800, 900))}
+			m.Layout(gtx)
+			router.Frame(gtx.Ops)
+			var drawn string
+			for _, n := range router.AppendSemantics(nil) {
+				drawn += "|" + n.Desc.Label
+			}
+			for _, w := range want {
+				if !strings.Contains(drawn, w) {
+					t.Errorf("step %d: no %q in %q", kind, w, drawn)
+				}
+			}
+			m.(swapWarningModal).HandleKeyPress(gtx, &key.Event{Name: pressed, State: key.Press}) // as a click of the button
+			m.Handle(gtx)
+			for end := time.Now().Add(10 * time.Second); nav.TopModal() != nil; time.Sleep(time.Millisecond) {
+				if time.Now().After(end) {
+					t.Fatalf("step %d: the dialog stays", kind)
+				}
+			}
+			if got := len(went) == 1; got != (pressed == key.NameReturn) {
+				t.Errorf("step %d, %s: went on %v", kind, pressed, got)
+			}
 		}
 	}
 }
@@ -199,6 +267,8 @@ func TestSwapsOnHold(t *testing.T) {
 		{"at start, both", matches{held}, []string{"LTC"}, WarnOnHoldAtStart, []string{row, ltc, btc}},
 		{"at start, both of one coin", matches{held}, []string{"BTC"}, WarnOnHoldAtStart, []string{row, btc}},
 		{"at start, one running", matches{held, running}, nil, WarnOnHoldAtStart, []string{row, runs, btc}},
+		{"quit, a coin not loaded", nil, []string{"BTC"}, WarnQuit, []string{btc}},
+		{"quit, a coin not loaded and one running", matches{running}, []string{"BTC"}, WarnQuit, []string{runs, btc, quit}},
 		{"at start, sync off too", matches{held}, nil, WarnSyncOffAtStart, []string{sync, row, btc}},
 	} {
 		if got, want := swapWarningText(c.matches, 0, c.unloaded, c.kind, "", ""), strings.Join(c.want, "\n\n"); got != want {
@@ -207,24 +277,33 @@ func TestSwapsOnHold(t *testing.T) {
 	}
 
 	for _, c := range []struct {
-		name    string
-		matches matches
-		kind    SwapWarning
-		title   string
-		buttons [2]string
+		name     string
+		matches  matches
+		orders   int
+		unloaded []string
+		kind     SwapWarning
+		title    string
+		buttons  [2]string
 	}{
-		{"quit, all on hold", matches{held}, WarnQuit, "Swaps on hold", [2]string{"Back", "Exit"}},
-		{"quit, one running", matches{held, running}, WarnQuit, "A swap is in progress", [2]string{"Keep Skarb running", "Quit anyway"}},
-		{"quit, open orders", nil, WarnQuit, "You have open orders", [2]string{"Keep Skarb running", "Quit anyway"}},
-		{"sync off, all on hold", matches{held}, WarnSyncOff, "Swaps on hold", [2]string{"Keep sync on", "Turn sync off"}},
-		{"network switch, all on hold", matches{held}, WarnNetworkSwitch, "Swaps on hold", [2]string{"Keep network", "Switch anyway"}},
-		{"at start", nil, WarnOnHoldAtStart, "Swaps on hold", [2]string{"", "Got it"}},
-		{"at start, all on hold", matches{held}, WarnOnHoldAtStart, "Swaps on hold", [2]string{"", "Got it"}},
-		{"at start, one running", matches{held, running}, WarnOnHoldAtStart, "Swaps on hold", [2]string{"", "Got it"}},
-		{"at start, to repair", matches{running, repair}, WarnOnHoldAtStart, "Swaps on hold", [2]string{"Got it", "Repair wallet"}},
-		{"quit, to repair", matches{repair}, WarnQuit, "Swaps on hold", [2]string{"Back", "Exit"}},
+		{"quit, a coin not loaded", nil, 0, []string{"LTC"}, WarnQuit, "Swaps on hold", [2]string{"Back", "Exit"}},
+		{"quit, a coin not loaded, open orders", nil, 1, []string{"LTC"}, WarnQuit, "You have open orders", [2]string{"Keep Skarb running", "Quit anyway"}},
+		{"quit, a coin not loaded, one on hold", matches{held}, 1, []string{"LTC"}, WarnQuit, "Swaps on hold", [2]string{"Back", "Exit"}},
+		{"quit, a coin not loaded, one running", matches{running}, 0, []string{"BTC"}, WarnQuit, "A swap is in progress", [2]string{"Keep Skarb running", "Quit anyway"}},
+		{"sync off, a coin not loaded", nil, 0, []string{"LTC"}, WarnSyncOff, "Swaps on hold", [2]string{"Keep sync on", "Turn sync off"}},
+		{"network switch, a coin not loaded", nil, 0, []string{"LTC"}, WarnNetworkSwitch, "Swaps on hold", [2]string{"Keep network", "Switch anyway"}},
+		{"quit, all on hold", matches{held}, 0, nil, WarnQuit, "Swaps on hold", [2]string{"Back", "Exit"}},
+		{"quit, one running", matches{held, running}, 0, nil, WarnQuit, "A swap is in progress", [2]string{"Keep Skarb running", "Quit anyway"}},
+		{"quit, open orders", nil, 1, nil, WarnQuit, "You have open orders", [2]string{"Keep Skarb running", "Quit anyway"}},
+		{"sync off, all on hold", matches{held}, 0, nil, WarnSyncOff, "Swaps on hold", [2]string{"Keep sync on", "Turn sync off"}},
+		{"network switch, all on hold", matches{held}, 0, nil, WarnNetworkSwitch, "Swaps on hold", [2]string{"Keep network", "Switch anyway"}},
+		{"at start", nil, 0, []string{"BTC"}, WarnOnHoldAtStart, "Swaps on hold", [2]string{"", "Got it"}},
+		{"at start, all on hold", matches{held}, 0, nil, WarnOnHoldAtStart, "Swaps on hold", [2]string{"", "Got it"}},
+		{"at start, one running", matches{held, running}, 0, nil, WarnOnHoldAtStart, "Swaps on hold", [2]string{"", "Got it"}},
+		{"at start, to repair", matches{running, repair}, 0, nil, WarnOnHoldAtStart, "Swaps on hold", [2]string{"Got it", "Repair wallet"}},
+		{"at start, to repair, a coin not loaded", matches{repair}, 0, []string{"BTC"}, WarnOnHoldAtStart, "Swaps on hold", [2]string{"Got it", "Repair wallet"}},
+		{"quit, to repair", matches{repair}, 0, nil, WarnQuit, "Swaps on hold", [2]string{"Back", "Exit"}},
 	} {
-		title, b := swapWarningLabels(c.matches, c.kind)
+		title, b := swapWarningLabels(c.matches, c.orders, c.unloaded, c.kind)
 		got := [2]string{values.String(b[0]), values.String(b[1])}
 		if values.String(title) != c.title || got != c.buttons {
 			t.Errorf("%s: %q, %q", c.name, values.String(title), got)
@@ -244,6 +323,9 @@ func TestSwapsOnHold(t *testing.T) {
 		{"start, a coin not loaded", nil, 0, []string{"BTC"}, WarnOnHoldAtStart, true},
 		{"quit, one on hold", matches{held}, 0, nil, WarnQuit, true},
 		{"quit, nothing", nil, 0, nil, WarnQuit, false},
+		{"quit, a coin not loaded", nil, 0, []string{"BTC"}, WarnQuit, true},
+		{"sync off, a coin not loaded", nil, 0, []string{"BTC"}, WarnSyncOff, true},
+		{"network switch, a coin not loaded", nil, 0, []string{"BTC"}, WarnNetworkSwitch, true},
 		{"sync off at start, only a coin not loaded", nil, 0, []string{"BTC"}, WarnSyncOffAtStart, false},
 	} {
 		if got := swapWarningDue(c.matches, c.orders, c.unloaded, c.kind); got != c.want {
@@ -254,7 +336,7 @@ func TestSwapsOnHold(t *testing.T) {
 	defer values.SetUserLanguage(values.DefaultLanguage)
 	values.SetUserLanguage(localizable.UKRAINIAN)
 	const uk = "Гаманець BTC для торгівлі не відкрився, тож свопи з BTC призупинено. Перезапустіть Skarb якнайшвидше, задовго до часу «Забрати до», якщо його вказано: якщо своп не завершити вчасно, можна втратити монети, а на ваш акаунт VARDEX може бути записано порушення. Якщо гаманець знову не відкриється, перевірте, чи є на диску вільне місце."
-	title, _ := swapWarningLabels(nil, WarnOnHoldAtStart)
+	title, _ := swapWarningLabels(nil, 0, []string{"BTC"}, WarnOnHoldAtStart)
 	if got := swapWarningText(nil, 0, []string{"BTC"}, WarnOnHoldAtStart, "", ""); got != uk || values.String(title) != "Свопи призупинено" {
 		t.Errorf("in Ukrainian: %q, %q", values.String(title), got)
 	}

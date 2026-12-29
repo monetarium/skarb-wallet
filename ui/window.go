@@ -306,11 +306,11 @@ func (win *Window) HandleEvents() {
 		return destroyed
 	}
 
-	// macOS terminates the app on Cmd+Q with no event: with an active match
-	// or an open order it is cancelled and the warning shows instead.
+	// macOS terminates the app on Cmd+Q with no event: with anything
+	// the warning names it is cancelled and the warning shows instead.
 	terminateAsked := make(chan struct{}, 1)
 	onAppTerminate(func() bool {
-		if components.NothingOpen(win.load.AssetsManager.OpenTrades()) {
+		if components.NothingOpen(win.load.AssetsManager) {
 			return true
 		}
 		select {
