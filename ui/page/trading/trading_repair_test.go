@@ -122,8 +122,8 @@ func TestRepairDialog(t *testing.T) {
 	}
 	answer <- fmt.Errorf("x: %w", libwallet.ErrTradingWalletInUse)
 	waitFor(t, "no refusal", func() bool { return !busy(m) })
-	if line := values.StringF(values.StrRepairInUse, "BTC"); m.err != line || closed(win) != 0 {
-		t.Errorf("refused: %q, closed %d", m.err, closed(win))
+	if drawn := strings.Join(drawnText(m, 900), " "); !strings.Contains(drawn, "Another program is using the files of the BTC wallet") || closed(win) != 0 {
+		t.Errorf("refused, closed %d: %s", closed(win), drawn)
 	}
 	<-changed
 	confirm(m, "pass")
@@ -133,6 +133,9 @@ func TestRepairDialog(t *testing.T) {
 	<-changed
 	if got := f.asked(); got[1] != "BTC pass" {
 		t.Errorf("asked for %q", got)
+	}
+	if msg, ok := l.Toast.Message(); !ok || msg != values.StringF(values.StrWalletRepaired, "BTC") {
+		t.Errorf("repaired: %q, success %v", msg, ok)
 	}
 
 	// Closed while it runs: its end closes nothing more, and the page reads anew.
@@ -162,16 +165,50 @@ func TestRepairDialog(t *testing.T) {
 	})
 }
 
-// TestRepairErrLine: each refusal has its own line.
+// TestRepairDialogEnds: a wallet that only had to be opened is told so, a dialog
+// closed forgets the password typed, and LTC's names its own time.
+func TestRepairDialogEnds(t *testing.T) {
+	f := &fakeRepair{answer: func() (bool, error) { return false, nil }}
+	l := testPage(t, &fakeCoins{}, values.StrInfo).Load
+	m := newRepairModal(l, f, "LTC", func() {})
+	m.OnAttachedToNavigator(new(modalWindow))
+	handle := func() { m.Handle(layout.Context{Ops: new(op.Ops)}) }
+	if drawn := strings.Join(drawnText(m, 900), " "); !strings.Contains(drawn, "about 45 minutes") {
+		t.Errorf("LTC's time: %s", drawn)
+	}
+	m.startup.Editor.SetText("pass")
+	handle()
+	m.btnConfirm.Click()
+	handle()
+	waitFor(t, "no toast of the end", func() bool {
+		msg, ok := l.Toast.Message()
+		return ok && msg == values.StringF(values.StrWalletOpenAgain, "LTC")
+	})
+
+	m = newRepairModal(l, f, "LTC", func() {})
+	m.OnAttachedToNavigator(new(modalWindow))
+	m.startup.Editor.SetText("typed")
+	m.btnCancel.Click()
+	handle()
+	if got := m.startup.Editor.Text(); got != "" {
+		t.Errorf("closed with the password %q in the field", got)
+	}
+}
+
+// TestRepairErrLine: each refusal has its own line, in Skarb's words.
 func TestRepairErrLine(t *testing.T) {
-	seen := map[string]bool{}
-	for _, err := range []error{libwallet.ErrTradingWalletInUse, libwallet.ErrTradingRepairOrders, libwallet.ErrTradingRepairSpace,
-		libwallet.ErrTradingWalletNotLoaded, libwallet.ErrTradingTurningOn, libwallet.ErrTradingNotRunning, errors.New("core's")} {
-		line := repairErrLine("LTC", err)
-		if line == "" || seen[line] || strings.Contains(line, "_") || strings.Contains(line, "core's") {
-			t.Errorf("%v: %q", err, line)
+	for err, want := range map[error]string{
+		libwallet.ErrTradingWalletInUse:     "Another program is using the files of the LTC wallet",
+		libwallet.ErrTradingRepairOrders:    "You have open orders with LTC",
+		libwallet.ErrTradingRepairSpace:     "disk space",
+		libwallet.ErrTradingWalletNotLoaded: "Restart Skarb to try again",
+		libwallet.ErrTradingTurningOn:       orderErrLine(libwallet.ErrTradingTurningOn),
+		libwallet.ErrTradingNotRunning:      orderErrLine(libwallet.ErrTradingNotRunning),
+		errors.New("core's"):                values.String(values.StrRepairFailed),
+	} {
+		if line := repairErrLine("LTC", err); want == "" || !strings.Contains(line, want) {
+			t.Errorf("%v: %q, want %q in it", err, line, want)
 		}
-		seen[line] = true
 	}
 }
 
@@ -182,17 +219,18 @@ func TestSendNeedsCoins(t *testing.T) {
 	}
 }
 
-// repairLines are what each state says of BTC, and whether it has the button.
+// repairLines are what each state says of BTC, whether it has the button and
+// whether the wallet is closed.
 var repairLines = map[libwallet.WalletRepair]struct {
-	line   string
-	button bool
+	line           string
+	button, closed bool
 }{
-	libwallet.RepairNotOpened: {"did not open", true},
-	libwallet.RepairStuck:     {"has stopped syncing. Restart Skarb first", true},
-	libwallet.RepairRunning:   {"is being repaired", false},
-	libwallet.RepairScanning:  {"was repaired and is syncing", false},
-	libwallet.RepairScanStuck: {"was repaired but has stopped syncing", false},
-	libwallet.RepairRestart:   {"Restart Skarb now", false},
+	libwallet.RepairNotOpened: {"did not open", true, true},
+	libwallet.RepairStuck:     {"has stopped syncing. Restart Skarb first", true, false},
+	libwallet.RepairRunning:   {"is being repaired", false, true},
+	libwallet.RepairScanning:  {"was repaired and is syncing", false, false},
+	libwallet.RepairScanStuck: {"was repaired but has stopped syncing", false, false},
+	libwallet.RepairRestart:   {"Restart Skarb now", false, false},
 }
 
 // TestCoinPageRepair: each state's line and button; a closed wallet is not
@@ -210,7 +248,7 @@ func TestCoinPageRepair(t *testing.T) {
 		if !strings.Contains(drawn, want.line) || strings.Contains(drawn, "Repair wallet") != want.button {
 			t.Errorf("state %d: want %q, button %v: %s", s, want.line, want.button, drawn)
 		}
-		if closed := walletClosed(s); strings.Contains(drawn, "Spendable") == closed || (f.count(&f.reads) == 0) != closed {
+		if strings.Contains(drawn, "Spendable") == want.closed || (f.count(&f.reads) == 0) != want.closed {
 			t.Errorf("state %d: the wallet read %d times, drawn: %s", s, f.reads, drawn)
 		}
 		pg.repair.button.Click()

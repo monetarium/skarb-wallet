@@ -302,6 +302,9 @@ func TestSwapsOnHold(t *testing.T) {
 		{"at start, to repair", matches{running, repair}, 0, nil, WarnOnHoldAtStart, "Swaps on hold", [2]string{"Got it", "Repair wallet"}},
 		{"at start, to repair, a coin not loaded", matches{repair}, 0, []string{"BTC"}, WarnOnHoldAtStart, "Swaps on hold", [2]string{"Got it", "Repair wallet"}},
 		{"quit, to repair", matches{repair}, 0, nil, WarnQuit, "Swaps on hold", [2]string{"Back", "Exit"}},
+		{"quit, one running, one to repair", matches{running, repair}, 0, nil, WarnQuit, "A swap is in progress", [2]string{"Keep Skarb running", "Quit anyway"}},
+		{"sync off, to repair", matches{repair}, 0, nil, WarnSyncOff, "Swaps on hold", [2]string{"Keep sync on", "Turn sync off"}},
+		{"network switch, to repair", matches{repair}, 0, nil, WarnNetworkSwitch, "Swaps on hold", [2]string{"Keep network", "Switch anyway"}},
 	} {
 		title, b := swapWarningLabels(c.matches, c.orders, c.unloaded, c.kind)
 		got := [2]string{values.String(b[0]), values.String(b[1])}

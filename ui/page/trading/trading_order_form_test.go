@@ -1092,6 +1092,10 @@ func TestFormBlock(t *testing.T) {
 		t.Errorf("no peers: %+v", b)
 	}
 
+	if b := blockOf(&libwallet.BondStatus{Account: true, EffectiveTier: 1, Live: live, ServerKnown: true}, nil, libwallet.WalletWait{Coin: "VAR", State: libwallet.WalletNotOpened}); b == nil || b.title != "The VAR wallet for trading did not open. Restart Skarb." {
+		t.Errorf("VAR, which no repair makes again: %+v", b)
+	}
+
 	// Nothing is asked and nothing submitted under one; its button opens Bond.
 	f := formMarkets()
 	f.status = &libwallet.BondStatus{ServerKnown: true}
