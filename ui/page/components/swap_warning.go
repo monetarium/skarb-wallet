@@ -68,11 +68,8 @@ func NothingOpen(matches []libwallet.ActiveMatch, orders int) bool {
 	return len(matches) == 0 && orders == 0
 }
 
-// SwapsActive is whether it found a match that is not on hold, whose swap needs
-// the computer awake.
-func SwapsActive(matches []libwallet.ActiveMatch, _ int) bool {
-	return len(matches) > 0 && !allOnHold(matches)
-}
+// SwapsActive is whether it found a match, whose swap needs the computer awake.
+func SwapsActive(matches []libwallet.ActiveMatch, _ int) bool { return len(matches) > 0 }
 
 // ShowSwapWarning shows the warning when the DEX client has an active match or
 // an order the server can still match, and returns it; proceed runs once the

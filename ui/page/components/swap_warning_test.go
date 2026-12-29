@@ -135,14 +135,14 @@ func TestSwapWarningLocalTime(t *testing.T) {
 }
 
 // TestWhatIsOpen: a match or an order alone is enough for the warning, and only
-// a match keeps the computer awake.
+// a match, on hold or not, keeps the computer awake.
 func TestWhatIsOpen(t *testing.T) {
-	match := make([]libwallet.ActiveMatch, 1)
+	match, held := make([]libwallet.ActiveMatch, 1), []libwallet.ActiveMatch{{OnHold: "BTC"}}
 	for _, c := range []struct {
 		matches        []libwallet.ActiveMatch
 		orders         int
 		nothing, awake bool
-	}{{nil, 0, true, false}, {nil, 1, false, false}, {match, 0, false, true}, {match, 1, false, true}} {
+	}{{nil, 0, true, false}, {nil, 1, false, false}, {match, 0, false, true}, {match, 1, false, true}, {held, 0, false, true}} {
 		if nothing, awake := NothingOpen(c.matches, c.orders), SwapsActive(c.matches, c.orders); nothing != c.nothing || awake != c.awake {
 			t.Errorf("%d matches, %d orders: nothing open %v, awake %v", len(c.matches), c.orders, nothing, awake)
 		}
@@ -202,23 +202,22 @@ func TestSwapsOnHold(t *testing.T) {
 	}
 
 	for _, c := range []struct {
-		name     string
-		matches  matches
-		kind     SwapWarning
-		title    string
-		buttons  [2]string
-		hasAwake bool
+		name    string
+		matches matches
+		kind    SwapWarning
+		title   string
+		buttons [2]string
 	}{
-		{"quit, all on hold", matches{held}, WarnQuit, "Swaps on hold", [2]string{"Back", "Exit"}, false},
-		{"quit, one running", matches{held, running}, WarnQuit, "A swap is in progress", [2]string{"Keep Skarb running", "Quit anyway"}, true},
-		{"quit, open orders", nil, WarnQuit, "You have open orders", [2]string{"Keep Skarb running", "Quit anyway"}, false},
-		{"sync off, all on hold", matches{held}, WarnSyncOff, "Swaps on hold", [2]string{"Keep sync on", "Turn sync off"}, false},
-		{"at start", nil, WarnOnHoldAtStart, "Swaps on hold", [2]string{"", "Got it"}, false},
+		{"quit, all on hold", matches{held}, WarnQuit, "Swaps on hold", [2]string{"Back", "Exit"}},
+		{"quit, one running", matches{held, running}, WarnQuit, "A swap is in progress", [2]string{"Keep Skarb running", "Quit anyway"}},
+		{"quit, open orders", nil, WarnQuit, "You have open orders", [2]string{"Keep Skarb running", "Quit anyway"}},
+		{"sync off, all on hold", matches{held}, WarnSyncOff, "Swaps on hold", [2]string{"Keep sync on", "Turn sync off"}},
+		{"at start", nil, WarnOnHoldAtStart, "Swaps on hold", [2]string{"", "Got it"}},
 	} {
 		title, b := swapWarningLabels(c.matches, c.kind)
 		got := [2]string{values.String(b[0]), values.String(b[1])}
-		if values.String(title) != c.title || got != c.buttons || SwapsActive(c.matches, 0) != c.hasAwake {
-			t.Errorf("%s: %q, %q, awake %v", c.name, values.String(title), got, SwapsActive(c.matches, 0))
+		if values.String(title) != c.title || got != c.buttons {
+			t.Errorf("%s: %q, %q", c.name, values.String(title), got)
 		}
 	}
 
