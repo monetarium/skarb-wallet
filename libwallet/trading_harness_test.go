@@ -531,6 +531,11 @@ func TestTurnOnRegisteredAfterBadWallet(t *testing.T) {
 	if got := mgr.TradingWalletID(); got != rw.GetWalletID() {
 		t.Errorf("after the restored wallet's turn-on: trading wallet %d, want %d", got, rw.GetWalletID())
 	}
+	for _, coin := range []string{"BTC", "LTC"} { // core held them already, and its login unlocks none
+		if got := mgr.TradingWalletRepair(coin); got != RepairNone {
+			t.Errorf("after the restored wallet's turn-on: the %s wallet's repair %d, want none", coin, got)
+		}
+	}
 	// Core's data, with the account and its bond, kept through the refusals.
 	if x, err := mgr.dex.core.Exchange(host); err != nil || x.AcctID != acctID {
 		t.Errorf("after the restored wallet's turn-on: account %v (%v), want %s", x, err, acctID)

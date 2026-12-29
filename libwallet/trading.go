@@ -353,6 +353,11 @@ func (mgr *AssetsManager) TurnOnTrading(walletID int, spendingPass, startupPass 
 	// From here on each step needs only the startup passphrase and skips what
 	// is done, so a start with trading on can finish a turn-on cut short.
 	addViewOnly(c, host)
+	// Over kept trading data core holds the wallets, locked but for those its
+	// active orders need: a locked one reads as not opened.
+	if err := openDEXWallets(c, appPW); err != nil {
+		return err
+	}
 	if err := createNativeWallets(c, appPW, xc.Assets, unloaded); err != nil {
 		return err
 	}

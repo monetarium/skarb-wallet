@@ -88,16 +88,16 @@ func (mgr *AssetsManager) openedWallets(c orderCore) func(uint32) *core.WalletSt
 	}
 }
 
-// onlyRedeemLeft is whether the user's swap is sent in each running match, none
-// of them revoked: what is left then is the redeem, or a refund if the
-// counterparty stops.
+// onlyRedeemLeft is whether each running match has only its redeem left, or, not
+// revoked yet, waits for the counterparty: the user's swap is sent and not on its
+// way back.
 func onlyRedeemLeft(matches []*core.Match) bool {
 	running := false
 	for _, m := range matches {
 		if !m.Active || m.IsCancel {
 			continue
 		}
-		if m.Swap == nil || m.Revoked {
+		if m.Swap == nil || m.Refund != nil || m.Revoked && m.Status < order.MakerRedeemed {
 			return false
 		}
 		running = true
@@ -148,8 +148,8 @@ func activeMatchRows(net dex.Network, orders map[string][]*core.Order, now time.
 // onHold is the coin whose wallet keeps core from running these matches of a
 // loaded order: core skips it while a wallet is not both connected and unlocked
 // at once with the password, so one connected since, by a balance read, still
-// counts. So does a BTC or LTC wallet that a failed repair left closed under a
-// running order, unless only the redeem is left, which takes the other wallet.
+// counts. So does a BTC or LTC wallet that a failed repair left closed or locked
+// under a running order, unless only the redeem is left, which takes the other wallet.
 // Empty with the matches running, on their way to, or with no state to read.
 func onHold(o *core.Order, matches []*core.Match, state func(uint32) *core.WalletState) string {
 	if state == nil {
@@ -161,7 +161,7 @@ func onHold(o *core.Order, matches []*core.Match, state func(uint32) *core.Walle
 	}
 	for _, id := range []uint32{o.BaseID, o.QuoteID} {
 		st := state(id)
-		if o.ReadyToTick && (!slices.Contains(nativeWallets, id) || !notOpened(st) || id == from && onlyRedeemLeft(matches)) {
+		if o.ReadyToTick && (!slices.Contains(nativeWallets, id) || !closedWallet(st) || id == from && onlyRedeemLeft(matches)) {
 			continue
 		}
 		if notOpened(st) || !st.Open {

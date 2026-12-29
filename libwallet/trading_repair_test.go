@@ -206,6 +206,14 @@ func TestRepairState(t *testing.T) {
 		r.look(btc.BipID, walletAt(9, 3, true), true)
 	}
 	want("synced, two swaps not sent", walletAt(9, 3, true), RepairRestart)
+	stub.orders = append(stub.orders, &core.Order{BaseID: mon.BipID, QuoteID: btc.BipID, Matches: []*core.Match{{MatchID: id(9), Active: true}}})
+	r.look(btc.BipID, walletAt(9, 0, false), true)
+	r.noteUnsent(stub, btc.BipID, walletAt(9, 0, false))
+	want("its peers lost after the scan", walletAt(9, 0, false), RepairRestart)
+	if got := r.repaired[btc.BipID]; slices.Contains(got, id(9).String()) {
+		t.Errorf("a match made after the scan is noted: %v", got)
+	}
+	stub.orders = stub.orders[:2]
 	ord.Matches[0].Revoked = true
 	want("synced, one swap not sent", walletAt(9, 3, true), RepairRestart)
 	ord.Matches[5].Swap = sent
@@ -241,11 +249,65 @@ func TestRepairUnlockFailed(t *testing.T) {
 		t.Errorf("locked: %v", got)
 	}
 	stub.openErr, stub.opened = nil, walletAt(1, 3, false)
-	if repaired, err := r.run(stub, btc.BipID, []byte("pw"), plenty); repaired || err != nil {
+	if repaired, err := r.run(stub, btc.BipID, []byte("pw"), plenty); !repaired || err != nil {
 		t.Error(repaired, err)
 	}
 	if got := r.state(stub, btc.BipID); got != RepairScanning {
 		t.Errorf("opened: %v", got)
+	}
+}
+
+// TestRepairConnectFailed: a repair that fails with the new files made, but not
+// connected: the next try opens them, and is told as the repair, with its scan
+// and the swap not sent. With the wallet stuck before, core connects it again on
+// the new files: it is offered again until it moves.
+func TestRepairConnectFailed(t *testing.T) {
+	unsent := []*core.Order{{BaseID: mon.BipID, QuoteID: btc.BipID, Status: order.OrderStatusExecuted,
+		Matches: []*core.Match{{MatchID: dex.Bytes{1}, Active: true}}}}
+	synced := func(r *repairState) {
+		for range syncedLooks {
+			r.look(btc.BipID, walletAt(9, 3, true), true)
+		}
+	}
+	var r repairState
+	stub := &repairCoreStub{st: &core.WalletState{}, orders: unsent, openErr: errors.New("damaged"), recover: func() error { return errors.New("disk full") }}
+	if _, err := r.run(stub, btc.BipID, []byte("pw"), plenty); err == nil {
+		t.Fatal("no error")
+	}
+	if got := r.state(stub, btc.BipID); got != RepairNotOpened {
+		t.Errorf("after the failure: %v", got)
+	}
+	stub.openErr, stub.opened = nil, walletAt(1, 3, false)
+	if repaired, err := r.run(stub, btc.BipID, []byte("pw"), plenty); !repaired || err != nil {
+		t.Errorf("the next try: %v, %v", repaired, err)
+	}
+	if got := r.state(stub, btc.BipID); got != RepairScanning {
+		t.Errorf("the new files open: %v", got)
+	}
+	synced(&r)
+	stub.st = walletAt(9, 3, true)
+	if got := r.state(stub, btc.BipID); got != RepairRestart {
+		t.Errorf("synced, a swap not sent: %v", got)
+	}
+
+	r = repairState{}
+	stuckAt(&r, 5)
+	stub = &repairCoreStub{st: walletAt(5, 3, false), orders: unsent, recovered: walletAt(1, 3, false), recover: func() error { return errors.New("disk full") }}
+	if _, err := r.run(stub, btc.BipID, []byte("pw"), plenty); err == nil {
+		t.Fatal("no error")
+	}
+	if got := r.state(stub, btc.BipID); got != RepairStuck {
+		t.Errorf("stuck before, after the failure: %v", got)
+	}
+	stub.st = walletAt(2, 3, false)
+	r.look(btc.BipID, stub.st, true)
+	if got := r.state(stub, btc.BipID); got != RepairScanning {
+		t.Errorf("it moves: %v", got)
+	}
+	synced(&r)
+	stub.st = walletAt(9, 3, true)
+	if got := r.state(stub, btc.BipID); got != RepairRestart {
+		t.Errorf("synced, a swap not sent: %v", got)
 	}
 }
 

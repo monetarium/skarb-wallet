@@ -244,15 +244,17 @@ func (mgr *AssetsManager) Shutdown() { mgr.shutdownOnce.Do(mgr.shutdown) }
 func (mgr *AssetsManager) shutdown() {
 	log.Info("Shutting down libwallet")
 
-	mgr.passChange.Lock()
-	mgr.passChange.Unlock() //nolint:staticcheck // waits for a change in progress
+	mgr.passChange.Lock() // waits for a change in progress
 	mgr.shuttingDown <- true
 
 	// The DEX client uses the trading wallet, so it stops first; then a
 	// turn-on running, its core calls failing, ends before the wallets and
 	// the database close. Stopping core first also ends a turn-on's wait for
 	// a core's cancel, which would hold the turn-on lock up to two minutes.
+	// None opens a wallet between the wait above and the stop, which would leave
+	// it open.
 	mgr.stopDEX()
+	mgr.passChange.Unlock()
 	mgr.waitTurnOn()
 
 	for _, wallet := range mgr.AllWallets() {

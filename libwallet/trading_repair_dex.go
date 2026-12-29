@@ -52,7 +52,10 @@ type repairState struct {
 	// that waits for a restart: the matches whose own swap was not sent before
 	// the sync.
 	repaired map[uint32][]string
-	looks    map[uint32]syncLook
+	// failed are those of repaired whose repair ended in an error. Their files
+	// may be new all the same, if only the new wallet's connect failed.
+	failed map[uint32]bool
+	looks  map[uint32]syncLook
 
 	// waiting is whether a turn-on waits for the wallets' syncs: one repair at a
 	// time then runs beside it, the turn-on lock held by the wait.
@@ -226,9 +229,10 @@ func (r *repairState) run(c repairCore, id uint32, appPW []byte, free func() (ui
 		if errors.Is(err, ErrTradingNotRunning) {
 			return false, err
 		}
-		// Open with an error, as of its balance's read, will do.
+		// Open with an error, as of its balance's read, will do. After a repair
+		// that failed the open can be of its new files, which still have to sync.
 		if st = c.WalletState(id); err == nil || !closedWallet(st) {
-			return false, nil
+			return r.isRepaired(id), nil
 		}
 		if !notOpened(st) {
 			return false, fmt.Errorf("unlocking the wallet: %w", err)
@@ -250,21 +254,22 @@ func (r *repairState) run(c repairCore, id uint32, appPW []byte, free func() (ui
 		return false, ErrTradingRepairSpace
 	}
 	unsent := unsentSwaps(orders, id)
-	if err := c.RecoverWallet(id, appPW, true); err != nil {
-		switch st := c.WalletState(id); {
-		case notOpened(st):
-		case !st.Open: // the new wallet is in place, and only its unlock failed
-			r.setRepaired(id, unsent)
-		case !closed: // the old one, connected again
+	err = c.RecoverWallet(id, appPW, true)
+	r.setRepaired(id, unsent)
+	if err == nil {
+		return true, nil
+	}
+	// Connected and locked, the new wallet is in place: only its unlock failed.
+	if st := c.WalletState(id); notOpened(st) || st.Open {
+		r.setFailed(id)
+		if !closed { // the wallet core held before, connected again
 			r.stillStuck(id, st)
 		}
-		if errors.Is(err, asset.ErrWalletInUse) {
-			return false, ErrTradingWalletInUse
-		}
-		return false, err
 	}
-	r.setRepaired(id, unsent)
-	return true, nil
+	if errors.Is(err, asset.ErrWalletInUse) {
+		return false, ErrTradingWalletInUse
+	}
+	return false, err
 }
 
 // setRepaired starts the wait for a repaired wallet's sync.
@@ -275,7 +280,24 @@ func (r *repairState) setRepaired(id uint32, unsent []string) {
 		r.repaired = make(map[uint32][]string)
 	}
 	r.repaired[id] = unsent
+	delete(r.failed, id)
 	delete(r.looks, id)
+}
+
+func (r *repairState) setFailed(id uint32) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.failed == nil {
+		r.failed = make(map[uint32]bool)
+	}
+	r.failed[id] = true
+}
+
+func (r *repairState) isRepaired(id uint32) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	_, repaired := r.repaired[id]
+	return repaired
 }
 
 // spaceFor is the free disk space a repair of the coin's wallet needs.
@@ -333,11 +355,15 @@ func (r *repairState) state(c repairCore, id uint32) WalletRepair {
 	}
 	r.mu.Lock()
 	unsent, repaired := r.repaired[id]
+	failed := r.failed[id]
 	synced := r.looks[id].synced >= syncedLooks
 	r.mu.Unlock()
 	switch {
-	case repaired && r.stuck(id, st, online(c.WalletState)):
-		return RepairScanStuck
+	case r.stuck(id, st, online(c.WalletState)):
+		if repaired && !failed {
+			return RepairScanStuck
+		}
+		return RepairStuck
 	case repaired && !synced:
 		return RepairScanning
 	case repaired:
@@ -352,8 +378,6 @@ func (r *repairState) state(c repairCore, id uint32) WalletRepair {
 		r.mu.Lock()
 		delete(r.repaired, id)
 		r.mu.Unlock()
-	case r.stuck(id, st, online(c.WalletState)):
-		return RepairStuck
 	}
 	return RepairNone
 }
@@ -377,7 +401,7 @@ func (r *repairState) isRunning(id uint32) bool {
 func (r *repairState) clear() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.repaired, r.looks = nil, nil
+	r.repaired, r.failed, r.looks = nil, nil, nil
 }
 
 // watch looks at the wallets' syncs until done.
@@ -404,8 +428,9 @@ func (r *repairState) watch(c repairCore, done <-chan struct{}, every time.Durat
 func (r *repairState) noteUnsent(c repairCore, id uint32, st *core.WalletState) {
 	r.mu.Lock()
 	noted, repaired := r.repaired[id]
+	synced := r.looks[id].synced >= syncedLooks
 	r.mu.Unlock()
-	if !repaired || notOpened(st) || st.Synced {
+	if !repaired || synced || notOpened(st) || st.Synced {
 		return
 	}
 	orders, _, err := c.ActiveOrders()
@@ -444,7 +469,9 @@ func (r *repairState) look(id uint32, st *core.WalletState, online bool) {
 	case l.n < stuckLooks && online: // offline the count waits
 		l.n++
 	}
-	if l.synced++; !st.Synced {
+	if st.Synced {
+		l.synced++
+	} else if l.synced < syncedLooks { // later it is a loss of peers, not the scan
 		l.synced = 0
 	}
 	r.looks[id] = l
