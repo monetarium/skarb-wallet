@@ -29,16 +29,22 @@ import (
 // TestUnloadedWalletWithSwap: core cannot load its stored BTC and LTC wallets.
 // The BTC one, whose keys a swap still needs, is neither moved aside nor made
 // again; the LTC one, with a finished order only, is made again.
-func TestUnloadedWalletWithSwap(t *testing.T) { testUnloadedWallet(t, false) }
+func TestUnloadedWalletWithSwap(t *testing.T) { testUnloadedWallet(t, false, false) }
+
+// TestUnloadedWalletsBothWithSwap: with a swap on each, both stay as they are.
+func TestUnloadedWalletsBothWithSwap(t *testing.T) { testUnloadedWallet(t, false, true) }
 
 // TestUnloadedWalletWithSwapTurnOn: the same for a turn-on, with the wallets'
 // folders gone, as core refuses to create a wallet over its files.
-func TestUnloadedWalletWithSwapTurnOn(t *testing.T) { testUnloadedWallet(t, true) }
+func TestUnloadedWalletWithSwapTurnOn(t *testing.T) { testUnloadedWallet(t, true, false) }
+
+// TestUnloadedWalletsBothWithSwapTurnOn: the same with a swap on each.
+func TestUnloadedWalletsBothWithSwapTurnOn(t *testing.T) { testUnloadedWallet(t, true, true) }
 
 // TestUnloadedCoinAtStart: a start names the coin with the server out of reach
 // too, and with trading stopped none is named.
 func TestUnloadedCoinAtStart(t *testing.T) {
-	mgr, _ := unloadedWallets(t, false, false)
+	mgr, _ := unloadedWallets(t, false, false, false)
 	mgr.stopCore(false)
 	if err := mgr.StartTrading(unloadedStartup, nil); err != nil {
 		t.Fatal(err)
@@ -54,8 +60,8 @@ func TestUnloadedCoinAtStart(t *testing.T) {
 
 const unloadedStartup = "startup pass"
 
-func testUnloadedWallet(t *testing.T, turnOn bool) {
-	mgr, c := unloadedWallets(t, turnOn, false)
+func testUnloadedWallet(t *testing.T, turnOn, ltcSwap bool) {
+	mgr, c := unloadedWallets(t, turnOn, false, ltcSwap)
 	appPW, assetdb := []byte(unloadedStartup), filepath.Join(mgr.dexDir(), "assetdb")
 	both := map[uint32]*dex.Asset{btc.BipID: {}, ltc.BipID: {}}
 	var err error
@@ -71,8 +77,8 @@ func testUnloadedWallet(t *testing.T, turnOn bool) {
 	if c.WalletState(btc.BipID) != nil {
 		t.Error("a new BTC wallet over the one a swap needs")
 	}
-	if c.WalletState(ltc.BipID) == nil {
-		t.Error("no new LTC wallet, with a finished order only")
+	if made := c.WalletState(ltc.BipID) != nil; made == ltcSwap {
+		t.Errorf("a new LTC wallet: %v, with a swap that needs the old one: %v", made, ltcSwap)
 	}
 	if turnOn {
 		return
@@ -80,15 +86,16 @@ func testUnloadedWallet(t *testing.T, turnOn bool) {
 	if aside, _ := filepath.Glob(filepath.Join(assetdb, "btc-cut-*")); len(aside) != 0 {
 		t.Errorf("the BTC wallet a swap needs was moved aside to %v", aside)
 	}
-	if aside, _ := filepath.Glob(filepath.Join(assetdb, "ltc-cut-*")); len(aside) != 1 {
-		t.Errorf("the LTC wallet's old folder: moved aside to %v, want one", aside)
+	if aside, _ := filepath.Glob(filepath.Join(assetdb, "ltc-cut-*")); (len(aside) == 1) == ltcSwap || len(aside) > 1 {
+		t.Errorf("the LTC wallet's old folder: moved aside to %v, with a swap that needs it: %v", aside, ltcSwap)
 	}
 }
 
 // unloadedWallets is core started and logged in, its stored BTC and LTC wallets
-// failing to load: BTC has a swap under way, LTC a finished order. noFolders
-// removes the two wallets' folders first; server leaves VARDEX in reach.
-func unloadedWallets(t *testing.T, noFolders, server bool) (*AssetsManager, *core.Core) {
+// failing to load: BTC has a swap under way, LTC a finished order, or
+// with ltcSwap a swap too. noFolders removes the two wallets' folders first;
+// server leaves VARDEX in reach.
+func unloadedWallets(t *testing.T, noFolders, server, ltcSwap bool) (*AssetsManager, *core.Core) {
 	t.Helper()
 	const spend = "spending pass"
 	if !server {
@@ -147,7 +154,11 @@ func unloadedWallets(t *testing.T, noFolders, server bool) (*AssetsManager, *cor
 	if err != nil {
 		t.Fatal(err)
 	}
-	for id, status := range map[uint32]order.MatchStatus{btc.BipID: order.TakerSwapCast, ltc.BipID: order.MatchConfirmed} {
+	matches := map[uint32]order.MatchStatus{btc.BipID: order.TakerSwapCast, ltc.BipID: order.MatchConfirmed}
+	if ltcSwap {
+		matches[ltc.BipID] = order.TakerSwapCast
+	}
+	for id, status := range matches {
 		dw, err := store.Wallet((&db.Wallet{AssetID: id}).ID())
 		if err != nil {
 			t.Fatal(err)
@@ -219,6 +230,10 @@ func TestUnloadedWithOrders(t *testing.T) {
 	gone := map[uint32]*core.WalletState{btc.BipID: nil}
 	if ids := unloadedWithOrders(&orderCoreStub{states: map[uint32]*core.WalletState{mon.BipID: nil}, all: ord(order.OrderStatusBooked)}); !slices.Equal(ids, []uint32{mon.BipID}) {
 		t.Errorf("VAR not loaded: kept %v", ids)
+	}
+	two := map[uint32]*core.WalletState{btc.BipID: nil, ltc.BipID: nil}
+	if ids := unloadedWithOrders(&orderCoreStub{states: two, all: ord(order.OrderStatusBooked)}); !slices.Equal(ids, []uint32{btc.BipID, ltc.BipID}) {
+		t.Errorf("BTC and LTC not loaded: kept %v", ids)
 	}
 	for _, c := range []struct {
 		name string
