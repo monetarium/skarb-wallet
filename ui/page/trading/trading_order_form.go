@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -395,7 +396,14 @@ func blockOf(st *libwallet.BondStatus, marketErr error, wait libwallet.WalletWai
 	case libwallet.WalletSyncOff:
 		return &formBlock{title: values.String(values.StrSwapWarnSyncIsOff)}
 	case libwallet.WalletNotOpened:
+		if !slices.Contains(repairCoins, wait.Coin) {
+			return &formBlock{title: values.StringF(values.StrWalletDidNotOpen, wait.Coin)}
+		}
+		return &formBlock{title: values.StringF(values.StrWalletRepairOnPage, wait.Coin)}
+	case libwallet.WalletNotLoaded:
 		return &formBlock{title: values.StringF(values.StrWalletDidNotOpen, wait.Coin)}
+	case libwallet.WalletRepairing:
+		return &formBlock{title: values.StringF(values.StrWalletRepairing, wait.Coin)}
 	}
 	return nil
 }

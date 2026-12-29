@@ -3,6 +3,7 @@
 package libwallet
 
 import (
+	"slices"
 	"strings"
 	"time"
 
@@ -73,12 +74,18 @@ func (mgr *AssetsManager) readOpenTrades(c orderCore) (t openTrades) {
 }
 
 // openedWallets is core's WalletState once the login is over: during it the
-// wallets are still locked, which onHold would take for not opened.
+// wallets are still locked, which onHold would take for not opened. So it would
+// the wallet under repair: that one is told as open.
 func (mgr *AssetsManager) openedWallets(c orderCore) func(uint32) *core.WalletState {
 	if mgr.dex.unloaded.Load() == nil {
 		return nil
 	}
-	return c.WalletState
+	return func(id uint32) *core.WalletState {
+		if mgr.dex.repair.isRunning(id) {
+			return &core.WalletState{Running: true, Open: true}
+		}
+		return c.WalletState(id)
+	}
 }
 
 func matchableOrders(orders map[string][]*core.Order) (n int) {
@@ -112,6 +119,7 @@ func activeMatchRows(net dex.Network, orders map[string][]*core.Order, now time.
 					OwnStepDue: ownStepDue(m),
 					RefundSent: m.Refund != nil,
 					OnHold:     onHold(o, state),
+					Repairable: repairable(onHold(o, state), state),
 				})
 			}
 		}
@@ -121,18 +129,30 @@ func activeMatchRows(net dex.Network, orders map[string][]*core.Order, now time.
 
 // onHold is the coin whose wallet keeps core from running a loaded order: core
 // skips it while a wallet is not both connected and unlocked at once with the
-// password, so one connected since, by a balance read, still counts. Empty
-// with the order running, on its way to, or with no state to read.
+// password, so one connected since, by a balance read, still counts. So does a
+// BTC or LTC wallet that a failed repair left closed under a running order.
+// Empty with the order running, on its way to, or with no state to read.
 func onHold(o *core.Order, state func(uint32) *core.WalletState) string {
-	if o.ReadyToTick || state == nil {
+	if state == nil {
 		return ""
 	}
 	for _, id := range []uint32{o.BaseID, o.QuoteID} {
-		if st := state(id); notOpened(st) || !st.Open {
+		st := state(id)
+		if o.ReadyToTick && !(slices.Contains(nativeWallets, id) && notOpened(st)) {
+			continue
+		}
+		if notOpened(st) || !st.Open {
 			return coinSymbol(id)
 		}
 	}
 	return ""
+}
+
+// repairable is whether the wallet on hold is one a repair makes again: BTC or
+// LTC, and loaded by core.
+func repairable(coin string, state func(uint32) *core.WalletState) bool {
+	id, ok := coinID(coin)
+	return ok && slices.Contains(nativeWallets, id) && state(id) != nil
 }
 
 // redeemBy is the redeem deadline Orders shows, from the match time: for a

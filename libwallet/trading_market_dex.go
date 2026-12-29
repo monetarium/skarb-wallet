@@ -29,7 +29,8 @@ func (mgr *AssetsManager) TradingMarkets() (markets []TradingMarket, account boo
 	if err != nil {
 		return nil, false, ErrTradingNoServer // no record of it yet
 	}
-	markets = tradingMarkets(x, func(id uint32) bool { return c.WalletState(id) != nil })
+	held := mgr.dex.repair.listed(c.WalletState)
+	markets = tradingMarkets(x, func(id uint32) bool { return held(id) != nil })
 	if len(x.Markets) == 0 || x.ConnectionStatus != comms.Connected {
 		err = ErrTradingNoServer
 	}

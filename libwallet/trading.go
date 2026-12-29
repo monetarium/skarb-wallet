@@ -114,7 +114,7 @@ func cancelWait(d time.Duration, progress func(TradingProgress), quit <-chan str
 // dexState is the DEX client of the manager's network: none until trading is
 // turned on, or at start with trading on.
 type dexState struct {
-	turnOn sync.Mutex // held through a turn-on
+	turnOn sync.Mutex // held through a turn-on, a login and a repair
 	// placing is set while core places an order, which may outlive the page
 	// that asked for it.
 	placing atomic.Bool
@@ -133,6 +133,7 @@ type dexState struct {
 	// unloaded are the coins of unloadedWithOrders, as the running core's start
 	// or turn-on found them.
 	unloaded atomic.Pointer[[]string]
+	repair   repairState
 
 	mu     sync.RWMutex
 	core   *core.Core
@@ -1110,6 +1111,7 @@ func (mgr *AssetsManager) startDEX() (*core.Core, error) {
 	default:
 	}
 	mgr.dex.core, mgr.dex.stop, mgr.dex.done = c, stop, done
+	go mgr.dex.repair.watch(c, done, stuckTick)
 	return c, nil
 }
 
@@ -1137,6 +1139,7 @@ func (mgr *AssetsManager) stopCore(final bool) {
 	<-mgr.dex.done
 	mgr.dex.core = nil
 	mgr.dex.unloaded.Store(nil)
+	mgr.dex.repair.clear()
 }
 
 // coreDone is the running DEX client's done channel, closed when it stops:

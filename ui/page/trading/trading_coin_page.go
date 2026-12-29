@@ -45,12 +45,13 @@ type coinBackend interface {
 	TradingCoinNextAddress(symbol string) (string, error)
 	TradingCoinSendFee(symbol, address string, atoms uint64, subtract bool) (fee, rate uint64, err error)
 	TradingCoinSend(symbol, address string, atoms uint64, subtract bool, rate uint64, startupPass string) (string, error)
-	VerifyStartupPassphrase(pass string) error
+	repairBackend
 }
 
 // coinState is what the page last read from core, off the frame.
 type coinState struct {
 	running bool
+	repair  libwallet.WalletRepair
 	wallet  *libwallet.CoinWallet
 	err     error // the last read's
 	txs     []libwallet.CoinTx
@@ -89,6 +90,7 @@ type CoinPage struct {
 	symbol string
 	chrome *chrome
 	list   *widget.List
+	repair *repairBlock
 
 	mu    sync.Mutex
 	tab   string
@@ -137,6 +139,7 @@ func newCoinPage(l *load.Load, be coinBackend, symbol, tab string) *CoinPage {
 		symbol:           symbol,
 		chrome:           newChrome(l),
 		list:             &widget.List{List: layout.List{Axis: layout.Vertical}},
+		repair:           newRepairBlock(l, be, symbol),
 		tab:              values.StrInfo,
 		state:            coinState{running: be.TradingRunning()},
 		pages:            []string{""},
@@ -198,6 +201,9 @@ func (pg *CoinPage) refresh() {
 	mgr := pg.be
 	st := coinState{running: mgr.TradingRunning(), before: before}
 	if st.running {
+		st.repair = mgr.TradingWalletRepair(pg.symbol)
+	}
+	if st.running && !walletClosed(st.repair) {
 		st.wallet, st.err = mgr.TradingCoinWallet(pg.symbol)
 		switch {
 		case st.err != nil:
@@ -212,6 +218,9 @@ func (pg *CoinPage) refresh() {
 		}
 		if errors.Is(st.err, libwallet.ErrTradingNotRunning) {
 			st.running = false
+		}
+		if errors.Is(st.err, libwallet.ErrTradingWalletNotOpened) { // a login is still opening it
+			st.err = nil
 		}
 	}
 	var qr image.Image
@@ -257,6 +266,7 @@ func (pg *CoinPage) HandleUserInteractions(gtx C) {
 	}
 	prev, next := pg.prevPage.Clicked(gtx), pg.nextPage.Clicked(gtx)
 	pg.mu.Lock()
+	repair := pg.state.repair
 	// A click before the last one's page is read waits for it.
 	if shown := pg.state.before == pg.pages[len(pg.pages)-1]; shown {
 		if prev && len(pg.pages) > 1 {
@@ -283,6 +293,7 @@ func (pg *CoinPage) HandleUserInteractions(gtx C) {
 			pg.refreshSoon()
 		}()
 	}
+	pg.repair.handle(gtx, pg.ParentWindow(), repair, pg.refreshSoon)
 	pg.handleSend(gtx)
 }
 
@@ -500,32 +511,40 @@ func (pg *CoinPage) Layout(gtx C) D {
 	pg.mu.Unlock()
 	return layout.UniformInset(values.MarginPadding24).Layout(gtx, func(gtx C) D {
 		return pg.chrome.layout(gtx, pg.ParentWindow(), st.running, func(gtx C) D {
-			return pg.Theme.List(pg.list).Layout(gtx, 1, func(gtx C, _ int) D {
-				var body layout.Widget
-				switch tab {
-				case values.StrSend:
-					body = pg.layoutSend
-				case values.StrReceive:
-					body = pg.layoutReceive
-				case values.StrTransactions:
-					body = func(gtx C) D { return pg.layoutTxs(gtx, st.txs, true) }
-				default:
-					body = func(gtx C) D { return pg.layoutInfo(gtx, st) }
-				}
-				return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-					layout.Rigid(func(gtx C) D {
-						if st.err == nil {
-							return D{}
-						}
-						l := pg.Theme.Body2(errLine(st.err))
-						l.Color = pg.Theme.Color.Danger
-						return layout.Inset{Bottom: values.MarginPadding16}.Layout(gtx, l.Layout)
-					}),
-					layout.Rigid(body),
-				)
-			})
+			return pg.Theme.List(pg.list).Layout(gtx, 1, func(gtx C, _ int) D { return pg.layoutBody(gtx, st, tab) })
 		})
 	})
+}
+
+// layoutBody draws the last read's error, what a repair of the wallet has to
+// say, and the tab unless the wallet is closed.
+func (pg *CoinPage) layoutBody(gtx C, st coinState, tab string) D {
+	var body layout.Widget
+	switch tab {
+	case values.StrSend:
+		body = pg.layoutSend
+	case values.StrReceive:
+		body = pg.layoutReceive
+	case values.StrTransactions:
+		body = func(gtx C) D { return pg.layoutTxs(gtx, st.txs, true) }
+	default:
+		body = func(gtx C) D { return pg.layoutInfo(gtx, st) }
+	}
+	if walletClosed(st.repair) {
+		body = func(C) D { return D{} }
+	}
+	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+		layout.Rigid(func(gtx C) D {
+			if st.err == nil {
+				return D{}
+			}
+			l := pg.Theme.Body2(errLine(st.err))
+			l.Color = pg.Theme.Color.Danger
+			return layout.Inset{Bottom: values.MarginPadding16}.Layout(gtx, l.Layout)
+		}),
+		layout.Rigid(func(gtx C) D { return pg.repair.layout(gtx, st.repair) }),
+		layout.Rigid(body),
+	)
 }
 
 func (pg *CoinPage) heading(text string) layout.Widget {

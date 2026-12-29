@@ -869,7 +869,7 @@ func TestWalletsReady(t *testing.T) {
 		{"BTC nearly synced", ready, st(true, false, 1, 3), false, WalletWait{"BTC", WalletSyncing, 99}},
 		{"BTC with no peers", ready, st(true, true, 1, 0), false, WalletWait{"BTC", WalletSyncing, -1}},
 		{"BTC not opened", ready, st(false, false, 0, 0), false, WalletWait{"BTC", WalletNotOpened, 0}},
-		{"no BTC wallet", ready, nil, false, WalletWait{"BTC", WalletNotOpened, 0}},
+		{"no BTC wallet", ready, nil, false, WalletWait{"BTC", WalletNotLoaded, 0}},
 	} {
 		got := walletsReady(varBTC(), func(id uint32) *core.WalletState {
 			if id == mon.BipID {

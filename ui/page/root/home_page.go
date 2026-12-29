@@ -31,6 +31,7 @@ import (
 	"github.com/monetarium/skarb-wallet/ui/page/components"
 	"github.com/monetarium/skarb-wallet/ui/page/seedbackup"
 	"github.com/monetarium/skarb-wallet/ui/page/settings"
+	"github.com/monetarium/skarb-wallet/ui/page/trading"
 	walletpage "github.com/monetarium/skarb-wallet/ui/page/wallet"
 	"github.com/monetarium/skarb-wallet/ui/values"
 )
@@ -807,9 +808,23 @@ func (hp *HomePage) warnSwapsAtStart() {
 		return components.ShowSwapWarning(hp.Load, hp.ParentWindow(), kind, "", func() {
 			if kind == components.WarnSyncOffAtStart {
 				turnSyncOn(w, hp.toggleWalletSync)
+			} else {
+				go hp.repairOnHold()
 			}
 		}) != nil
 	})
+}
+
+// repairOnHold opens the repair of the first wallet that keeps a swap on hold;
+// off the frame, as it asks core.
+func (hp *HomePage) repairOnHold() {
+	matches, _ := hp.AssetsManager.OpenTrades()
+	for _, m := range matches {
+		if m.Repairable {
+			hp.ParentWindow().ShowModal(trading.NewRepairModal(hp.Load, m.OnHold))
+			return
+		}
+	}
 }
 
 // firstAtStart shows one warning at most: sync off's, or, with sync on or

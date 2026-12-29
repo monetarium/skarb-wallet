@@ -254,7 +254,10 @@ func TestOnHold(t *testing.T) {
 		base, qt *core.WalletState
 		want     string
 	}{
-		{"running", true, open, off, ""},
+		{"running", true, open, open, ""},
+		{"running, BTC locked", true, open, locked, ""},
+		{"running, BTC closed by a failed repair", true, open, off, "BTC"},
+		{"running, VAR closed", true, off, open, ""},
 		{"not ready, both open", false, open, open, ""},
 		{"quote not running", false, open, off, "BTC"},
 		{"quote back, but locked", false, open, locked, "BTC"},
@@ -263,7 +266,7 @@ func TestOnHold(t *testing.T) {
 	} {
 		o := &core.Order{ID: dex.Bytes{1}, BaseID: mon.BipID, QuoteID: btc.BipID, BaseSymbol: "var", QuoteSymbol: "btc", ReadyToTick: c.ready,
 			Matches: []*core.Match{{Active: true}}}
-		stub := &orderCoreStub{active: []*core.Order{{ID: dex.Bytes{2}, ReadyToTick: true}, o}, all: []*core.Order{o}, states: map[uint32]*core.WalletState{mon.BipID: c.base, btc.BipID: c.qt}}
+		stub := &orderCoreStub{active: []*core.Order{{ID: dex.Bytes{2}, BaseID: mon.BipID, QuoteID: ltc.BipID, ReadyToTick: true}, o}, all: []*core.Order{o}, states: map[uint32]*core.WalletState{mon.BipID: c.base, btc.BipID: c.qt}}
 		stub.on = true
 		mgr := &AssetsManager{params: &sharedW.InitParams{NetType: utils.Simulation}}
 		for _, want := range []string{"", c.want} { // in the login, then after it

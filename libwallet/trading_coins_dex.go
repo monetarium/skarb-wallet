@@ -31,7 +31,7 @@ func (mgr *AssetsManager) runningCore() *core.Core {
 func (mgr *AssetsManager) TradingCoins() []string {
 	var walletState func(uint32) *core.WalletState
 	if c := mgr.runningCore(); c != nil {
-		walletState = c.WalletState
+		walletState = mgr.dex.repair.listed(c.WalletState)
 	}
 	return tradingCoins(walletState)
 }
@@ -88,6 +88,9 @@ func (mgr *AssetsManager) TradingCoinWallet(symbol string) (*CoinWallet, error) 
 func coinWallet(symbol string, st *core.WalletState, balance func() (*core.WalletBalance, error)) (*CoinWallet, error) {
 	if st == nil {
 		return nil, ErrTradingNotRunning
+	}
+	if !st.Running { // the balance's read would open it, and hold the files a repair moves
+		return nil, ErrTradingWalletNotOpened
 	}
 	bal, err := balance()
 	if err != nil {

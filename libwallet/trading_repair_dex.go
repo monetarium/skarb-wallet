@@ -1,0 +1,415 @@
+//go:build !android && !ios
+
+package libwallet
+
+import (
+	"errors"
+	"fmt"
+	"slices"
+	"sync"
+	"time"
+
+	"decred.org/dcrdex/client/asset"
+	"decred.org/dcrdex/client/asset/mon"
+	"decred.org/dcrdex/client/core"
+	"github.com/shirou/gopsutil/disk"
+)
+
+// repairSpace is the free disk space a repair needs, in bytes: the new wallet
+// grows to 0.8 to 0.95 GB on mainnet, and the old files stay beside it.
+const repairSpace = 1_500_000_000
+
+// scanSpace is what the other coin's repaired wallet can still grow by while it
+// scans.
+const scanSpace = 1_000_000_000
+
+// A wallet's sync stands still after stuckLooks looks, stuckTick apart, with the
+// computer online and no new block; looks offline in between do not count. A
+// sound one gets headers every few
+// seconds and scans 2,000 blocks a minute, or in more on a slow line.
+//
+// A repaired wallet has synced once syncedLooks looks in a row found it so: the
+// LTC wallet reports a batch of 2,000 blocks before it has scanned it.
+const (
+	stuckLooks  = 30
+	syncedLooks = 3
+	stuckTick   = time.Minute
+)
+
+// repairCore is what a repair uses of core.
+type repairCore interface {
+	WalletState(assetID uint32) *core.WalletState
+	OpenWallet(assetID uint32, appPW []byte) error
+	RecoverWallet(assetID uint32, appPW []byte, force bool) error
+	ActiveOrders() (map[string][]*core.Order, map[string][]*core.InFlightOrder, error)
+}
+
+// repairState is what the running core's wallets went through.
+type repairState struct {
+	mu      sync.Mutex
+	running map[uint32]bool
+	// repaired are the coins repaired and not synced since, or with a swap
+	// that waits for a restart: the matches whose own swap was not sent before
+	// the sync.
+	repaired map[uint32][]string
+	looks    map[uint32]syncLook
+}
+
+// syncLook is a height, how many looks in a row found the wallet at it, and how
+// many found it synced.
+type syncLook struct {
+	blocks    uint64
+	n, synced int
+}
+
+// online is whether any of core's wallets has a peer. The stuck wallet's own
+// peers do not tell: neutrino drops each one whose headers do not connect to
+// its damaged ones.
+func online(state func(uint32) *core.WalletState) bool {
+	return slices.ContainsFunc(append([]uint32{mon.BipID}, nativeWallets...), func(id uint32) bool {
+		st := state(id)
+		return st != nil && st.PeerCount > 0
+	})
+}
+
+// openHeld is core whose OpenWallet a shutdown waits for: a stop of core leaves
+// a wallet still opening open, and its files held through a network switch.
+type openHeld struct {
+	*core.Core
+	mgr *AssetsManager
+}
+
+func (c openHeld) OpenWallet(assetID uint32, appPW []byte) error {
+	c.mgr.passChange.Lock()
+	defer c.mgr.passChange.Unlock()
+	if c.mgr.runningCore() != c.Core {
+		return ErrTradingNotRunning
+	}
+	return c.Core.OpenWallet(assetID, appPW)
+}
+
+// TradingWalletRepair is where a coin's wallet stands with a repair. It can
+// wait for a busy core: not for a frame.
+func (mgr *AssetsManager) TradingWalletRepair(symbol string) WalletRepair {
+	c, id, err := mgr.coinCore(symbol)
+	if err != nil || mgr.dex.unloaded.Load() == nil { // during a login the wallets are still closed
+		return RepairNone
+	}
+	return mgr.dex.repair.state(c, id)
+}
+
+// RepairTradingWallet opens a coin's wallet that did not open or, if its files
+// are damaged or missing, or its sync stands still, sets them aside and makes
+// the wallet again from the seed; core's swaps under way then go on. repaired is
+// false for a wallet that only had to be opened. The new wallet still has to
+// sync. Core checks the startup passphrase, its app password.
+//
+// It holds the turn-on lock: an order that a login loads meanwhile would be left
+// out until the next start.
+func (mgr *AssetsManager) RepairTradingWallet(symbol, startupPass string) (repaired bool, err error) {
+	if startupPass == "" {
+		return false, ErrStartupPassphraseRequired
+	}
+	if !mgr.dex.turnOn.TryLock() {
+		return false, ErrTradingTurningOn
+	}
+	defer mgr.dex.turnOn.Unlock()
+	c, id, err := mgr.coinCore(symbol)
+	if err != nil {
+		return false, err
+	}
+	if mgr.dex.unloaded.Load() == nil { // a reset's core, not logged in
+		return false, ErrTradingNotRunning
+	}
+	repaired, err = mgr.dex.repair.run(openHeld{c, mgr}, id, []byte(startupPass), func() (uint64, error) {
+		u, err := disk.Usage(mgr.dexDir())
+		if err != nil {
+			return 0, err
+		}
+		return u.Free, nil
+	})
+	log.Infof("Repair of the DEX's %s wallet: made again %v, error: %v", symbol, repaired, err)
+	return repaired, err
+}
+
+// closedWallet is whether core can do nothing with the wallet: not connected,
+// or connected since by a read without the password.
+func closedWallet(st *core.WalletState) bool { return notOpened(st) || !st.Open }
+
+func (r *repairState) run(c repairCore, id uint32, appPW []byte, free func() (uint64, error)) (repaired bool, err error) {
+	r.setRunning(id, true)
+	defer r.setRunning(id, false)
+	st := c.WalletState(id)
+	if st == nil {
+		return false, ErrTradingWalletNotLoaded
+	}
+	closed := closedWallet(st)
+	if closed {
+		err := c.OpenWallet(id, appPW)
+		if errors.Is(err, asset.ErrWalletInUse) {
+			return false, ErrTradingWalletInUse
+		}
+		if errors.Is(err, ErrTradingNotRunning) {
+			return false, err
+		}
+		// Open with an error, as of its balance's read, will do.
+		if st = c.WalletState(id); err == nil || !closedWallet(st) {
+			return false, nil
+		}
+		if !notOpened(st) {
+			return false, fmt.Errorf("unlocking the wallet: %w", err)
+		}
+		log.Errorf("The DEX's %s wallet does not open, making it again: %v", coinSymbol(id), err)
+	} else if !r.stuck(id, st, online(c.WalletState)) {
+		return false, nil
+	}
+	orders, _, err := c.ActiveOrders()
+	if err != nil {
+		return false, fmt.Errorf("reading the DEX's orders: %w", err)
+	}
+	if !closed && bookedIn(orders, id) {
+		return false, ErrTradingRepairOrders
+	}
+	if n, err := free(); err != nil {
+		log.Errorf("Reading the free disk space: %v", err)
+	} else if n < r.spaceFor(id) {
+		return false, ErrTradingRepairSpace
+	}
+	unsent := unsentSwaps(orders, id)
+	if err := c.RecoverWallet(id, appPW, true); err != nil {
+		switch st := c.WalletState(id); {
+		case notOpened(st):
+		case !st.Open: // the new wallet is in place, and only its unlock failed
+			r.setRepaired(id, unsent)
+		case !closed: // the old one, connected again
+			r.stillStuck(id, st)
+		}
+		if errors.Is(err, asset.ErrWalletInUse) {
+			return false, ErrTradingWalletInUse
+		}
+		return false, err
+	}
+	r.setRepaired(id, unsent)
+	return true, nil
+}
+
+// setRepaired starts the wait for a repaired wallet's sync.
+func (r *repairState) setRepaired(id uint32, unsent []string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.repaired == nil {
+		r.repaired = make(map[uint32][]string)
+	}
+	r.repaired[id] = unsent
+	delete(r.looks, id)
+}
+
+// spaceFor is the free disk space a repair of the coin's wallet needs.
+func (r *repairState) spaceFor(id uint32) uint64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for other := range r.repaired {
+		if other != id && r.looks[other].synced < syncedLooks {
+			return repairSpace + scanSpace
+		}
+	}
+	return repairSpace
+}
+
+// bookedIn is whether an order of the coin can still match.
+func bookedIn(orders map[string][]*core.Order, id uint32) bool {
+	for _, ords := range orders {
+		of := slices.DeleteFunc(slices.Clone(ords), func(o *core.Order) bool { return o.BaseID != id && o.QuoteID != id })
+		if matchableOrders(map[string][]*core.Order{"": of}) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// unsentSwaps are the running matches whose own swap, in the coin, is not sent.
+// Core looks for the coins of such a swap at a login only, and a wallet made
+// again has none before its scan.
+func unsentSwaps(orders map[string][]*core.Order, id uint32) (matches []string) {
+	for _, ords := range orders {
+		for _, o := range ords {
+			if from := map[bool]uint32{true: o.BaseID, false: o.QuoteID}[o.Sell]; from != id {
+				continue
+			}
+			for _, m := range o.Matches {
+				if m.Active && !m.IsCancel && !m.Revoked && m.Swap == nil {
+					matches = append(matches, m.MatchID.String())
+				}
+			}
+		}
+	}
+	return matches
+}
+
+func (r *repairState) state(c repairCore, id uint32) WalletRepair {
+	if r.isRunning(id) {
+		return RepairRunning
+	}
+	st := c.WalletState(id)
+	switch {
+	case st == nil:
+		return RepairNone
+	case closedWallet(st):
+		return RepairNotOpened
+	}
+	r.mu.Lock()
+	unsent, repaired := r.repaired[id]
+	synced := r.looks[id].synced >= syncedLooks
+	r.mu.Unlock()
+	switch {
+	case repaired && r.stuck(id, st, online(c.WalletState)):
+		return RepairScanStuck
+	case repaired && !synced:
+		return RepairScanning
+	case repaired:
+		orders, _, err := c.ActiveOrders()
+		if err != nil {
+			log.Errorf("Reading the DEX's orders after a repair: %v", err)
+			return RepairNone
+		}
+		if slices.ContainsFunc(unsentSwaps(orders, id), func(m string) bool { return slices.Contains(unsent, m) }) {
+			return RepairRestart
+		}
+		r.mu.Lock()
+		delete(r.repaired, id)
+		r.mu.Unlock()
+	case r.stuck(id, st, online(c.WalletState)):
+		return RepairStuck
+	}
+	return RepairNone
+}
+
+func (r *repairState) setRunning(id uint32, on bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.running == nil {
+		r.running = make(map[uint32]bool)
+	}
+	r.running[id] = on
+}
+
+func (r *repairState) isRunning(id uint32) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.running[id]
+}
+
+// clear forgets a core that stopped.
+func (r *repairState) clear() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.repaired, r.looks = nil, nil
+}
+
+// watch looks at the wallets' syncs until done.
+func (r *repairState) watch(c repairCore, done <-chan struct{}, every time.Duration) {
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-done:
+			return
+		case <-t.C:
+			on := online(c.WalletState)
+			for _, id := range nativeWallets {
+				st := c.WalletState(id)
+				r.look(id, st, on)
+				r.noteUnsent(c, id, st)
+			}
+		}
+	}
+}
+
+// noteUnsent adds the matches made while a repaired wallet syncs, as of an order
+// whose cancel the server got too late.
+func (r *repairState) noteUnsent(c repairCore, id uint32, st *core.WalletState) {
+	r.mu.Lock()
+	noted, repaired := r.repaired[id]
+	r.mu.Unlock()
+	if !repaired || notOpened(st) || st.Synced {
+		return
+	}
+	orders, _, err := c.ActiveOrders()
+	if err != nil {
+		log.Errorf("Reading the DEX's orders during a repaired wallet's sync: %v", err)
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, repaired := r.repaired[id]; !repaired {
+		return
+	}
+	for _, m := range unsentSwaps(orders, id) {
+		if !slices.Contains(noted, m) {
+			noted = append(noted, m)
+		}
+	}
+	r.repaired[id] = noted
+}
+
+// look counts one look at a wallet's sync. A closed wallet is not looked at,
+// and one found stuck stays so until it moves, online or not.
+func (r *repairState) look(id uint32, st *core.WalletState, online bool) {
+	if notOpened(st) || st.SyncStatus == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.looks == nil {
+		r.looks = make(map[uint32]syncLook)
+	}
+	l, seen := r.looks[id]
+	switch {
+	case !seen || st.Synced || st.SyncStatus.Blocks != l.blocks:
+		l.blocks, l.n = st.SyncStatus.Blocks, 0
+	case l.n < stuckLooks && online: // offline the count waits
+		l.n++
+	}
+	if l.synced++; !st.Synced {
+		l.synced = 0
+	}
+	r.looks[id] = l
+}
+
+// stuck is whether the wallet's sync stands still, with the computer online.
+func (r *repairState) stuck(id uint32, st *core.WalletState, online bool) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	l, seen := r.looks[id]
+	return seen && l.n >= stuckLooks && !st.Synced && online && st.SyncStatus != nil && st.SyncStatus.Blocks == l.blocks
+}
+
+// stillStuck keeps a wallet stuck, at the height it has after a failed repair.
+func (r *repairState) stillStuck(id uint32, st *core.WalletState) {
+	if notOpened(st) || st.SyncStatus == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.looks[id] = syncLook{blocks: st.SyncStatus.Blocks, n: stuckLooks}
+}
+
+// listed is state, with one for a coin whose wallet core puts back at the end of
+// a repair, so that the menu keeps the coin.
+func (r *repairState) listed(state func(uint32) *core.WalletState) func(uint32) *core.WalletState {
+	return func(id uint32) *core.WalletState {
+		st := state(id)
+		if st == nil && r.isRunning(id) {
+			return new(core.WalletState)
+		}
+		return st
+	}
+}
+
+// waitFor is w, or the wait for the repair of its wallet.
+func (r *repairState) waitFor(w WalletWait) WalletWait {
+	if id, ok := coinID(w.Coin); ok && r.isRunning(id) {
+		return WalletWait{Coin: w.Coin, State: WalletRepairing}
+	}
+	return w
+}

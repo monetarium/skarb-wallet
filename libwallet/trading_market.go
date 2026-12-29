@@ -30,7 +30,9 @@ const (
 	WalletReady WalletReadiness = iota
 	WalletSyncing
 	WalletSyncOff   // the trading wallet's sync is turned off; VAR only
-	WalletNotOpened // core could not open it at this start
+	WalletNotOpened // core could not open it; its page can repair it
+	WalletNotLoaded // core has no such wallet in this run
+	WalletRepairing
 )
 
 // WalletWait is a wallet an order has to wait for, and why.

@@ -398,7 +398,7 @@ func (mgr *AssetsManager) TradingWalletsReady(m *TradingMarket) (WalletWait, err
 		return WalletWait{}, ErrTradingNotRunning
 	}
 	w := mgr.WalletWithID(mgr.TradingWalletID())
-	return walletsReady(m, c.WalletState, w != nil && !w.IsConnectedToNetwork() && !w.IsSyncing()), nil
+	return mgr.dex.repair.waitFor(walletsReady(m, c.WalletState, w != nil && !w.IsConnectedToNetwork() && !w.IsSyncing())), nil
 }
 
 func walletsReady(m *TradingMarket, state func(uint32) *core.WalletState, varSyncOff bool) WalletWait {
@@ -410,7 +410,9 @@ func walletsReady(m *TradingMarket, state func(uint32) *core.WalletState, varSyn
 		switch {
 		case w.id == mon.BipID && varSyncOff:
 			return WalletWait{Coin: w.coin, State: WalletSyncOff}
-		case st == nil || !st.Running:
+		case st == nil:
+			return WalletWait{Coin: w.coin, State: WalletNotLoaded}
+		case !st.Running:
 			return WalletWait{Coin: w.coin, State: WalletNotOpened}
 		case !st.Synced:
 			return WalletWait{Coin: w.coin, State: WalletSyncing, Percent: min(int(st.SyncProgress*100), 99)}
