@@ -230,7 +230,7 @@ var repairLines = map[libwallet.WalletRepair]struct {
 	libwallet.RepairRunning:   {"is being repaired", false, true},
 	libwallet.RepairScanning:  {"was repaired and is syncing. This takes about 10 minutes", false, false},
 	libwallet.RepairScanStuck: {"was repaired but has stopped syncing", false, false},
-	libwallet.RepairRestart:   {"Restart Skarb now", false, false},
+	libwallet.RepairRestart:   {"If it is not sent in a few minutes, restart Skarb", false, false},
 }
 
 // TestCoinPageRepair: each state's line and button; a closed wallet is not
