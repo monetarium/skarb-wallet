@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"sync"
@@ -18,9 +19,12 @@ import (
 
 	"go.etcd.io/bbolt"
 
+	"decred.org/dcrdex/client/asset"
 	"decred.org/dcrdex/client/asset/btc"
 	"decred.org/dcrdex/client/asset/ltc"
+	"decred.org/dcrdex/client/asset/mon"
 	"decred.org/dcrdex/client/core"
+	"decred.org/dcrdex/client/db"
 	"decred.org/dcrdex/dex"
 	"decred.org/dcrdex/dex/config"
 	"decred.org/dcrdex/dex/order"
@@ -179,6 +183,9 @@ func testRepairRedeem(t *testing.T, quote uint32) {
 		t.Errorf("a wrong password: %v, %v", repaired, err)
 	}
 	r.state("a wrong password", RepairNotOpened)
+	if r.h.mgr.dex.repair.isRepaired(quote) {
+		t.Error("a wrong password counts as a wallet made again")
+	}
 
 	backup := filepath.Join(r.h.mgr.dexDir(), "assetdb-backup")
 	if err := os.WriteFile(backup, nil, 0o600); err != nil { // no folder can be made there
@@ -245,29 +252,301 @@ func testRepairStuck(t *testing.T, quote uint32) {
 		ord, err := r.h.core.Order(booked)
 		return err == nil && ord.Status == order.OrderStatusBooked
 	})
-	st := r.h.core.WalletState(quote)
-	stuck := &core.WalletState{Running: true, Open: true, PeerCount: 1, SyncStatus: st.SyncStatus}
-	stuckCore := &stuckStub{Core: r.h.core, id: quote, st: stuck}
-	run := func() (bool, error) {
-		// Anew each time: Skarb's own look, once a minute, sees the real wallet
-		// synced and ends the count.
-		for range stuckLooks + 1 {
-			r.h.mgr.dex.repair.look(quote, stuck, true)
-		}
-		return r.h.mgr.dex.repair.run(stuckCore, quote, []byte(hStartup), plenty, noDB)
-	}
-	if repaired, err := run(); repaired || !errors.Is(err, ErrTradingRepairOrders) {
+	if repaired, err := r.repairStuck(); repaired || !errors.Is(err, ErrTradingRepairOrders) {
 		t.Errorf("an order booked: %v, %v", repaired, err)
 	}
 	cancelBooked(t, r.h.core, booked)
 
 	id := r.trade(true, nil)
 	r.mined("Skarb's swap", 2*time.Minute, func() bool { m := r.match(id); return m != nil && m.Swap != nil })
-	if repaired, err := run(); !repaired || err != nil {
+	if repaired, err := r.repairStuck(); !repaired || err != nil {
 		t.Fatalf("a swap under way: %v, %v", repaired, err)
 	}
 	r.redeemed("after the repair", id)
 	r.synced("redeemed")
+}
+
+// repairStuck repairs the open wallet, told to Skarb as stuck: anew each time, as
+// Skarb's own look, once a minute, sees the real wallet synced and ends the count.
+func (r *repairRig) repairStuck() (repaired bool, err error) {
+	stuck := &core.WalletState{Running: true, Open: true, PeerCount: 1, SyncStatus: r.h.core.WalletState(r.quote).SyncStatus}
+	for range stuckLooks + 1 {
+		r.h.mgr.dex.repair.look(r.quote, stuck, true)
+	}
+	return r.h.mgr.dex.repair.run(&stuckStub{Core: r.h.core, id: r.quote, st: stuck}, r.quote, []byte(hStartup), plenty, noDB)
+}
+
+// trades matches Skarb, who sells VAR, with the counterparty. The maker's order
+// is booked first.
+func (r *repairRig) trades(skarbIsMaker bool) (id, cpID dex.Bytes) {
+	r.t.Helper()
+	skarb := func() dex.Bytes { id = r.order(r.h.core, hStartup, true); return id }
+	cp := func() dex.Bytes { cpID = r.order(r.cp, "counterparty pass", false); return cpID }
+	first, second, c := cp, skarb, r.cp
+	if skarbIsMaker {
+		first, second, c = skarb, cp, r.h.core
+	}
+	booked := first()
+	r.t.Cleanup(func() {
+		if r.t.Failed() {
+			cancelBooked(r.t, c, booked)
+		}
+	})
+	waitFor(r.t, "the maker's order booked", time.Minute, func() bool {
+		ord, err := c.Order(booked)
+		return err == nil && ord.Status == order.OrderStatusBooked
+	})
+	second()
+	return id, cpID
+}
+
+// cpMatch is the counterparty's match of its order, empty until there is one.
+func (r *repairRig) cpMatch(cpID dex.Bytes) *core.Match {
+	ord, err := r.cp.Order(cpID)
+	if err != nil || len(ord.Matches) == 0 {
+		return new(core.Match)
+	}
+	return ord.Matches[0]
+}
+
+// repairMissed starts Skarb with a damaged wallet and the counterparty's swap
+// not checked, and repairs it.
+func (r *repairRig) repairMissed(id dex.Bytes) {
+	r.t.Helper()
+	overwrite(r.t, filepath.Join(r.folder(), "wallet.db"), 0, 64<<10)
+	r.h = r.h.restart(r.t)
+	r.state("damaged", RepairNotOpened)
+	if r.match(id).CounterSwap != nil {
+		r.t.Fatal("Skarb had checked the counterparty's swap before the quit")
+	}
+	r.repair("damaged")
+}
+
+// TestRepairMissedTakerSwap: Skarb, the maker, is closed as the counterparty
+// swaps, and its BTC wallet does not open at the next start, whose login finds
+// that swap. After the repair Skarb checks it and redeems.
+func TestRepairMissedTakerSwap(t *testing.T) {
+	r := newRepairRig(t, btc.BipID)
+	id, cpID := r.trades(true)
+	// The server has then answered Skarb's report of its swap too. Without that
+	// answer stored, core reports the swap again and finds the other by that.
+	waitFor(t, "Skarb's swap known to the counterparty", time.Minute, func() bool { return r.cpMatch(cpID).CounterSwap != nil })
+	time.Sleep(time.Second)
+	shutdown(r.h.mgr)
+	r.mined("the counterparty's swap", time.Minute, func() bool { return r.cpMatch(cpID).Swap != nil })
+	r.repairMissed(id)
+	r.redeemed("after the repair", id)
+}
+
+// TestRepairMissedMakerSwap: the same with Skarb as the taker, closed as it is
+// matched. The maker's swap takes the server about 3 s to announce. After the
+// repair Skarb checks it, swaps and redeems.
+func TestRepairMissedMakerSwap(t *testing.T) {
+	r := newRepairRig(t, btc.BipID)
+	id, cpID := r.trades(false)
+	waitFor(t, "the match", time.Minute, func() bool { return r.match(id) != nil })
+	shutdown(r.h.mgr)
+	waitFor(t, "the counterparty's swap", time.Minute, func() bool { return r.cpMatch(cpID).Swap != nil })
+	r.repairMissed(id)
+	if m := r.match(id); m.Side != order.Taker {
+		t.Errorf("Skarb is the %v, want the taker", m.Side)
+	}
+	r.mined("Skarb's swap", 2*time.Minute, func() bool { return r.match(id).Swap != nil })
+	r.mined("Skarb's redeem", 3*time.Minute, func() bool { return r.match(id).Redeem != nil })
+}
+
+// TestRepairAsSwapAnnounced: the counterparty's swap is announced while the
+// repair has the BTC wallet out: from 1 s to about 5 s after the swap, and the
+// server takes about 3 s. Skarb, the maker, checks it after the repair and redeems.
+func TestRepairAsSwapAnnounced(t *testing.T) {
+	r := newRepairRig(t, btc.BipID)
+	id, cpID := r.trades(true)
+	waitFor(t, "Skarb's swap known to the counterparty", time.Minute, func() bool { return r.cpMatch(cpID).CounterSwap != nil })
+	mineVAR(t, 1)
+	waitFor(t, "the counterparty's swap", time.Minute, func() bool { return r.cpMatch(cpID).Swap != nil })
+	time.Sleep(time.Second)
+	if r.match(id).CounterSwap != nil {
+		t.Fatal("the counterparty's swap was announced before the repair")
+	}
+	if repaired, err := r.repairStuck(); !repaired || err != nil {
+		t.Fatalf("the repair: %v, %v", repaired, err)
+	}
+	r.redeemed("after the repair", id)
+}
+
+// pauseVARMiner stops the VAR harness's own miner, a block every 15 s, until the
+// test ends: with none, a taker's swap waits for the maker's block.
+func pauseVARMiner(t *testing.T) {
+	keys := func(k ...string) error {
+		return exec.Command("tmux", append([]string{"send-keys", "-t", "var-harness:miner"}, k...)...).Run()
+	}
+	if err := keys("C-c"); err != nil {
+		t.Logf("no VAR miner to pause: %v", err) // a harness started with NOMINER
+		return
+	}
+	t.Cleanup(func() {
+		if err := keys("while true; do ./mine-alpha 1; sleep 15; done", "C-m"); err != nil {
+			t.Errorf("the VAR harness's miner is still off: %v", err)
+		}
+	})
+}
+
+// buys matches Skarb, the taker, who buys VAR and pays the quote coin. Its swap
+// then waits until the test mines a VAR block.
+func (r *repairRig) buys() (id dex.Bytes) {
+	r.t.Helper()
+	pauseVARMiner(r.t)
+	cpID := r.order(r.cp, "counterparty pass", true)
+	r.t.Cleanup(func() {
+		if r.t.Failed() {
+			cancelBooked(r.t, r.cp, cpID)
+		}
+	})
+	waitFor(r.t, "the maker's order booked", time.Minute, func() bool {
+		ord, err := r.cp.Order(cpID)
+		return err == nil && ord.Status == order.OrderStatusBooked
+	})
+	id = r.order(r.h.core, hStartup, false)
+	waitFor(r.t, "the match", time.Minute, func() bool { return r.match(id) != nil })
+	return id
+}
+
+// TestRepairAsSwapDue: Skarb, the taker, pays BTC, and its swap falls due while
+// a repair has the BTC wallet out: the maker's gets its block then. The swap
+// goes out by itself, once, when the new wallet has found the coins. Core tries a
+// failed swap again within the broadcast timeout anyway: a due time past it needs
+// a server with one much shorter than the taker's lock time.
+func TestRepairAsSwapDue(t *testing.T) {
+	r := newRepairRig(t, btc.BipID)
+	id := r.buys()
+	waitFor(t, "the maker's swap", time.Minute, func() bool { return r.match(id).CounterSwap != nil })
+	if r.match(id).Swap != nil {
+		t.Fatal("Skarb's swap went out before the maker's had a block")
+	}
+	start := time.Now()
+	repaired := make(chan error, 1)
+	go func() {
+		_, err := r.repairStuck()
+		repaired <- err
+	}()
+	waitFor(t, "the wallet out", 10*time.Second, func() bool {
+		st := r.h.core.WalletState(btc.BipID)
+		return st == nil || !st.Running
+	})
+	mineVAR(t, 1)
+	t.Logf("the maker's swap mined %v after the repair's start", time.Since(start))
+	if err := <-repaired; err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("repaired in %v, Skarb's swap sent %v, state %d", time.Since(start), r.match(id).Swap != nil, r.h.mgr.TradingWalletRepair("BTC"))
+	r.mined("Skarb's swap", 2*time.Minute, func() bool { return r.match(id).Swap != nil })
+	t.Logf("Skarb's swap out %v after the repair's start", time.Since(start))
+	r.mined("Skarb's redeem", 3*time.Minute, func() bool { return r.match(id).Redeem != nil })
+
+	txs, err := r.h.core.TxHistory(btc.BipID, 0, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if swaps := len(slices.DeleteFunc(txs, func(tx *asset.WalletTransaction) bool { return tx.Type != asset.Swap })); swaps != 1 {
+		t.Errorf("%d BTC contracts sent, want 1", swaps)
+	}
+	notes, _, err := r.h.core.Notifications(1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := len(slices.DeleteFunc(notes, func(n *db.Notification) bool { return n.Topic() != core.TopicSwapSendError })); n > 1 {
+		t.Errorf("%d notes of a failed swap, want 1 at most", n)
+	} else {
+		t.Logf("%d notes of a failed swap", n)
+	}
+	r.synced("redeemed")
+	for range syncedLooks {
+		r.h.mgr.dex.repair.look(btc.BipID, r.h.core.WalletState(btc.BipID), true)
+	}
+	r.state("the swap sent", RepairNone)
+}
+
+// TestUnsentSwapHoldsCoins: Skarb, the taker, pays BTC; no block is mined, so its
+// swap waits for the maker's. With BTC's wallet marked as made again, an order,
+// a send and each use of a bond in BTC are refused: first as it syncs, then for
+// the swap, which goes out in the end.
+func TestUnsentSwapHoldsCoins(t *testing.T) {
+	r := newRepairRig(t, btc.BipID)
+	mgr := r.h.mgr
+	addr, err := r.h.core.NewDepositAddress(btc.BipID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A second coin: the order takes the first.
+	available := func() uint64 {
+		bal, err := r.h.core.AssetBalance(btc.BipID)
+		if err != nil {
+			return 0
+		}
+		return bal.Available
+	}
+	first := available()
+	nativeCtl(t, "btc", "alpha", "sendtoaddress", addr, "0.1")
+	r.mined("core's second BTC coin", nativeCredit, func() bool { return available() > first })
+	id := r.buys()
+	market := &TradingMarket{Base: "VAR", Quote: "BTC", BaseID: mon.BipID, QuoteID: btc.BipID}
+	waits := func(when string, want WalletReadiness) {
+		t.Helper()
+		if wait, err := mgr.TradingWalletsReady(market); err != nil || wait.State != want || want != WalletReady && wait.Coin != "BTC" {
+			t.Errorf("%s: an order waits for %+v, %v; want %d", when, wait, err, want)
+		}
+	}
+	amount := func(when string, unread bool) uint64 {
+		t.Helper()
+		st, err := mgr.TradingBondStatus()
+		if err != nil || st.Choice("BTC") == nil {
+			t.Fatalf("%s: BTC's bond %+v, %v", when, st, err)
+		}
+		if c := st.Choice("BTC"); c.Unread != unread {
+			t.Errorf("%s: BTC's bond choice %+v, want unread %v", when, c, unread)
+		}
+		return st.Choice("BTC").Amount
+	}
+	waits("before", WalletReady)
+	bond := amount("before", false)
+
+	repair := &mgr.dex.repair
+	repair.setRepaired(btc.BipID, []string{r.match(id).MatchID.String()})
+	waits("as it syncs", WalletSyncing)
+	amount("as it syncs", true)
+	for range syncedLooks {
+		repair.look(btc.BipID, r.h.core.WalletState(btc.BipID), true)
+	}
+	r.state("synced", RepairRestart)
+	waits("synced", WalletSwapUnsent)
+	amount("synced", true)
+	_, rate, err := mgr.TradingCoinSendFee("BTC", addr, 100_000, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for use, do := range map[string]func() error{
+		"a send": func() error {
+			txid, err := mgr.TradingCoinSend("BTC", addr, 100_000, false, rate, hStartup)
+			if txid != "" {
+				t.Errorf("a send went out: %s", txid)
+			}
+			return err
+		},
+		"the renewal's coin":  func() error { return mgr.SetBondCoin("BTC", bond) },
+		"a renewal turned on": func() error { return mgr.SetBondRenewal(true, "BTC", bond) },
+		"an extra bond":       func() error { return mgr.CoverPenalties(1, "BTC", bond) },
+	} {
+		if err := do(); !errors.Is(err, ErrTradingSwapUnsent) {
+			t.Errorf("%s: %v, want it refused for the swap", use, err)
+		}
+	}
+	if r.match(id).Swap != nil {
+		t.Fatal("Skarb's swap went out before the checks ended")
+	}
+	r.mined("Skarb's swap", 2*time.Minute, func() bool { return r.match(id).Swap != nil })
+	waits("the swap sent", WalletReady)
+	r.state("the swap sent", RepairNone)
+	r.mined("Skarb's redeem", 3*time.Minute, func() bool { return r.match(id).Redeem != nil })
 }
 
 // stuckStub is core with one wallet told as stuck until its repair.
