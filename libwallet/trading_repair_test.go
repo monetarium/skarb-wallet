@@ -95,6 +95,7 @@ func TestRepairRun(t *testing.T) {
 	closed, locked := &core.WalletState{Open: true}, &core.WalletState{Running: true}
 	inUse := fmt.Errorf("OpenWallet: %w", asset.ErrWalletInUse)
 	damaged := errors.New("wallet.db is damaged")
+	lockedRead := &core.WalletState{Running: true, Balance: &core.WalletBalance{Balance: &db.Balance{Stamp: time.Now().Add(time.Hour)}}}
 	balanceRead := walletAt(5, 0, false)
 	balanceRead.Balance = &core.WalletBalance{Balance: &db.Balance{Stamp: time.Now().Add(time.Hour)}}
 	booked := func(quote uint32, s order.OrderStatus) []*core.Order {
@@ -116,6 +117,8 @@ func TestRepairRun(t *testing.T) {
 		{name: "opens, core's database not written", core: repairCoreStub{st: closed, opened: balanceRead, openErr: damaged}, calls: []string{openCall}},
 		{name: "locked", core: repairCoreStub{st: locked, opened: walletAt(5, 0, false)}, calls: []string{openCall}},
 		{name: "locked, and stays so", core: repairCoreStub{st: locked, openErr: damaged}, repaired: true, calls: []string{openCall, recoverCall}},
+		{name: "locked, its balance read", core: repairCoreStub{st: locked, opened: lockedRead, openErr: damaged}, repaired: true, calls: []string{openCall, recoverCall}},
+		{name: "core stops at the open", core: repairCoreStub{st: closed, openErr: ErrTradingNotRunning}, err: ErrTradingNotRunning, calls: []string{openCall}},
 		{name: "files held", core: repairCoreStub{st: closed, openErr: inUse}, err: ErrTradingWalletInUse, calls: []string{openCall}},
 		{name: "damaged", core: repairCoreStub{st: closed, openErr: damaged}, repaired: true, calls: []string{openCall, recoverCall}},
 		{name: "damaged, an order booked", core: repairCoreStub{st: closed, openErr: damaged, orders: booked(btc.BipID, order.OrderStatusBooked)}, repaired: true, calls: []string{openCall, recoverCall}},
@@ -126,6 +129,8 @@ func TestRepairRun(t *testing.T) {
 		{name: "damaged, orders unread", core: repairCoreStub{st: closed, openErr: damaged, ordersErr: damaged}, err: damaged, calls: []string{openCall}},
 		{name: "works", core: repairCoreStub{st: walletAt(5, 3, false)}},
 		{name: "stuck", core: repairCoreStub{st: walletAt(5, 3, false)}, stuck: true, repaired: true, calls: []string{recoverCall}},
+		{name: "stuck, the computer offline", core: repairCoreStub{st: walletAt(5, 0, false)}, stuck: true},
+		{name: "stuck, an order from the coin as base booked", core: repairCoreStub{st: walletAt(5, 3, false), orders: []*core.Order{{BaseID: btc.BipID, QuoteID: ltc.BipID, Status: order.OrderStatusBooked}}}, stuck: true, err: ErrTradingRepairOrders},
 		{name: "stuck until now", core: repairCoreStub{st: walletAt(6, 3, false)}, stuck: true},
 		{name: "stuck, an order booked", core: repairCoreStub{st: walletAt(5, 3, false), orders: booked(btc.BipID, order.OrderStatusBooked)}, stuck: true, err: ErrTradingRepairOrders},
 		{name: "stuck, an order in its epoch", core: repairCoreStub{st: walletAt(5, 3, false), orders: booked(btc.BipID, order.OrderStatusEpoch)}, stuck: true, err: ErrTradingRepairOrders},
@@ -166,6 +171,7 @@ func TestRepairState(t *testing.T) {
 	want("syncing", walletAt(5, 3, false), RepairNone)
 	stuckAt(&r, 5)
 	want("stuck", walletAt(5, 3, false), RepairStuck)
+	want("stuck, with one peer", walletAt(5, 1, false), RepairStuck)
 	want("stuck, the computer offline", walletAt(5, 0, false), RepairNone)
 	stub.varPeers = 2
 	want("stuck, with no peers of its own", walletAt(5, 0, false), RepairStuck)
@@ -202,7 +208,7 @@ func TestRepairState(t *testing.T) {
 	market := &TradingMarket{Base: "VAR", Quote: "BTC", BaseID: mon.BipID, QuoteID: btc.BipID}
 	uses := func(when string, state WalletReadiness, spend error) {
 		t.Helper()
-		if got := r.settling(stub, market); got.State != state || got.Coin != map[bool]string{true: "BTC"}[state != WalletReady] {
+		if got := r.settling(stub, market); state == WalletSyncing && got.Percent != -1 || got.State != state || got.Coin != map[bool]string{true: "BTC"}[state != WalletReady] {
 			t.Errorf("%s: an order waits for %+v, want %d", when, got, state)
 		}
 		if err := r.spendable(stub, btc.BipID); !errors.Is(err, spend) {
@@ -230,11 +236,21 @@ func TestRepairState(t *testing.T) {
 	}
 	want("synced, two swaps not sent", walletAt(9, 3, true), RepairRestart)
 	uses("synced, two swaps not sent", WalletSwapUnsent, ErrTradingSwapUnsent)
+	stub.ordersErr = errors.New("database")
+	if err := r.spendable(stub, btc.BipID); !errors.Is(err, stub.ordersErr) {
+		t.Errorf("a send with the orders unread: %v", err)
+	}
+	want("synced, the orders unread", walletAt(9, 3, true), RepairNone)
+	stub.ordersErr = nil
+	want("synced, the orders read again", walletAt(9, 3, true), RepairRestart)
 	bonds := &BondStatus{Choices: []BondChoice{{Symbol: "VAR", Amount: 5}, {Symbol: "BTC", Amount: 5}}}
 	for coin, refused := range map[string]error{"BTC": ErrTradingSwapUnsent, "VAR": nil} {
 		if _, err := r.bondChoice(stub, bonds, coin, 5); !errors.Is(err, refused) {
 			t.Errorf("a renewal in %s with a swap not sent: %v, want %v", coin, err, refused)
 		}
+	}
+	if _, err := r.bondChoice(stub, bonds, "VAR", 6); !errors.Is(err, ErrTradingBondAmount) {
+		t.Errorf("a bond at another amount than the user saw: %v", err)
 	}
 	stub.orders = append(stub.orders, &core.Order{BaseID: mon.BipID, QuoteID: btc.BipID, Matches: []*core.Match{{MatchID: id(9), Active: true}}})
 	r.look(btc.BipID, walletAt(9, 0, false), true)
@@ -247,7 +263,9 @@ func TestRepairState(t *testing.T) {
 	ord.Matches[0].Revoked = true
 	want("synced, one swap not sent", walletAt(9, 3, true), RepairRestart)
 	ord.Matches[5].Swap = sent
-	want("synced, none waits", walletAt(9, 3, true), RepairNone)
+	stub.orders = append(stub.orders, &core.Order{BaseID: mon.BipID, QuoteID: btc.BipID, Matches: []*core.Match{{MatchID: id(9), Active: true}}})
+	want("synced, none waits but one made since", walletAt(9, 3, true), RepairNone)
+	stub.orders = stub.orders[:2]
 	uses("synced, none waits", WalletReady, nil)
 	ord.Matches[5].Swap = nil
 	want("over", walletAt(9, 3, true), RepairNone)
@@ -286,6 +304,10 @@ func TestRepairUnlockFailed(t *testing.T) {
 	if got := r.state(stub, btc.BipID); got != RepairScanning {
 		t.Errorf("opened: %v", got)
 	}
+	stuckAt(&r, 1)
+	if got := r.state(stub, btc.BipID); got != RepairScanStuck {
+		t.Errorf("opened, its scan stuck: %v", got)
+	}
 }
 
 // TestRepairConnectFailed: a repair that fails with the new files made, but not
@@ -315,6 +337,21 @@ func TestRepairConnectFailed(t *testing.T) {
 	if got := r.state(stub, btc.BipID); got != RepairScanning {
 		t.Errorf("the new files open: %v", got)
 	}
+	stuckAt(&r, 1)
+	if got := r.state(stub, btc.BipID); got != RepairStuck {
+		t.Errorf("the new files stuck, no repair of theirs done: %v", got)
+	}
+	again := &repairCoreStub{st: walletAt(1, 3, false)}
+	if repaired, err := r.run(again, btc.BipID, []byte("pw"), plenty, noDB); !repaired || err != nil {
+		t.Errorf("a repair of the stuck new files: %v, %v", repaired, err)
+	}
+	stuckAt(&r, 1)
+	if got := r.state(again, btc.BipID); got != RepairScanStuck {
+		t.Errorf("repaired after a failure, and stuck: %v", got)
+	}
+	r.mu.Lock()
+	r.repaired[btc.BipID] = []string{dex.Bytes{1}.String()}
+	r.mu.Unlock()
 	synced(&r)
 	stub.st = walletAt(9, 3, true)
 	if got := r.state(stub, btc.BipID); got != RepairRestart {
@@ -364,6 +401,7 @@ func TestSyncLooks(t *testing.T) {
 	stuck("no peers for long", 5, false)
 	looks(1, &core.WalletState{})
 	looks(1, nil)
+	looks(1, &core.WalletState{SyncStatus: &asset.SyncStatus{Blocks: 9}}) // core keeps a closed wallet's last one
 	looks(1, walletAt(5, 3, false))
 	stuck("long enough", 5, true)
 	looks(1, walletAt(5, 0, false))
@@ -407,6 +445,104 @@ func TestRepairSpace(t *testing.T) {
 		r.look(ltc.BipID, walletAt(9, 3, true), true)
 	}
 	want("LTC synced, its swaps wait for a restart", btc.BipID, repairSpace)
+}
+
+// TestSyncedLooks: a repaired wallet's balance is complete after three synced
+// looks in a row, those before the repair not counted.
+func TestSyncedLooks(t *testing.T) {
+	var r repairState
+	look := func(synced ...bool) {
+		for _, s := range synced {
+			r.look(btc.BipID, walletAt(9, 3, s), true)
+		}
+	}
+	look(true, true, true)
+	r.setRepaired(btc.BipID, nil)
+	for _, c := range []struct {
+		looks []bool
+		scans bool
+	}{{nil, true}, {[]bool{true, true}, true}, {[]bool{false}, true}, {[]bool{true, true}, true}, {[]bool{true}, false}} {
+		if look(c.looks...); r.scans(btc.BipID) != c.scans {
+			t.Errorf("after %v: scans %v", c.looks, !c.scans)
+		}
+	}
+}
+
+// TestRepairFigures: the texts and the PR name these.
+func TestRepairFigures(t *testing.T) {
+	if stuckLooks*stuckTick != 30*time.Minute || repairSpace != 1_500_000_000 || scanSpace != 1_000_000_000 {
+		t.Error(stuckLooks*stuckTick, repairSpace, scanSpace)
+	}
+}
+
+// TestWatch: the looks find a wallet that stands still, count none of them
+// offline, and note a match made while a repaired one syncs.
+func TestWatch(t *testing.T) {
+	watch := func(r *repairState, stub *repairCoreStub, ok func() bool) bool {
+		done, over := make(chan struct{}), make(chan struct{})
+		go func() { r.watch(stub, done, time.Millisecond); close(over) }()
+		defer func() { close(done); <-over }()
+		for end := time.Now().Add(10 * time.Second); time.Now().Before(end); time.Sleep(time.Millisecond) {
+			if ok() {
+				return true
+			}
+		}
+		return false
+	}
+	var r repairState
+	stub := &repairCoreStub{st: walletAt(5, 3, false)}
+	if !watch(&r, stub, func() bool { return r.state(stub, btc.BipID) == RepairStuck }) {
+		t.Error("a wallet that stands still is not found stuck")
+	}
+
+	var offline repairState
+	stub = &repairCoreStub{st: walletAt(5, 0, false)}
+	begun := time.Now()
+	watch(&offline, stub, func() bool { return time.Since(begun) > 200*time.Millisecond })
+	if l, seen := offline.looks[btc.BipID]; !seen || l.n != 0 {
+		t.Errorf("offline: %+v, looked at %v; want no look counted", l, seen)
+	}
+
+	var repaired repairState
+	repaired.setRepaired(btc.BipID, nil)
+	stub = &repairCoreStub{st: walletAt(5, 3, false), orders: []*core.Order{{BaseID: mon.BipID, QuoteID: btc.BipID, Matches: []*core.Match{{MatchID: dex.Bytes{1}, Active: true}}}}}
+	if !watch(&repaired, stub, func() bool { return errors.Is(repaired.spendable(stub, btc.BipID), ErrTradingSwapUnsent) }) {
+		t.Error("a match made during the scan is not noted")
+	}
+
+	// Synced already, though not for long enough: core has the match's coins.
+	var synced repairState
+	synced.setRepaired(btc.BipID, nil)
+	synced.look(btc.BipID, walletAt(9, 3, true), true)
+	if synced.noteUnsent(stub, btc.BipID, walletAt(9, 3, true)); len(synced.repaired[btc.BipID]) != 0 {
+		t.Error("a match made once synced is noted")
+	}
+}
+
+// TestRepairBesideScan: a repair beside the other coin's scan needs the space of both.
+func TestRepairBesideScan(t *testing.T) {
+	var r repairState
+	r.setRepaired(ltc.BipID, nil)
+	stub := &repairCoreStub{st: &core.WalletState{}, openErr: errors.New("damaged")}
+	if _, err := r.run(stub, btc.BipID, []byte("pw"), func() (uint64, error) { return repairSpace, nil }, noDB); !errors.Is(err, ErrTradingRepairSpace) {
+		t.Errorf("%v, calls %q", err, stub.calls)
+	}
+}
+
+// TestSettlingWallets: VAR's wallet locked, as after a send, keeps no order
+// back; the coin a repair left broken does as the base too.
+func TestSettlingWallets(t *testing.T) {
+	var r repairState
+	state := stateStub(func(id uint32) *core.WalletState {
+		return &core.WalletState{Running: true, Open: id != mon.BipID}
+	})
+	if got := r.settling(state, &TradingMarket{BaseID: mon.BipID, QuoteID: btc.BipID}); got != (WalletWait{}) {
+		t.Errorf("VAR locked: %+v", got)
+	}
+	r.setRepaired(btc.BipID, nil)
+	if got := r.settling(state, &TradingMarket{BaseID: btc.BipID, QuoteID: ltc.BipID}); got.Coin != "BTC" || got.State != WalletSyncing {
+		t.Errorf("the base coin's scan: %+v", got)
+	}
 }
 
 // TestSyncWatch: the looks end with core.

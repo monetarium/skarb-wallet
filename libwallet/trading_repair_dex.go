@@ -36,8 +36,10 @@ const scanSpace = 1_000_000_000
 const (
 	stuckLooks  = 30
 	syncedLooks = 3
-	stuckTick   = time.Minute
 )
+
+// stuckTick is a variable for tests.
+var stuckTick = time.Minute
 
 // repairCore is what a repair uses of core.
 type repairCore interface {
