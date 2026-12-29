@@ -220,7 +220,7 @@ func openOrders(c orderCore, net dex.Network, host string, state func(uint32) *c
 	open := tradingOrders(net, active[host], nil)
 	for _, o := range active[host] {
 		i := slices.IndexFunc(open, func(t TradingOrder) bool { return t.ID == o.ID.String() })
-		open[i].OnHold = onHold(o, state)
+		open[i].OnHold = onHold(o, o.Matches, state)
 	}
 	return open, nil
 }

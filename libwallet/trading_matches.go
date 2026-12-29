@@ -19,7 +19,7 @@ type ActiveMatch struct {
 	// RedeemBy.
 	RefundSent bool
 	// OnHold is the coin whose wallet did not open, so that core does nothing
-	// for the match until a restart opens it; empty with the match running.
+	// for the match until a repair or a restart opens it; empty with the match running.
 	OnHold string
 	// Repairable: that wallet can be repaired. Else only a restart helps.
 	Repairable bool

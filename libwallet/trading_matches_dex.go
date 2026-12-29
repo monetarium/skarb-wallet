@@ -88,6 +88,23 @@ func (mgr *AssetsManager) openedWallets(c orderCore) func(uint32) *core.WalletSt
 	}
 }
 
+// onlyRedeemLeft is whether the user's swap is sent in each running match, none
+// of them revoked: what is left then is the redeem, or a refund if the
+// counterparty stops.
+func onlyRedeemLeft(matches []*core.Match) bool {
+	running := false
+	for _, m := range matches {
+		if !m.Active || m.IsCancel {
+			continue
+		}
+		if m.Swap == nil || m.Revoked {
+			return false
+		}
+		running = true
+	}
+	return running
+}
+
 func matchableOrders(orders map[string][]*core.Order) (n int) {
 	for _, ords := range orders {
 		for _, o := range ords {
@@ -108,6 +125,7 @@ func activeMatchRows(net dex.Network, orders map[string][]*core.Order, now time.
 				}
 				tm := tradingMatch(net, m)
 				redeemBy, refundFrom := tm.Times(now)
+				held := onHold(o, []*core.Match{m}, state)
 				rows = append(rows, ActiveMatch{
 					Base:       strings.ToUpper(o.BaseSymbol),
 					Quote:      strings.ToUpper(o.QuoteSymbol),
@@ -118,8 +136,8 @@ func activeMatchRows(net dex.Network, orders map[string][]*core.Order, now time.
 					RefundFrom: refundFrom,
 					OwnStepDue: ownStepDue(m),
 					RefundSent: m.Refund != nil,
-					OnHold:     onHold(o, state),
-					Repairable: repairable(onHold(o, state), state),
+					OnHold:     held,
+					Repairable: repairable(held, state),
 				})
 			}
 		}
@@ -127,18 +145,23 @@ func activeMatchRows(net dex.Network, orders map[string][]*core.Order, now time.
 	return rows
 }
 
-// onHold is the coin whose wallet keeps core from running a loaded order: core
-// skips it while a wallet is not both connected and unlocked at once with the
-// password, so one connected since, by a balance read, still counts. So does a
-// BTC or LTC wallet that a failed repair left closed under a running order.
-// Empty with the order running, on its way to, or with no state to read.
-func onHold(o *core.Order, state func(uint32) *core.WalletState) string {
+// onHold is the coin whose wallet keeps core from running these matches of a
+// loaded order: core skips it while a wallet is not both connected and unlocked
+// at once with the password, so one connected since, by a balance read, still
+// counts. So does a BTC or LTC wallet that a failed repair left closed under a
+// running order, unless only the redeem is left, which takes the other wallet.
+// Empty with the matches running, on their way to, or with no state to read.
+func onHold(o *core.Order, matches []*core.Match, state func(uint32) *core.WalletState) string {
 	if state == nil {
 		return ""
 	}
+	from := o.QuoteID
+	if o.Sell {
+		from = o.BaseID
+	}
 	for _, id := range []uint32{o.BaseID, o.QuoteID} {
 		st := state(id)
-		if o.ReadyToTick && !(slices.Contains(nativeWallets, id) && notOpened(st)) {
+		if o.ReadyToTick && (!slices.Contains(nativeWallets, id) || !notOpened(st) || id == from && onlyRedeemLeft(matches)) {
 			continue
 		}
 		if notOpened(st) || !st.Open {

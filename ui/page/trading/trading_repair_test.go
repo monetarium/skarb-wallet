@@ -150,6 +150,16 @@ func TestRepairDialog(t *testing.T) {
 	if closed(win) != 1 {
 		t.Errorf("closed %d times", closed(win))
 	}
+	m, _ = open()
+	confirm(m, "pass")
+	waitFor(t, "not asked for", func() bool { return len(f.asked()) == 4 })
+	m.btnCancel.Click()
+	handle(m)
+	answer <- fmt.Errorf("x: %w", libwallet.ErrTradingWalletInUse)
+	waitFor(t, "a refusal after the close is lost", func() bool {
+		msg, ok := l.Toast.Message()
+		return msg == values.StringF(values.StrRepairInUse, "BTC") && !ok
+	})
 }
 
 // TestRepairErrLine: each refusal has its own line.
@@ -223,8 +233,9 @@ type layoutFunc func(C) D
 
 func (f layoutFunc) Layout(gtx C) D { return f(gtx) }
 
-// TestOrdersPageRepair: the button is over the lists for a wallet that did not
-// open, whose orders say to repair it; an open wallet's repair is on its page.
+// TestOrdersPageRepair: each state's line and button are over the lists. The
+// orders of a wallet that did not open say to repair it; an order read as on hold
+// before the wallet opened says nothing.
 func TestOrdersPageRepair(t *testing.T) {
 	for s, want := range repairLines {
 		open, past := myOrders()
@@ -236,21 +247,17 @@ func TestOrdersPageRepair(t *testing.T) {
 		pg.OnAttachedToNavigator(win)
 		pg.refresh()
 		drawn := strings.Join(drawnText(pg, 2000), " ")
-		if shown := strings.Contains(drawn, want.line); shown != (s != libwallet.RepairStuck) {
-			t.Errorf("state %d: its line shown %v: %s", s, shown, drawn)
+		if button := strings.Contains(drawn, "Repair wallet"); !strings.Contains(drawn, want.line) || button != want.button {
+			t.Errorf("state %d: want %q, button %v: %s", s, want.line, want.button, drawn)
 		}
-		if button := strings.Contains(drawn, "Repair wallet"); button != (s == libwallet.RepairNotOpened) {
-			t.Errorf("state %d: button %v", s, button)
+		lines := map[bool]int{true: 2}[s == libwallet.RepairNotOpened] // over the lists and at the order
+		if strings.Contains(drawn, "Restart Skarb to try again") || strings.Count(drawn, "Repair it as soon as you can") != lines {
+			t.Errorf("state %d, its order: %s", s, drawn)
 		}
-		if s == libwallet.RepairNotOpened {
-			if strings.Contains(drawn, "Restart Skarb to try again") || strings.Count(drawn, "Repair it as soon as you can") != 2 {
-				t.Errorf("its order: %s", drawn)
-			}
-			pg.repairs["BTC"].button.Click()
-			ordersFrame(pg)
-			if len(win.shown) != 1 {
-				t.Errorf("%d dialogs", len(win.shown))
-			}
+		pg.repairs["BTC"].button.Click()
+		ordersFrame(pg)
+		if len(win.shown) == 1 != want.button {
+			t.Errorf("state %d: %d dialogs", s, len(win.shown))
 		}
 		pg.OnNavigatedFrom()
 	}

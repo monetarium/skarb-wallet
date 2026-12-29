@@ -547,8 +547,7 @@ func (pg *OrdersPage) Layout(gtx C) D {
 				rows = append(rows, pg.onHoldLine(coin, repair[coin]))
 			}
 			for _, coin := range repairCoins {
-				// Orders of a wallet that is open and does not sync are not on hold.
-				if s := repair[coin]; s != libwallet.RepairNone && s != libwallet.RepairStuck {
+				if s := repair[coin]; s != libwallet.RepairNone {
 					rows = append(rows, func(gtx C) D { return pg.repairs[coin].layout(gtx, s) })
 				}
 			}
@@ -575,7 +574,8 @@ func (pg *OrdersPage) Layout(gtx C) D {
 						}
 						o := &orders[i-head]
 						parts := []layout.FlexChild{layout.Rigid(func(gtx C) D { return pg.layoutOrder(gtx, widths, o, now, canceling[o.ID]) })}
-						if o.OnHold != "" {
+						// In any other state the wallet opened since the orders' read.
+						if s := repair[o.OnHold]; o.OnHold != "" && (s == libwallet.RepairNone || s == libwallet.RepairNotOpened) {
 							parts = append(parts, layout.Rigid(pg.onHoldLine(o.OnHold, repair[o.OnHold])))
 						}
 						if o.ID == opened {

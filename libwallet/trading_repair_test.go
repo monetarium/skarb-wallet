@@ -359,6 +359,11 @@ func TestRepairLock(t *testing.T) {
 	if _, err := mgr.RepairTradingWallet("BTC", ""); !errors.Is(err, ErrStartupPassphraseRequired) {
 		t.Errorf("with no password: %v", err)
 	}
+	mgr.dex.core = new(core.Core) // a reset's, kept and not logged in
+	if _, err := mgr.RepairTradingWallet("BTC", "pw"); !errors.Is(err, ErrTradingNotRunning) {
+		t.Errorf("with a reset's core: %v", err)
+	}
+	mgr.dex.core = nil
 	if !mgr.dex.turnOn.TryLock() {
 		t.Error("the lock is still held")
 	}
@@ -385,7 +390,7 @@ func TestUnderRepair(t *testing.T) {
 	stub := &orderCoreStub{states: map[uint32]*core.WalletState{
 		mon.BipID: {Running: true, Open: true}, btc.BipID: nil, ltc.BipID: {}}}
 	held := func() string {
-		return onHold(btcOrder, mgr.openedWallets(stub)) + onHold(ltcOrder, mgr.openedWallets(stub))
+		return onHold(btcOrder, nil, mgr.openedWallets(stub)) + onHold(ltcOrder, nil, mgr.openedWallets(stub))
 	}
 	if got := held(); got != "LTC" {
 		t.Errorf("on hold during BTC's repair: %q, want the other coin alone", got)
@@ -456,7 +461,7 @@ func (c *waitCore) ActiveOrders() (map[string][]*core.Order, map[string][]*core.
 
 // waitingTurnOn is a manager whose turn-on waits for a stuck BTC wallet, and the
 // unlock of a repair started beside it.
-func waitingTurnOn(t *testing.T) (mgr *AssetsManager, c *waitCore, unlock func()) {
+func waitingTurnOn(t *testing.T, progress func(TradingProgress)) (mgr *AssetsManager, c *waitCore, unlock func()) {
 	t.Helper()
 	db, err := storm.Open(filepath.Join(t.TempDir(), "app.db"))
 	if err != nil {
@@ -475,7 +480,7 @@ func waitingTurnOn(t *testing.T) (mgr *AssetsManager, c *waitCore, unlock func()
 	go func() {
 		defer close(over)
 		defer mgr.dex.turnOn.Unlock()
-		_ = mgr.discover(c, nil, nil)
+		_ = mgr.discover(c, nil, progress)
 	}()
 	t.Cleanup(func() {
 		<-over
@@ -498,7 +503,8 @@ func waitingTurnOn(t *testing.T) (mgr *AssetsManager, c *waitCore, unlock func()
 // synced. A second repair is refused during the first, and one during the
 // discovery.
 func TestRepairBesideWait(t *testing.T) {
-	mgr, c, unlock := waitingTurnOn(t)
+	var shown atomic.Pointer[[]WalletSync]
+	mgr, c, unlock := waitingTurnOn(t, func(p TradingProgress) { shown.Store(&p.Syncs) })
 	c.atDiscover = func() {
 		if _, ok := mgr.lockRepair(); ok {
 			t.Error("a repair started beside the discovery")
@@ -516,6 +522,9 @@ func TestRepairBesideWait(t *testing.T) {
 			t.Error("a second repair started beside the first")
 		}
 		notYet("during the repair")
+		if got := *shown.Load(); !slices.Contains(got, WalletSync{Symbol: "BTC"}) {
+			t.Errorf("the wallet under repair is told as %+v, want not synced", got)
+		}
 	}
 	if repaired, err := mgr.dex.repair.run(c, btc.BipID, []byte("pw"), plenty); !repaired || err != nil {
 		t.Errorf("the repair: %v, %v", repaired, err)
@@ -540,7 +549,7 @@ func TestRepairBesideWait(t *testing.T) {
 // wait, a shutdown goes on, to close the databases, only once the repair
 // returned. No repair starts after that, and no discovery.
 func TestRepairBesideWaitShutdown(t *testing.T) {
-	mgr, c, unlock := waitingTurnOn(t)
+	mgr, c, unlock := waitingTurnOn(t, nil)
 	close(mgr.dex.done)
 	over := make(chan struct{})
 	go func() {
@@ -617,5 +626,23 @@ func TestRepairAsWaitEnds(t *testing.T) {
 		if _, ok := r.startBeside(); ok {
 			t.Fatal("a repair started after the wait")
 		}
+	}
+}
+
+// TestOpenHeld: a repair's open of a wallet waits for a change under way, as a
+// shutdown waits for it, and is refused once core is gone.
+func TestOpenHeld(t *testing.T) {
+	mgr := &AssetsManager{params: &sharedW.InitParams{NetType: utils.Simulation}}
+	mgr.passChange.Lock()
+	done := make(chan error, 1)
+	go func() { done <- openHeld{new(core.Core), mgr}.OpenWallet(btc.BipID, nil) }()
+	select {
+	case err := <-done:
+		t.Fatalf("the open did not wait: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	mgr.passChange.Unlock()
+	if err := <-done; !errors.Is(err, ErrTradingNotRunning) {
+		t.Errorf("with core gone: %v", err)
 	}
 }

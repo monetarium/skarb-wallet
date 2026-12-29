@@ -80,7 +80,7 @@ func (mgr *AssetsManager) TradingCoinWallet(symbol string) (*CoinWallet, error) 
 	if err != nil {
 		return nil, err
 	}
-	return coinWallet(symbol, c.WalletState(id), func() (*core.WalletBalance, error) { return c.AssetBalance(id) })
+	return coinWallet(symbol, mgr.dex.repair.listed(c.WalletState)(id), func() (*core.WalletBalance, error) { return c.AssetBalance(id) })
 }
 
 // coinWallet maps core's wallet state and balance to CoinWallet; a wallet

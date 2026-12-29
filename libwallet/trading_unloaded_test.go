@@ -248,24 +248,32 @@ func TestUnloadedWithOrders(t *testing.T) {
 // whose wallet is missing, not running or locked; with none such it is not.
 func TestOnHold(t *testing.T) {
 	open, locked, off := &core.WalletState{Running: true, Open: true}, &core.WalletState{Running: true}, &core.WalletState{Open: true}
+	sent := new(core.Coin)
 	for _, c := range []struct {
 		name     string
 		ready    bool
 		base, qt *core.WalletState
 		want     string
+		sell     bool
+		swap     *core.Coin // the user's, sent
+		revoked  bool
 	}{
-		{"running", true, open, open, ""},
-		{"running, BTC locked", true, open, locked, ""},
-		{"running, BTC closed by a failed repair", true, open, off, "BTC"},
-		{"running, VAR closed", true, off, open, ""},
-		{"not ready, both open", false, open, open, ""},
-		{"quote not running", false, open, off, "BTC"},
-		{"quote back, but locked", false, open, locked, "BTC"},
-		{"quote not loaded", false, open, nil, "BTC"},
-		{"both", false, locked, off, "VAR"},
+		{name: "BTC closed, only the redeem of VAR left", ready: true, base: open, qt: off, swap: sent},
+		{name: "BTC closed, a refund of BTC left", ready: true, base: open, qt: off, swap: sent, revoked: true, want: "BTC"},
+		{name: "BTC closed, a redeem of BTC left", ready: true, base: open, qt: off, sell: true, swap: sent, want: "BTC"},
+		{name: "not ready, the redeem of VAR left", base: open, qt: off, swap: sent, want: "BTC"},
+		{"running", true, open, open, "", false, nil, false},
+		{"running, BTC locked", true, open, locked, "", false, nil, false},
+		{"running, BTC closed by a failed repair", true, open, off, "BTC", false, nil, false},
+		{"running, VAR closed", true, off, open, "", false, nil, false},
+		{"not ready, both open", false, open, open, "", false, nil, false},
+		{"quote not running", false, open, off, "BTC", false, nil, false},
+		{"quote back, but locked", false, open, locked, "BTC", false, nil, false},
+		{"quote not loaded", false, open, nil, "BTC", false, nil, false},
+		{"both", false, locked, off, "VAR", false, nil, false},
 	} {
-		o := &core.Order{ID: dex.Bytes{1}, BaseID: mon.BipID, QuoteID: btc.BipID, BaseSymbol: "var", QuoteSymbol: "btc", ReadyToTick: c.ready,
-			Matches: []*core.Match{{Active: true}}}
+		o := &core.Order{ID: dex.Bytes{1}, BaseID: mon.BipID, QuoteID: btc.BipID, BaseSymbol: "var", QuoteSymbol: "btc", ReadyToTick: c.ready, Sell: c.sell,
+			Matches: []*core.Match{{Active: true, Swap: c.swap, Revoked: c.revoked}}}
 		stub := &orderCoreStub{active: []*core.Order{{ID: dex.Bytes{2}, BaseID: mon.BipID, QuoteID: ltc.BipID, ReadyToTick: true}, o}, all: []*core.Order{o}, states: map[uint32]*core.WalletState{mon.BipID: c.base, btc.BipID: c.qt}}
 		stub.on = true
 		mgr := &AssetsManager{params: &sharedW.InitParams{NetType: utils.Simulation}}
