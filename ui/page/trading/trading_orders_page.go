@@ -357,8 +357,10 @@ func orderWords() [][]string {
 	for _, sell := range []bool{false, true} {
 		words[0] = append(words[0], kindLabel(sell, false, true))
 	}
-	words[2] = append(words[2], ageText(time.Hour), ageText(24*time.Hour))
+	words[1] = append(words[1], "VAR/ BTC LTC") // a pair wraps at its slash
+	words[2] = append(words[2], ageText(23*time.Hour+59*time.Minute), ageText(999*24*time.Hour+23*time.Hour))
 	words[3] = append(words[3], rateText(0))
+	words[5], words[6] = append(words[5], "100.0%"), append(words[6], "100.0%")
 	for s := libwallet.OrderPending; s <= libwallet.OrderRevoked; s++ {
 		words[7] = append(words[7], statusText(&libwallet.TradingOrder{Status: s, Settling: true}))
 	}

@@ -212,7 +212,10 @@ func TestSwapsOnHold(t *testing.T) {
 		{"quit, one running", matches{held, running}, WarnQuit, "A swap is in progress", [2]string{"Keep Skarb running", "Quit anyway"}},
 		{"quit, open orders", nil, WarnQuit, "You have open orders", [2]string{"Keep Skarb running", "Quit anyway"}},
 		{"sync off, all on hold", matches{held}, WarnSyncOff, "Swaps on hold", [2]string{"Keep sync on", "Turn sync off"}},
+		{"network switch, all on hold", matches{held}, WarnNetworkSwitch, "Swaps on hold", [2]string{"Keep network", "Switch anyway"}},
 		{"at start", nil, WarnOnHoldAtStart, "Swaps on hold", [2]string{"", "Got it"}},
+		{"at start, all on hold", matches{held}, WarnOnHoldAtStart, "Swaps on hold", [2]string{"", "Got it"}},
+		{"at start, one running", matches{held, running}, WarnOnHoldAtStart, "Swaps on hold", [2]string{"", "Got it"}},
 	} {
 		title, b := swapWarningLabels(c.matches, c.kind)
 		got := [2]string{values.String(b[0]), values.String(b[1])}
@@ -239,5 +242,13 @@ func TestSwapsOnHold(t *testing.T) {
 		if got := swapWarningDue(c.matches, c.orders, c.unloaded, c.kind); got != c.want {
 			t.Errorf("%s: shown %v, want %v", c.name, got, c.want)
 		}
+	}
+
+	defer values.SetUserLanguage(values.DefaultLanguage)
+	values.SetUserLanguage(localizable.UKRAINIAN)
+	const uk = "Гаманець BTC для торгівлі не відкрився, тож свопи з BTC призупинено. Перезапустіть Skarb якнайшвидше, задовго до часу «Забрати до», якщо його вказано: якщо своп не завершити вчасно, можна втратити монети, а на ваш акаунт VARDEX може бути записано порушення. Якщо гаманець знову не відкриється, перевірте, чи є на диску вільне місце."
+	title, _ := swapWarningLabels(nil, WarnOnHoldAtStart)
+	if got := swapWarningText(nil, 0, []string{"BTC"}, WarnOnHoldAtStart, "", ""); got != uk || values.String(title) != "Свопи призупинено" {
+		t.Errorf("in Ukrainian: %q, %q", values.String(title), got)
 	}
 }
