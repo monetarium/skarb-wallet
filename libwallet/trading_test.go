@@ -1945,10 +1945,19 @@ func TestResetKeepsCoreOnWait(t *testing.T) {
 	}
 	// The looks of core's start; a repair's marks reach the screens and end with core.
 	repair := &mgr.dex.repair
-	looked := func() bool { repair.mu.Lock(); defer repair.mu.Unlock(); return repair.looks != nil }
-	for end := time.Now().Add(20 * time.Second); !looked(); time.Sleep(10 * time.Millisecond) {
+	looked := func() bool {
+		repair.mu.Lock()
+		defer repair.mu.Unlock()
+		seen := repair.looks != nil
+		repair.looks = nil
+		return seen
+	}
+	for end, n := time.Now().Add(20*time.Second), 0; n < 40; time.Sleep(10 * time.Millisecond) {
+		if looked() {
+			n++
+		}
 		if time.Now().After(end) {
-			t.Fatal("no look at core's BTC wallet")
+			t.Fatalf("%d looks at core's BTC wallet, want 40: one each stuckTick", n)
 		}
 	}
 	repair.setRunning(ltc.BipID, true)

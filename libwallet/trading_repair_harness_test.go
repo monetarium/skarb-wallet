@@ -511,6 +511,8 @@ func TestUnsentSwapHoldsCoins(t *testing.T) {
 	bond := amount("before", false)
 
 	repair := &mgr.dex.repair
+	repair.setRepaired(btc.BipID, nil)
+	amount("as it syncs, no swap noted", true)
 	repair.setRepaired(btc.BipID, []string{r.match(id).MatchID.String()})
 	waits("as it syncs", WalletSyncing)
 	amount("as it syncs", true)

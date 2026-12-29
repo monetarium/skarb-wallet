@@ -228,7 +228,7 @@ var repairLines = map[libwallet.WalletRepair]struct {
 	libwallet.RepairNotOpened: {"did not open", true, true},
 	libwallet.RepairStuck:     {"has stopped syncing. Restart Skarb first", true, false},
 	libwallet.RepairRunning:   {"is being repaired", false, true},
-	libwallet.RepairScanning:  {"was repaired and is syncing", false, false},
+	libwallet.RepairScanning:  {"was repaired and is syncing. This takes about 10 minutes", false, false},
 	libwallet.RepairScanStuck: {"was repaired but has stopped syncing", false, false},
 	libwallet.RepairRestart:   {"Restart Skarb now", false, false},
 }

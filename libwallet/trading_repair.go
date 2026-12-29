@@ -13,7 +13,7 @@ const (
 	RepairRunning
 	RepairScanning  // repaired in this run, and syncing
 	RepairScanStuck // repaired in this run, and its sync stands still: only a restart helps
-	RepairRestart   // synced since, but a match's own swap goes out only after a restart
+	RepairRestart   // synced since, but a match's own swap is not sent yet: core may send it only after a restart
 )
 
 // Refusals of a repair, for the UI to name.
