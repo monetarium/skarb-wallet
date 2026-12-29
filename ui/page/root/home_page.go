@@ -804,24 +804,30 @@ func (hp *HomePage) warnSwapsAtStart() {
 	}
 	hp.swapsChecked = true
 	w := hp.AssetsManager.WalletWithID(hp.AssetsManager.TradingWalletID())
+	warnSwaps(hp.Load, hp.AssetsManager, hp.ParentWindow(), w, hp.toggleWalletSync)
+}
+
+// warnSwaps shows the start's warning, if any, on what be has open with w the
+// trading wallet; toggle turns a wallet's sync on.
+func warnSwaps(l *load.Load, be components.OpenSwaps, nav app.WindowNavigator, w sharedW.Asset, toggle func(sharedW.Asset, load.NeedUnlockRestore)) {
 	firstAtStart(syncOffAtStart(w), func(kind components.SwapWarning) bool {
-		return components.ShowSwapWarning(hp.Load, hp.ParentWindow(), kind, "", func() {
+		return components.SwapWarningOf(l, be, nav, kind, "", func() {
 			if kind == components.WarnSyncOffAtStart {
-				turnSyncOn(w, hp.toggleWalletSync)
+				turnSyncOn(w, toggle)
 			} else {
-				go hp.repairOnHold()
+				repairOnHold(l, be, nav)
 			}
 		}) != nil
 	})
 }
 
-// repairOnHold opens the repair of the first wallet that keeps a swap on hold;
-// off the frame, as it asks core.
-func (hp *HomePage) repairOnHold() {
-	matches, _ := hp.AssetsManager.OpenTrades()
+// repairOnHold opens the repair of the first wallet that keeps a swap on hold. It
+// asks core: not for a frame.
+func repairOnHold(l *load.Load, be components.OpenSwaps, nav app.WindowNavigator) {
+	matches, _ := be.OpenTrades()
 	for _, m := range matches {
 		if m.Repairable {
-			hp.ParentWindow().ShowModal(trading.NewRepairModal(hp.Load, m.OnHold))
+			nav.ShowModal(trading.NewRepairModal(l, m.OnHold))
 			return
 		}
 	}

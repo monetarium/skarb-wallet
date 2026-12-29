@@ -72,10 +72,14 @@ func NothingOpen(matches []libwallet.ActiveMatch, orders int) bool {
 	return len(matches) == 0 && orders == 0
 }
 
-// SwapsActive is whether it found a match that is not on hold, whose swap needs
-// the computer awake.
-func SwapsActive(matches []libwallet.ActiveMatch, _ int) bool {
-	return len(matches) > 0 && !allOnHold(matches)
+// SwapsActive is whether it found a match, whose swap needs the computer awake.
+func SwapsActive(matches []libwallet.ActiveMatch, _ int) bool { return len(matches) > 0 }
+
+// OpenSwaps is what the warning asks of libwallet.
+type OpenSwaps interface {
+	OpenTrades() (matches []libwallet.ActiveMatch, orders int)
+	TradingUnloadedCoins() []string
+	NetType() libutils.NetworkType
 }
 
 // ShowSwapWarning shows the warning when the DEX client has an active match or
@@ -85,10 +89,15 @@ func SwapsActive(matches []libwallet.ActiveMatch, _ int) bool {
 // coin core did not load, and for no other match or order; its proceed opens the
 // repair, so it runs only with a wallet to repair.
 func ShowSwapWarning(l *load.Load, nav app.WindowNavigator, kind SwapWarning, newNet libutils.NetworkType, proceed func()) app.Modal {
-	matches, orders := l.AssetsManager.OpenTrades()
+	return SwapWarningOf(l, l.AssetsManager, nav, kind, newNet, proceed)
+}
+
+// SwapWarningOf is ShowSwapWarning for what be has open.
+func SwapWarningOf(l *load.Load, be OpenSwaps, nav app.WindowNavigator, kind SwapWarning, newNet libutils.NetworkType, proceed func()) app.Modal {
+	matches, orders := be.OpenTrades()
 	var unloaded []string
 	if kind == WarnSyncOffAtStart || kind == WarnOnHoldAtStart {
-		unloaded = l.AssetsManager.TradingUnloadedCoins()
+		unloaded = be.TradingUnloadedCoins()
 	}
 	if !swapWarningDue(matches, orders, unloaded, kind) {
 		return nil
@@ -96,7 +105,7 @@ func ShowSwapWarning(l *load.Load, nav app.WindowNavigator, kind SwapWarning, ne
 	title, buttons := swapWarningLabels(matches, kind)
 	m := swapWarningModal{modal.NewCustomModal(l).
 		Title(values.String(title)).
-		Body(swapWarningText(matches, orders, unloaded, kind, l.AssetsManager.NetType().Display(), newNet.Display())).
+		Body(swapWarningText(matches, orders, unloaded, kind, be.NetType().Display(), newNet.Display())).
 		SetCancelable(true).
 		SetNegativeButtonText(values.String(buttons[0])).
 		SetPositiveButtonText(values.String(buttons[1])).

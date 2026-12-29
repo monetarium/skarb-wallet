@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"gioui.org/font"
 	"gioui.org/io/input"
 	"gioui.org/layout"
 	"gioui.org/op"
@@ -255,6 +256,12 @@ func TestOrdersPageOnHold(t *testing.T) {
 	if n := count(pg, ltc); n != 1 {
 		t.Errorf("it opened: %d lines, want one", n)
 	}
+
+	pg = ordersPage(t, &fakeMyOrders{err: errors.New("no"), unloaded: []string{"BTC"}})
+	pg.refresh()
+	if count(pg, btc) != 1 {
+		t.Errorf("the orders not read, BTC not loaded: %q", drawnText(pg, 2000))
+	}
 }
 
 // TestOrdersPageNarrow: at any width and in both languages every figure of an
@@ -291,9 +298,47 @@ func TestOrdersPageNarrow(t *testing.T) {
 				}
 			}
 			all := strings.Join(drawn, "|")
+			if n := strings.Count(all, values.String(values.StrCancel)); n != 1 {
+				t.Errorf("%s, %d wide: %d Cancel buttons", lang, width, n)
+			}
+			if figures := orderCells(&f.open[0], time.Now()); width < 440 {
+				for _, i := range []int{5, 6} {
+					if want := values.String(orderHeads[i]) + " " + figures[i]; !strings.Contains(all, want) {
+						t.Errorf("%s, %d wide: no %q in %q", lang, width, want, drawn)
+					}
+				}
+			}
 			for _, want := range append(append(orderCells(&f.open[0], time.Now()), orderCells(&f.open[1], time.Now())...), values.String(values.StrCancel)) {
 				if !strings.Contains(all, want) {
 					t.Errorf("%s, %d wide: no %q in %q", lang, width, want, drawn)
+				}
+			}
+		}
+	}
+}
+
+// TestOrderColumns: no word of a row is wider than its column at any width.
+func TestOrderColumns(t *testing.T) {
+	defer values.SetUserLanguage(values.DefaultLanguage)
+	now := time.Now()
+	for _, lang := range []string{localizable.ENGLISH, localizable.UKRAINIAN} {
+		values.SetUserLanguage(lang)
+		pg := ordersPage(t, &fakeMyOrders{})
+		for _, width := range []int{int(values.MobileAppWidth) - 48, 392, 512, 592, 712, 1052} {
+			gtx := layout.Context{Ops: new(op.Ops), Constraints: layout.Exact(image.Pt(width, 1200))}
+			widths := pg.columns(gtx)
+			for _, age := range []time.Duration{0, 59 * time.Minute, 23*time.Hour + 59*time.Minute, 365*24*time.Hour + 23*time.Hour} {
+				o := libwallet.TradingOrder{Base: "VAR", Quote: "BTC", Sell: true, Immediate: true, Rate: 123, Qty: 600e8, Filled: "33.3", Settled: "11.1", Placed: now.Add(-age)}
+				for i, text := range orderCells(&o, now)[:min(len(widths), len(orderHeads))] {
+					for _, word := range strings.Fields(strings.ReplaceAll(text, "/", "/ ")) {
+						l := pg.Theme.Body2(word)
+						if i == 0 {
+							l.Font.Weight = font.SemiBold
+						}
+						if w := widthOf(gtx, l.Layout); w > widths[i]-8 {
+							t.Errorf("%s, %d wide: %q is %d wide in a column of %d", lang, width, word, w, widths[i]-8)
+						}
+					}
 				}
 			}
 		}

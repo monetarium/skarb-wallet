@@ -4,6 +4,7 @@ import (
 	"errors"
 	"image"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -14,7 +15,9 @@ import (
 	"gioui.org/unit"
 
 	"github.com/monetarium/skarb-wallet/app"
+	"github.com/monetarium/skarb-wallet/libwallet"
 	sharedW "github.com/monetarium/skarb-wallet/libwallet/assets/wallet"
+	libutils "github.com/monetarium/skarb-wallet/libwallet/utils"
 	"github.com/monetarium/skarb-wallet/ui/assets"
 	"github.com/monetarium/skarb-wallet/ui/cryptomaterial"
 	"github.com/monetarium/skarb-wallet/ui/load"
@@ -83,6 +86,97 @@ func TestFirstAtStart(t *testing.T) {
 		firstAtStart(c.syncOff, func(k components.SwapWarning) bool { asked = append(asked, k); return k == sync && c.syncDue })
 		if !slices.Equal(asked, c.want) {
 			t.Errorf("%s: asked for %v, want %v", c.name, asked, c.want)
+		}
+	}
+}
+
+// fakeSwaps is libwallet to the start's warning.
+type fakeSwaps struct {
+	matches  []libwallet.ActiveMatch
+	orders   int
+	unloaded []string
+}
+
+func (f fakeSwaps) OpenTrades() ([]libwallet.ActiveMatch, int) { return f.matches, f.orders }
+func (f fakeSwaps) TradingUnloadedCoins() []string             { return f.unloaded }
+func (f fakeSwaps) NetType() libutils.NetworkType              { return libutils.Simulation }
+
+// TestWarnSwaps: the dialog a start shows for what is open, and what its
+// button does.
+func TestWarnSwaps(t *testing.T) {
+	const (
+		held    = "The %s wallet for trading did not open, so swaps with %s are on hold."
+		syncOff = "Swaps do not progress while sync is off."
+	)
+	btc, ltc := strings.ReplaceAll(held, "%s", "BTC"), strings.ReplaceAll(held, "%s", "LTC")
+	running := libwallet.ActiveMatch{Base: "VAR", Quote: "BTC", Qty: 1e8}
+	onHold := running
+	onHold.OnHold = "BTC"
+	toRepair := onHold
+	toRepair.Repairable = true
+	off, on := fakeWallet{saved: map[string]any{}}, fakeWallet{connected: true}
+	for _, c := range []struct {
+		name  string
+		w     sharedW.Asset
+		f     fakeSwaps
+		want  []string // none: no dialog
+		syncs bool     // the button turns sync on
+		opens string   // in the dialog the button opens
+	}{
+		{"a swap runs", on, fakeSwaps{matches: []libwallet.ActiveMatch{running}}, nil, false, ""},
+		{"a swap on hold", on, fakeSwaps{matches: []libwallet.ActiveMatch{onHold}}, []string{"Swaps on hold", "Market buy · VAR/BTC, 1 VAR", btc, "Got it"}, false, ""},
+		{"a swap on hold, to repair", on, fakeSwaps{matches: []libwallet.ActiveMatch{running, toRepair}}, []string{"Swaps on hold", btc, "Repair it on the BTC page", "Got it", "Repair wallet"}, false, "Repair the BTC wallet"},
+		{"sync off", off, fakeSwaps{matches: []libwallet.ActiveMatch{running}}, []string{"A swap is in progress", syncOff, "Market buy · VAR/BTC, 1 VAR", "Keep sync off", "Turn sync on"}, true, ""},
+		{"sync off, an open order", off, fakeSwaps{orders: 1}, []string{"You have open orders", syncOff, "Open orders: 1.", "Turn sync on"}, true, ""},
+		{"sync off, a coin not loaded too", off, fakeSwaps{matches: []libwallet.ActiveMatch{running}, unloaded: []string{"LTC"}}, []string{"A swap is in progress", syncOff, ltc, "Turn sync on"}, true, ""},
+		{"sync off, only a coin not loaded", off, fakeSwaps{unloaded: []string{"LTC"}}, []string{"Swaps on hold", ltc, "Got it"}, false, ""},
+		{"a coin not loaded, no trading wallet", nil, fakeSwaps{unloaded: []string{"LTC"}}, []string{"Swaps on hold", ltc, "Got it"}, false, ""},
+	} {
+		th := cryptomaterial.NewTheme(assets.FontCollection(), assets.DecredIcons, false)
+		nav := app.NewSimpleWindowNavigator(func() {})
+		toggled := make(chan sharedW.Asset, 1)
+		warnSwaps(&load.Load{AppInfo: &load.AppInfo{}, Theme: th}, c.f, nav, c.w, func(w sharedW.Asset, _ load.NeedUnlockRestore) { toggled <- w })
+		m := nav.TopModal()
+		if m == nil || c.want == nil {
+			if m != nil || c.want != nil {
+				t.Errorf("%s: a dialog %v, want %v", c.name, m != nil, c.want != nil)
+			}
+			continue
+		}
+		draw := func(m app.Modal) (gtx layout.Context, drawn []string) {
+			router := new(input.Router)
+			gtx = layout.Context{Ops: new(op.Ops), Source: router.Source(), Metric: unit.Metric{PxPerDp: 1, PxPerSp: 1}, Constraints: layout.Exact(image.Pt(800, 900))}
+			m.Layout(gtx)
+			router.Frame(gtx.Ops)
+			for _, n := range router.AppendSemantics(nil) {
+				drawn = append(drawn, n.Desc.Label)
+			}
+			return gtx, drawn
+		}
+		gtx, drawn := draw(m)
+		for _, want := range c.want {
+			if !strings.Contains(strings.Join(drawn, "|"), want) {
+				t.Errorf("%s: no %q in %q", c.name, want, drawn)
+			}
+		}
+		m.(interface {
+			HandleKeyPress(layout.Context, *key.Event)
+		}).HandleKeyPress(gtx, &key.Event{Name: key.NameReturn, State: key.Press}) // as a click of the button
+		m.Handle(gtx)
+		for end := time.Now().Add(10 * time.Second); nav.TopModal() == m; time.Sleep(time.Millisecond) {
+			if time.Now().After(end) {
+				t.Fatalf("%s: the dialog stays", c.name)
+			}
+		}
+		if next := nav.TopModal(); (next != nil) != (c.opens != "") {
+			t.Errorf("%s: a dialog after the button %v, want %q", c.name, next != nil, c.opens)
+		} else if next != nil {
+			if _, drawn := draw(next); !slices.Contains(drawn, c.opens) {
+				t.Errorf("%s: the button opens %q, want %q", c.name, drawn, c.opens)
+			}
+		}
+		if got := len(toggled) == 1; got != c.syncs {
+			t.Errorf("%s: sync turned on %v, want %v", c.name, got, c.syncs)
 		}
 	}
 }

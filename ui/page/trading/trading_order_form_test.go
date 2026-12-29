@@ -82,7 +82,7 @@ func (f *fakeOrders) TradingOrderFees(o libwallet.NewOrder) (libwallet.OrderFees
 	if hold != nil {
 		<-hold
 	}
-	return libwallet.OrderFees{Order: o, Swap: uint64(n) * 100, SwapHigh: uint64(n) * 1000, Redeem: 7}, err
+	return libwallet.OrderFees{Order: o, Swap: uint64(n) * 100, SwapHigh: uint64(n) * 1000, Redeem: uint64(n) * 7}, err
 }
 
 func (f *fakeOrders) VerifyStartupPassphrase(string) error { return f.verifyErr }
@@ -608,43 +608,70 @@ func TestFormQuestions(t *testing.T) {
 	}
 }
 
-// TestOrderDialogCopy: the order placed has the quantity, the rate and the
-// split the dialog showed, whatever the page has built since.
+// TestOrderDialogCopy: the dialog shows and places the order it was opened
+// for, after the page has built one that differs in every value: another
+// market, side, kind, price, count, fees, split and USD rate.
 func TestOrderDialogCopy(t *testing.T) {
-	f := formMarkets()
-	f.split = true
-	pg, win := formPage(t, f)
-	f.setBook([]libwallet.BookOrder{{Rate: 123, Qty: 200e8}, {Rate: 124, Qty: 400e8}}, nil)
-	pg.form.kind.SetSelectedSegment(values.StrOrderMarket)
-	pg.form.lots.Editor.SetText("3")
-	formSettle(t, pg)
-	pg.form.create().Click()
-	formFrame(pg)
-	if len(win.shown) != 1 {
-		t.Fatalf("%d dialogs", len(win.shown))
-	}
-	m := win.shown[0].(*orderModal)
-	shown := m.terms.lines()
+	var f *fakeMarkets
+	var pg *MarketsPage
+	for _, c := range []struct {
+		kind, side, other string
+		want              libwallet.NewOrder
+	}{
+		{values.StrLimit, values.StrSell, values.StrBuy, libwallet.NewOrder{BaseID: 1, QuoteID: 20, Sell: true, Now: true, Qty: 600e8, Rate: 122, Split: true}},
+		{values.StrOrderMarket, values.StrSell, values.StrBuy, libwallet.NewOrder{BaseID: 1, QuoteID: 20, Sell: true, Now: true, Qty: 600e8, Rate: 119, Split: true}},
+		{values.StrOrderMarket, values.StrBuy, values.StrSell, libwallet.NewOrder{BaseID: 1, QuoteID: 20, Now: true, Qty: 600e8, Rate: 124, Split: true}},
+	} {
+		f = formMarkets()
+		f.split, f.show = true, true
+		var win *modalWindow
+		pg, win = formPage(t, f)
+		f.setBook([]libwallet.BookOrder{{Rate: 123, Qty: 200e8}, {Rate: 124, Qty: 400e8}}, []libwallet.BookOrder{{Rate: 122, Qty: 200e8}, {Rate: 119, Qty: 400e8}})
+		pg.form.side.SetSelectedSegment(c.side)
+		pg.form.kind.SetSelectedSegment(c.kind)
+		pg.form.immediate.Value = true
+		pg.form.lots.Editor.SetText("3")
+		formSettle(t, pg)
+		pg.form.create().Click()
+		formFrame(pg)
+		if len(win.shown) != 1 {
+			t.Fatalf("%s %s: %d dialogs", c.kind, c.side, len(win.shown))
+		}
+		m := win.shown[0].(*orderModal)
+		shown := drawnText(m, 900)
+		if !slices.ContainsFunc(shown, func(s string) bool { return strings.Contains(s, "$") }) {
+			t.Errorf("%s %s: no USD line in %q", c.kind, c.side, shown)
+		}
 
-	f.setBook([]libwallet.BookOrder{{Rate: 900, Qty: 2000e8}}, []libwallet.BookOrder{{Rate: 800, Qty: 2000e8}})
-	f.omu.Lock()
-	f.split = false
-	f.omu.Unlock()
-	pg.form.side.SetSelectedSegment(values.StrSell)
-	pg.form.lots.Editor.SetText("1")
-	formSettle(t, pg)
-	if got := m.terms.lines(); !slices.Equal(got, shown) {
-		t.Errorf("the dialog changed:\n%q\n%q", shown, got)
-	}
-	m.OnAttachedToNavigator(win)
-	m.startup.Editor.SetText("pass")
-	m.Handle(layout.Context{Ops: new(op.Ops)})
-	m.btnConfirm.Click()
-	m.Handle(layout.Context{Ops: new(op.Ops)})
-	waitFor(t, "the dialog stayed", func() bool { win.mu.Lock(); defer win.mu.Unlock(); return win.dismissed == 1 })
-	want := libwallet.NewOrder{BaseID: 1, QuoteID: 20, Now: true, Qty: 600e8, Rate: 124, Split: true}
-	if len(f.placed) != 1 || f.placed[0] != want {
-		t.Errorf("placed %+v, want %+v", f.placed, want)
+		f.mu.Lock()
+		f.markets[1].Base, f.markets[1].BaseID = "ABC", 2
+		f.mu.Unlock()
+		pg.pick("ABC/LTC")
+		refreshed(pg)
+		f.setBook([]libwallet.BookOrder{{Rate: 900, Qty: 2000e8}}, []libwallet.BookOrder{{Rate: 800, Qty: 2000e8}})
+		f.omu.Lock()
+		f.split = false
+		f.omu.Unlock()
+		pg.form.side.SetSelectedSegment(c.other)
+		pg.form.kind.SetSelectedSegment(values.StrLimit)
+		pg.form.immediate.Value = false
+		pg.form.lots.Editor.SetText("1")
+		formSettle(t, pg)
+		if swap, _ := pg.feesShown(); swap == 0 {
+			t.Fatalf("%s %s: the page has no other order's fees", c.kind, c.side)
+		}
+		if got := drawnText(m, 900); !slices.Equal(got, shown) {
+			t.Errorf("%s %s: the dialog changed:\n%q\n%q", c.kind, c.side, shown, got)
+		}
+		m.OnAttachedToNavigator(win)
+		m.startup.Editor.SetText("pass")
+		m.Handle(layout.Context{Ops: new(op.Ops)})
+		m.btnConfirm.Click()
+		m.Handle(layout.Context{Ops: new(op.Ops)})
+		waitFor(t, "the dialog stayed", func() bool { win.mu.Lock(); defer win.mu.Unlock(); return win.dismissed == 1 })
+		if len(f.placed) != 1 || f.placed[0] != c.want {
+			t.Errorf("%s %s: placed %+v, want %+v", c.kind, c.side, f.placed, c.want)
+		}
 	}
 
 	// Core's note that nothing matched shows on the form its order came from:
