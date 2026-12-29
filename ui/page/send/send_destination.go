@@ -77,49 +77,66 @@ func newSendDestination(l *load.Load, assetType libUtil.AssetType) *destination 
 	return dst
 }
 
+// initDestinationWalletSelector runs again on a new block, and then keeps the
+// wallet and the account picked.
 func (dst *destination) initDestinationWalletSelector(assetType libUtil.AssetType) {
+	var picked sharedW.Asset
+	if dst.walletDropdown != nil {
+		picked = dst.walletDropdown.SelectedWallet()
+	}
 	dst.walletDropdown = components.NewWalletDropdown(dst.Load, assetType).
 		SetChangedCallback(func(wallet sharedW.Asset) {
 			if dst.accountDropdown != nil {
 				_ = dst.accountDropdown.Setup(wallet)
 			}
 		}).
-		WalletValidator(func(wallet sharedW.Asset) bool {
-			if dst.sourceAccount == nil {
-				return true
-			}
-			if wallet.GetWalletID() == dst.sourceAccount.WalletID {
-				account, err := wallet.GetAccountsRaw()
-				if err != nil || len(account.Accounts) < 2 {
-					return false
-				}
-			}
-			return true
-		}).
+		WalletValidator(dst.walletIsValid).
 		EnableWatchOnlyWallets(true).
 		Setup()
+	if picked != nil && dst.walletIsValid(picked) {
+		dst.walletDropdown.SetSelectedWallet(picked)
+	}
+	account := dst.pickedAccount()
 	dst.accountDropdown = components.NewAccountDropdown(dst.Load).
 		SetChangedCallback(func(_ *sharedW.Account) {
 			dst.addressChanged()
 		}).
-		AccountValidator(func(account *sharedW.Account) bool {
-			if dst.sourceAccount == nil {
-				return false
-			}
-			accountIsValid := account.Number != load.MaxInt32
-			// Filter mixed wallet
-			destinationWallet := dst.walletDropdown.SelectedWallet()
-			isMixedAccount := load.MixedAccountNumber(destinationWallet) == account.Number
+		AccountValidator(dst.accountIsValid).
+		Setup(dst.walletDropdown.SelectedWallet(), account)
+}
 
-			// Filter the sending account.
-			sourceWalletID := dst.sourceAccount.WalletID
-			isSameAccount := sourceWalletID == account.WalletID && account.Number == dst.sourceAccount.Number
-			if !accountIsValid || isSameAccount || isMixedAccount {
-				return false
-			}
-			return true
-		}).
-		Setup(dst.walletDropdown.SelectedWallet())
+// walletIsValid: the source's wallet needs another account to send to.
+func (dst *destination) walletIsValid(wallet sharedW.Asset) bool {
+	if dst.sourceAccount == nil || wallet.GetWalletID() != dst.sourceAccount.WalletID {
+		return true
+	}
+	accounts, err := wallet.GetAccountsRaw()
+	return err == nil && len(accounts.Accounts) >= 2
+}
+
+func (dst *destination) accountIsValid(account *sharedW.Account) bool {
+	if dst.sourceAccount == nil {
+		return false
+	}
+	accountIsValid := account.Number != load.MaxInt32
+	// Filter mixed wallet
+	destinationWallet := dst.walletDropdown.SelectedWallet()
+	isMixedAccount := load.MixedAccountNumber(destinationWallet) == account.Number
+
+	// Filter the sending account.
+	sourceWalletID := dst.sourceAccount.WalletID
+	isSameAccount := sourceWalletID == account.WalletID && account.Number == dst.sourceAccount.Number
+	return accountIsValid && !isSameAccount && !isMixedAccount
+}
+
+// pickedAccount is the account selected, or nil if it is not one of the selected
+// wallet to send to, as when it has become the source.
+func (dst *destination) pickedAccount() *sharedW.Account {
+	account, wallet := dst.accountDropdown.SelectedAccount(), dst.walletDropdown.SelectedWallet()
+	if account == nil || wallet == nil || account.WalletID != wallet.GetWalletID() || !dst.accountIsValid(account) {
+		return nil
+	}
+	return account
 }
 
 // setCoinType propagates the actively-sent coin to the destination selectors
@@ -128,6 +145,8 @@ func (dst *destination) initDestinationWalletSelector(assetType libUtil.AssetTyp
 func (dst *destination) setCoinType(ct cointype.CoinType) {
 	if dst.walletDropdown != nil {
 		dst.walletDropdown.SetCoinType(ct)
+		// It shows the first wallet after that, whichever is selected.
+		dst.walletDropdown.SetSelectedWallet(dst.walletDropdown.SelectedWallet())
 	}
 	if dst.accountDropdown != nil {
 		dst.accountDropdown.SetCoinType(ct)

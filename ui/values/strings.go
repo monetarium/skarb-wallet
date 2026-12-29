@@ -1226,6 +1226,7 @@ const (
 	StrContinueWithoutTrading       = "continueWithoutTrading"
 	StrTradingNotRunning            = "tradingNotRunning"
 	StrCoinInUse                    = "coinInUse"
+	StrChosenCoinInUse              = "chosenCoinInUse"
 	StrTradingAccountTickets        = "tradingAccountTickets"
 	StrTradingNotRunningSend        = "tradingNotRunningSend"
 	StrTradingNoBondReserve         = "tradingNoBondReserve"

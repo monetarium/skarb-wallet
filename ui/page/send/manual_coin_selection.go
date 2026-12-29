@@ -281,7 +281,11 @@ func (pg *ManualCoinSelectionPage) fetchAccountsInfo() error {
 		info = filtered
 	}
 
-	previousUTXOs := make(map[string]struct{}, 0)
+	type coinID struct {
+		txID string
+		vout uint32
+	}
+	previousUTXOs := make(map[coinID]struct{}, 0)
 	// Use the previous selection of UTXOs if the same account source is shown.
 	// Match by WalletID+Number, NOT pointer identity: AccountDropdown.Setup()
 	// reallocates *Account on every balance refresh / wallet-dropdown change,
@@ -291,7 +295,7 @@ func (pg *ManualCoinSelectionPage) fetchAccountsInfo() error {
 	stored := pg.sendPage.selectedUTXOs.sourceAccount
 	if stored != nil && account != nil && stored.WalletID == account.WalletID && stored.Number == account.Number {
 		for _, utxo := range pg.sendPage.selectedUTXOs.selectedUTXOs {
-			previousUTXOs[utxo.TxID] = struct{}{}
+			previousUTXOs[coinID{utxo.TxID, utxo.Vout}] = struct{}{}
 			pg.selectedAtoms.Add(pg.selectedAtoms, utxoAtoms(utxo))
 		}
 		// Copy, don't alias: HandleUserInteractions mutates pg.selectedUTXOrows
@@ -312,8 +316,8 @@ func (pg *ManualCoinSelectionPage) fetchAccountsInfo() error {
 		}
 
 		info.checkbox.CheckBoxStyle.Size = 20
-		// Check if TxID match. If true, set checked to true.
-		_, info.checkbox.CheckBox.Value = previousUTXOs[info.TxID]
+		// Checked if it was picked before.
+		_, info.checkbox.CheckBox.Value = previousUTXOs[coinID{info.TxID, info.Vout}]
 
 		rowInfo[i] = info
 	}
@@ -396,7 +400,7 @@ func (pg *ManualCoinSelectionPage) HandleUserInteractions(gtx C) {
 				pg.selectedAtoms.Add(pg.selectedAtoms, utxoAtoms(record.UnspentOutput))
 			} else {
 				for index, item := range pg.selectedUTXOrows {
-					if item.TxID == record.TxID {
+					if item.TxID == record.TxID && item.Vout == record.Vout {
 						copy(pg.selectedUTXOrows[index:], pg.selectedUTXOrows[index+1:])
 						pg.selectedUTXOrows = pg.selectedUTXOrows[:len(pg.selectedUTXOrows)-1]
 						break

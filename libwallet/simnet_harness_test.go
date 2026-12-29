@@ -561,7 +561,7 @@ func TestSimnetDustSend(t *testing.T) {
 	if err := w.AddSendDestination(0, dest, amount, false); err != nil {
 		t.Fatal(err)
 	}
-	hash, err := w.Broadcast(tPass, "")
+	hash, err := broadcast(w, tPass)
 	if err != nil {
 		t.Fatalf("send with %d atoms of would-be change: %v", int64(dustChange), err)
 	}
@@ -1108,7 +1108,7 @@ func TestSimnetVSPFeeHold(t *testing.T) {
 				t.Fatal(err)
 			}
 			for _, pass := range []string{"wrong pass", tPass + " "} { // a send takes the passphrase as typed
-				if _, err := w.Broadcast(pass, ""); err == nil || err.Error() != utils.ErrInvalidPassphrase {
+				if _, err := broadcast(w, pass); err == nil || err.Error() != utils.ErrInvalidPassphrase {
 					t.Errorf("send with passphrase %q: %v", pass, err)
 				}
 			}
@@ -1304,7 +1304,7 @@ func TestSimnetPurchaseDuringSend(t *testing.T) {
 	defer endSend()
 	sent := make(chan error, 1)
 	go func() {
-		_, err := w.Broadcast(tPass, "")
+		_, err := broadcast(w, tPass)
 		sent <- err
 	}()
 	waitFor(t, "the send's unlock", 20*time.Second, func() bool { return !w.IsLocked() })

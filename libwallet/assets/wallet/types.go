@@ -1,6 +1,7 @@
 package wallet
 
 import (
+	"math/big"
 	"time"
 
 	"github.com/asdine/storm"
@@ -99,7 +100,8 @@ type Amount struct {
 type TxFeeAndSize struct {
 	Fee                 *Amount
 	Change              *Amount
-	FeeRate             int64 // calculated in Sat/kvB or Lit/kvB
+	Spent               *big.Int // atoms that leave the wallet: the inputs less the change that comes back
+	FeeRate             int64    // calculated in Sat/kvB or Lit/kvB
 	EstimatedSignedSize int
 }
 

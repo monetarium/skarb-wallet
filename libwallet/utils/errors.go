@@ -28,6 +28,7 @@ const (
 	ErrTradingStartupPIN            = "trading_startup_pin"
 	ErrTradingWalletUnusable        = "trading_wallet_unusable"
 	ErrCoinInUse                    = "coin_in_use"
+	ErrChosenCoinInUse              = "chosen_coin_in_use" // the wallet chose it, not the user
 	ErrTradingAccountTickets        = "trading_account_tickets"
 	ErrTradingNotRunning            = "trading_not_running"
 	ErrTradingTurningOn             = "trading_turning_on"
