@@ -1072,6 +1072,7 @@ func TestFormBlock(t *testing.T) {
 		{"not loaded", libwallet.BondStatus{Account: true, EffectiveTier: 1, Live: live}, nil, libwallet.WalletNotLoaded, "The LTC wallet for trading did not open. Restart Skarb.", "", false},
 		{"not opened, to repair", libwallet.BondStatus{Account: true, EffectiveTier: 1, Live: live}, nil, libwallet.WalletNotOpened, "The LTC wallet for trading did not open. Repair it on the LTC page.", "", false},
 		{"under repair", libwallet.BondStatus{Account: true, EffectiveTier: 1, Live: live}, nil, libwallet.WalletRepairing, "The LTC wallet is being repaired. Keep Skarb open.", "", false},
+		{"repaired, a swap not sent", libwallet.BondStatus{Account: true, EffectiveTier: 1, Live: live}, nil, libwallet.WalletSwapUnsent, "The LTC wallet has synced, but a swap of yours is not sent yet. Restart Skarb now to send it.", "", false},
 	} {
 		c.st.ServerKnown = c.err == nil
 		var got formBlock

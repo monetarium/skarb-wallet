@@ -28,6 +28,9 @@ var (
 	// set the coins of its booked orders aside.
 	ErrTradingRepairOrders = errors.New("trading_repair_open_orders")
 	ErrTradingRepairSpace  = errors.New("trading_repair_no_space")
+	// ErrTradingSwapUnsent refuses a send of a repaired wallet's coins while a
+	// swap of the user's still needs them: core sets them aside at a login only.
+	ErrTradingSwapUnsent = errors.New("trading_swap_unsent")
 	// ErrTradingWalletNotOpened: the wallet's figures cannot be read.
 	ErrTradingWalletNotOpened = errors.New("trading_wallet_not_opened")
 )

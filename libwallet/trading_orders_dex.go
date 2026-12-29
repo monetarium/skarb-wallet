@@ -398,7 +398,11 @@ func (mgr *AssetsManager) TradingWalletsReady(m *TradingMarket) (WalletWait, err
 		return WalletWait{}, ErrTradingNotRunning
 	}
 	w := mgr.WalletWithID(mgr.TradingWalletID())
-	return mgr.dex.repair.waitFor(walletsReady(m, c.WalletState, w != nil && !w.IsConnectedToNetwork() && !w.IsSyncing())), nil
+	wait := mgr.dex.repair.waitFor(walletsReady(m, c.WalletState, w != nil && !w.IsConnectedToNetwork() && !w.IsSyncing()))
+	if wait.State == WalletReady {
+		wait = mgr.dex.repair.settling(c, m)
+	}
+	return wait, nil
 }
 
 func walletsReady(m *TradingMarket, state func(uint32) *core.WalletState, varSyncOff bool) WalletWait {

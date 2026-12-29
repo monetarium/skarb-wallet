@@ -158,7 +158,7 @@ func (mgr *AssetsManager) resetTrading(startupPass string, del bool) (dust []Tra
 			return nil, fmt.Errorf("logging in to the DEX client: %w", err)
 		}
 		loggedIn = true
-		if dust, err = tradingBlockers(c, appPW, true, mgr.dexDir(), blocked, !on); err != nil || !del {
+		if dust, err = tradingBlockers(c, &mgr.dex.repair, appPW, true, mgr.dexDir(), blocked, !on); err != nil || !del {
 			return dust, err
 		}
 		// Logout refuses an active order at once and stops bond renewal, so
@@ -172,7 +172,7 @@ func (mgr *AssetsManager) resetTrading(startupPass string, del bool) (dust []Tra
 			}
 			return nil, blocked
 		}
-		if _, err = tradingBlockers(c, appPW, false, mgr.dexDir(), &TradingResetBlockedError{}, !on); err != nil {
+		if _, err = tradingBlockers(c, &mgr.dex.repair, appPW, false, mgr.dexDir(), &TradingResetBlockedError{}, !on); err != nil {
 			// Logout locked core's wallets: a swap step or a refund needs
 			// them unlocked again.
 			if lerr := c.Login(appPW); lerr != nil {
@@ -406,7 +406,7 @@ func tradingActivity(c *core.Core, blocked *TradingResetBlockedError) error {
 // blocked holds what the caller read already. A BTC or LTC wallet not synced
 // yet is listed in it as Syncing with listWait (trading off), else refused at
 // once with ErrTradingTurningOn.
-func tradingBlockers(c *core.Core, appPW []byte, loggedIn bool, dexDir string, blocked *TradingResetBlockedError, listWait bool) (dust []TradingCoin, err error) {
+func tradingBlockers(c *core.Core, repair *repairState, appPW []byte, loggedIn bool, dexDir string, blocked *TradingResetBlockedError, listWait bool) (dust []TradingCoin, err error) {
 	if loggedIn {
 		if err := tradingActivity(c, blocked); err != nil {
 			return nil, err
@@ -455,7 +455,7 @@ func tradingBlockers(c *core.Core, appPW []byte, loggedIn bool, dexDir string, b
 			}
 			continue
 		}
-		if !walletSynced(st) {
+		if !walletSynced(st) || repair.scans(assetID) {
 			if !listWait {
 				return nil, ErrTradingTurningOn
 			}

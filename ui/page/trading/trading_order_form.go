@@ -404,6 +404,8 @@ func blockOf(st *libwallet.BondStatus, marketErr error, wait libwallet.WalletWai
 		return &formBlock{title: values.StringF(values.StrWalletDidNotOpen, wait.Coin)}
 	case libwallet.WalletRepairing:
 		return &formBlock{title: values.StringF(values.StrWalletRepairing, wait.Coin)}
+	case libwallet.WalletSwapUnsent:
+		return &formBlock{title: values.StringF(values.StrWalletRepairRestart, wait.Coin)}
 	}
 	return nil
 }

@@ -33,6 +33,7 @@ const (
 	WalletNotOpened // core could not open it; its page can repair it
 	WalletNotLoaded // core has no such wallet in this run
 	WalletRepairing
+	WalletSwapUnsent // repaired, and a swap not sent yet needs its coins and a restart
 )
 
 // WalletWait is a wallet an order has to wait for, and why.

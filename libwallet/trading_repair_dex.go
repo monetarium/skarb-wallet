@@ -354,9 +354,8 @@ func (r *repairState) state(c repairCore, id uint32) WalletRepair {
 		return RepairNotOpened
 	}
 	r.mu.Lock()
-	unsent, repaired := r.repaired[id]
+	_, repaired := r.repaired[id]
 	failed := r.failed[id]
-	synced := r.looks[id].synced >= syncedLooks
 	r.mu.Unlock()
 	switch {
 	case r.stuck(id, st, online(c.WalletState)):
@@ -364,15 +363,13 @@ func (r *repairState) state(c repairCore, id uint32) WalletRepair {
 			return RepairScanStuck
 		}
 		return RepairStuck
-	case repaired && !synced:
+	case r.scans(id):
 		return RepairScanning
 	case repaired:
-		orders, _, err := c.ActiveOrders()
-		if err != nil {
-			log.Errorf("Reading the DEX's orders after a repair: %v", err)
+		if left, err := r.unsentLeft(c, id); err != nil {
+			log.Errorf("After a repair: %v", err)
 			return RepairNone
-		}
-		if slices.ContainsFunc(unsentSwaps(orders, id), func(m string) bool { return slices.Contains(unsent, m) }) {
+		} else if left {
 			return RepairRestart
 		}
 		r.mu.Lock()
@@ -380,6 +377,54 @@ func (r *repairState) state(c repairCore, id uint32) WalletRepair {
 		r.mu.Unlock()
 	}
 	return RepairNone
+}
+
+// scans is whether a repaired wallet has not synced since: its balance is not
+// complete.
+func (r *repairState) scans(id uint32) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	_, repaired := r.repaired[id]
+	return repaired && r.looks[id].synced < syncedLooks
+}
+
+// unsentLeft is whether a match noted at the coin's repair still waits for the
+// user's swap. The new wallet does not set its coins aside.
+func (r *repairState) unsentLeft(c repairCore, id uint32) (bool, error) {
+	r.mu.Lock()
+	noted := r.repaired[id]
+	r.mu.Unlock()
+	if len(noted) == 0 {
+		return false, nil
+	}
+	orders, _, err := c.ActiveOrders()
+	if err != nil {
+		return false, fmt.Errorf("reading the DEX's orders: %w", err)
+	}
+	return slices.ContainsFunc(unsentSwaps(orders, id), func(m string) bool { return slices.Contains(noted, m) }), nil
+}
+
+// spendable refuses a use of the coin while a swap not sent yet needs it.
+func (r *repairState) spendable(c repairCore, id uint32) error {
+	left, err := r.unsentLeft(c, id)
+	if left {
+		return ErrTradingSwapUnsent
+	}
+	return err
+}
+
+// settling is the market's repaired wallet that an order has to wait for though
+// core has both ready.
+func (r *repairState) settling(c repairCore, m *TradingMarket) WalletWait {
+	for _, id := range []uint32{m.BaseID, m.QuoteID} {
+		if r.scans(id) {
+			return WalletWait{Coin: coinSymbol(id), State: WalletSyncing, Percent: -1}
+		}
+		if err := r.spendable(c, id); err != nil {
+			return WalletWait{Coin: coinSymbol(id), State: WalletSwapUnsent}
+		}
+	}
+	return WalletWait{}
 }
 
 func (r *repairState) setRunning(id uint32, on bool) {

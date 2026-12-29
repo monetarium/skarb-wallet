@@ -149,7 +149,7 @@ func (mgr *AssetsManager) TradingCoinSendFee(symbol, address string, atoms uint6
 // even if the rate has moved since; the fee can still differ, if the wallet's
 // coins have changed. Core checks the startup passphrase, its app password. It
 // returns the transaction's ID. The send is refused with TradingCoinSendFee's
-// errors.
+// errors, and with ErrTradingSwapUnsent.
 func (mgr *AssetsManager) TradingCoinSend(symbol, address string, atoms uint64, subtract bool, rate uint64, startupPass string) (string, error) {
 	c, id, err := mgr.coinCore(symbol)
 	if err != nil {
@@ -157,6 +157,9 @@ func (mgr *AssetsManager) TradingCoinSend(symbol, address string, atoms uint64, 
 	}
 	if startupPass == "" { // core sends unchecked with no password
 		return "", ErrStartupPassphraseRequired
+	}
+	if err := mgr.dex.repair.spendable(c, id); err != nil {
+		return "", err
 	}
 	if valid, err := c.ValidateAddress(address, id); err != nil {
 		return "", err

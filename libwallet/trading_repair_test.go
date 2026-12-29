@@ -190,6 +190,20 @@ func TestRepairState(t *testing.T) {
 		t.Errorf("matches noted: %v", got)
 	}
 	want("scanning", walletAt(1, 0, false), RepairScanning)
+	market := &TradingMarket{Base: "VAR", Quote: "BTC", BaseID: mon.BipID, QuoteID: btc.BipID}
+	uses := func(when string, state WalletReadiness, spend error) {
+		t.Helper()
+		if got := r.settling(stub, market); got.State != state || got.Coin != map[bool]string{true: "BTC"}[state != WalletReady] {
+			t.Errorf("%s: an order waits for %+v, want %d", when, got, state)
+		}
+		if err := r.spendable(stub, btc.BipID); !errors.Is(err, spend) {
+			t.Errorf("%s: a send %v, want %v", when, err, spend)
+		}
+		if err := r.spendable(stub, ltc.BipID); err != nil {
+			t.Errorf("%s: a send of the other coin: %v", when, err)
+		}
+	}
+	uses("scanning", WalletSyncing, ErrTradingSwapUnsent)
 	for range stuckLooks + 1 {
 		r.look(btc.BipID, walletAt(1, 3, false), true)
 	}
@@ -206,6 +220,7 @@ func TestRepairState(t *testing.T) {
 		r.look(btc.BipID, walletAt(9, 3, true), true)
 	}
 	want("synced, two swaps not sent", walletAt(9, 3, true), RepairRestart)
+	uses("synced, two swaps not sent", WalletSwapUnsent, ErrTradingSwapUnsent)
 	stub.orders = append(stub.orders, &core.Order{BaseID: mon.BipID, QuoteID: btc.BipID, Matches: []*core.Match{{MatchID: id(9), Active: true}}})
 	r.look(btc.BipID, walletAt(9, 0, false), true)
 	r.noteUnsent(stub, btc.BipID, walletAt(9, 0, false))
@@ -218,6 +233,7 @@ func TestRepairState(t *testing.T) {
 	want("synced, one swap not sent", walletAt(9, 3, true), RepairRestart)
 	ord.Matches[5].Swap = sent
 	want("synced, none waits", walletAt(9, 3, true), RepairNone)
+	uses("synced, none waits", WalletReady, nil)
 	ord.Matches[5].Swap = nil
 	want("over", walletAt(9, 3, true), RepairNone)
 }

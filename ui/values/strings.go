@@ -1402,6 +1402,7 @@ const (
 	StrRepairWhat             = "repairWhat"
 	StrRepairHowLong          = "repairHowLong"
 	StrRepairBackup           = "repairBackup"
+	StrSwapNeedsCoins         = "swapNeedsCoins"
 	StrWalletOpenAgain        = "walletOpenAgain"
 	StrWalletRepaired         = "walletRepaired"
 	StrRepairInUse            = "repairInUse"

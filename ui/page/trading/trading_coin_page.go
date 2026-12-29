@@ -628,6 +628,9 @@ func syncLine(w *libwallet.CoinWallet) string {
 // errLine is an error's line: Skarb's own text, or else the error's on one
 // short line, as it can be the server's.
 func errLine(err error) string {
+	if errors.Is(err, libwallet.ErrTradingSwapUnsent) {
+		return values.String(values.StrSwapNeedsCoins)
+	}
 	line := values.TranslateErr(err.Error())
 	if line != err.Error() {
 		return line

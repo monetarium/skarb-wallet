@@ -55,6 +55,9 @@ func (mgr *AssetsManager) TradingBondStatus() (*BondStatus, error) {
 		if notOpened(c.WalletState(id)) { // the fee buffer's read would connect it
 			return nil, 0, ErrTradingNotRunning
 		}
+		if mgr.dex.repair.scans(id) || mgr.dex.repair.spendable(c, id) != nil { // the balance is not the user's to spend, or not complete
+			return nil, 0, ErrTradingBalanceUnread
+		}
 		buffer, err := c.BondsFeeBuffer(id)
 		if err != nil {
 			return nil, 0, err

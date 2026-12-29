@@ -175,6 +175,13 @@ func TestRepairErrLine(t *testing.T) {
 	}
 }
 
+// TestSendNeedsCoins: a send refused for a swap that needs the coins says so.
+func TestSendNeedsCoins(t *testing.T) {
+	if got := errLine(fmt.Errorf("x: %w", libwallet.ErrTradingSwapUnsent)); !strings.Contains(got, "A swap of yours still needs these coins") {
+		t.Errorf("%q", got)
+	}
+}
+
 // repairLines are what each state says of BTC, and whether it has the button.
 var repairLines = map[libwallet.WalletRepair]struct {
 	line   string
