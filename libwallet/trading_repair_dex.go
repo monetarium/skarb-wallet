@@ -201,15 +201,26 @@ func (mgr *AssetsManager) RepairTradingWallet(symbol, startupPass string) (repai
 		}
 		return u.Free, nil
 	}, func() os.FileInfo {
-		files, _ := filepath.Glob(filepath.Join(mgr.dexDir(), "assetdb", dex.BipIDSymbol(id), "*", "wallet.db"))
-		if len(files) != 1 {
-			return nil
-		}
-		fi, _ := os.Stat(files[0])
-		return fi
+		return walletDB(filepath.Join(mgr.dexDir(), "assetdb", dex.BipIDSymbol(id)))
 	})
 	log.Infof("Repair of the DEX's %s wallet: made again %v, error: %v", symbol, repaired, err)
 	return repaired, err
+}
+
+// walletDB is the wallet.db in the folder of a coin, with its identity read; nil
+// if there is none, or it cannot be read.
+func walletDB(folder string) os.FileInfo {
+	files, _ := filepath.Glob(filepath.Join(folder, "*", "wallet.db"))
+	if len(files) != 1 {
+		return nil
+	}
+	fi, err := os.Stat(files[0])
+	// Windows reads the identity at the first SameFile, from the path: after a
+	// move that would be the new file's.
+	if err != nil || !os.SameFile(fi, fi) {
+		return nil
+	}
+	return fi
 }
 
 // lockRepair keeps logins, turn-ons, resets and other repairs out until unlock. A

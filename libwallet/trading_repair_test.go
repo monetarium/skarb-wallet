@@ -788,6 +788,39 @@ func TestOpenBroken(t *testing.T) {
 	}
 }
 
+// TestWalletDB: a wallet.db moved away and made again is another file; with none
+// there, a repair counts as having moved it.
+func TestWalletDB(t *testing.T) {
+	folder := t.TempDir()
+	if fi := walletDB(folder); fi != nil || os.SameFile(fi, walletDB(folder)) {
+		t.Errorf("no file: %v", fi)
+	}
+	file := filepath.Join(folder, "simnet", "wallet.db")
+	if err := os.Mkdir(filepath.Dir(file), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	write := func() {
+		if err := os.WriteFile(file, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write()
+	old := walletDB(folder)
+	if !os.SameFile(old, walletDB(folder)) {
+		t.Error("the same file reads as another")
+	}
+	if err := os.Rename(file, filepath.Join(folder, "backup")); err != nil {
+		t.Fatal(err)
+	}
+	if os.SameFile(old, walletDB(folder)) {
+		t.Error("a file moved away reads as still there")
+	}
+	write()
+	if os.SameFile(old, walletDB(folder)) {
+		t.Error("a file made again reads as the old one")
+	}
+}
+
 // TestRepairNothingMoved: a repair that fails with the old wallet.db in place, as
 // after a wrong password, leaves the state as it was: the wallet is not told as
 // repaired once it opens, and its coins are not held back. With another
