@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	stdErrors "errors"
 	"fmt"
+	"maps"
 	"math/big"
 
 	"github.com/monetarium/monetarium-node/chaincfg/chainhash"
@@ -217,6 +218,7 @@ func (asset *Asset) ComputeTxSizeEstimation(dstnAddress string, utxos []*sharedW
 	}
 
 	var sendAmount int64
+	sendAmountBig := new(big.Int) // SKA, whose Amount is 0
 	inputScriptSizes := make([]int, len(utxos))
 	// Infer the coin type from the selected UTXOs so the estimated output is
 	// built for the right coin. A SKA TxOut serializes a coin-type byte + an
@@ -226,6 +228,9 @@ func (asset *Asset) ComputeTxSizeEstimation(dstnAddress string, utxos []*sharedW
 	ct := cointype.CoinTypeVAR
 	for i, c := range utxos {
 		sendAmount += c.Amount.ToInt()
+		if atoms, ok := new(big.Int).SetString(c.SKAAmountAtoms, 10); ok {
+			sendAmountBig.Add(sendAmountBig, atoms)
+		}
 		inputScriptSizes[i] = txsizes.RedeemP2PKHSigScriptSize
 		if i == 0 {
 			ct = cointype.CoinType(c.CoinType)
@@ -237,12 +242,12 @@ func (asset *Asset) ComputeTxSizeEstimation(dstnAddress string, utxos []*sharedW
 		return -1, fmt.Errorf("calculating change script failed; %v", err)
 	}
 
-	output, err := txhelper.MakeCoinTypeTxOutput(dstnAddress, sendAmount, ct, asset.chainParams)
+	output, err := txhelper.MakeCoinTypeTxOutputBig(dstnAddress, sendAmount, sendAmountBig, ct, asset.chainParams)
 	if err != nil {
 		return -1, fmt.Errorf("calculating TxOutput failed; %v", err)
 	}
 
-	size := txsizes.EstimateSerializeSize(inputScriptSizes, []*wire.TxOut{output}, changeScript.ScriptSize())
+	size := txsizes.EstimateSerializeSizeForCoinType(ct, inputScriptSizes, []*wire.TxOut{output}, changeScript.ScriptSize())
 	return size, nil
 }
 
@@ -451,8 +456,7 @@ func (asset *Asset) EstimateFeeAndSize() (*sharedW.TxFeeAndSize, error) {
 		// only as a placeholder so display code that hasn't been
 		// upgraded to read UnitValueBig stays at "max representable"
 		// rather than wrapping or trying to format MaxVAR-sized atoms.
-		// UI display layer (FormatTxAmountBig + addSendDestination
-		// totalCostBig math) routes through the big-string.
+		// UI display layer (FormatTxAmountBig) routes through the big-string.
 		feeBigStr := skaFee.String()
 		if i64, convErr := skaFee.Int64(); convErr == nil {
 			feeToSendTx = dcrutil.Amount(i64)
@@ -487,6 +491,7 @@ func (asset *Asset) EstimateFeeAndSize() (*sharedW.TxFeeAndSize, error) {
 			EstimatedSignedSize: unsignedTx.EstimatedSignedSerializeSize,
 			Fee:                 feeAmount,
 			Change:              change,
+			Spent:               asset.TxAuthoredInfo.spent(),
 		}, nil
 	}
 	feeAmount := &sharedW.Amount{
@@ -507,6 +512,7 @@ func (asset *Asset) EstimateFeeAndSize() (*sharedW.TxFeeAndSize, error) {
 		EstimatedSignedSize: unsignedTx.EstimatedSignedSerializeSize,
 		Fee:                 feeAmount,
 		Change:              change,
+		Spent:               asset.TxAuthoredInfo.spent(),
 	}, nil
 }
 
@@ -538,7 +544,54 @@ func (asset *Asset) EstimateMaxSendAmount() (*sharedW.Amount, error) {
 	}, nil
 }
 
-func (asset *Asset) Broadcast(privatePassphrase, transactionLabel string) (string, error) {
+// PrepareBroadcast returns a function that sends the transaction as it is now:
+// the one EstimateFeeAndSize priced, coins and change included. Nothing done to
+// the draft later reaches it, so the function may run on any goroutine, and
+// again after a refusal. PrepareBroadcast itself runs where the draft is made.
+func (asset *Asset) PrepareBroadcast() (func(privatePassphrase, transactionLabel string) (string, error), error) {
+	if !asset.WalletOpened() {
+		return nil, utils.ErrDCRNotInitialized
+	}
+	unsignedTx, err := asset.unsignedTransaction()
+	if err != nil {
+		return nil, utils.TranslateError(err)
+	}
+	draft := *asset.TxAuthoredInfo
+	draft.destinations = maps.Clone(draft.destinations)
+	tx := *unsignedTx
+	tx.Tx = tx.Tx.Copy()
+	draft.unsignedTx = &tx
+	return func(privatePassphrase, transactionLabel string) (string, error) {
+		return asset.broadcast(&draft, privatePassphrase, transactionLabel)
+	}, nil
+}
+
+// spent is what leaves the wallet with the built transaction, in atoms: the
+// inputs less the change that comes back. A Max recipient is paid by the
+// "change" output, so with one everything leaves.
+func (draft *TxAuthor) spent() *big.Int {
+	tx := draft.unsignedTx
+	atoms := big.NewInt(int64(tx.TotalInput))
+	if draft.coinType.IsSKA() {
+		atoms = tx.SKATotalInput.BigInt()
+	}
+	for _, d := range draft.destinations {
+		if d.SendMax {
+			return atoms
+		}
+	}
+	if tx.ChangeIndex < 0 {
+		return atoms
+	}
+	change := tx.Tx.TxOut[tx.ChangeIndex]
+	if draft.coinType.IsSKA() {
+		return atoms.Sub(atoms, change.SKAValue)
+	}
+	return atoms.Sub(atoms, big.NewInt(change.Value))
+}
+
+// broadcast signs and publishes draft's unsigned transaction.
+func (asset *Asset) broadcast(draft *TxAuthor, privatePassphrase, transactionLabel string) (string, error) {
 	if !asset.WalletOpened() {
 		return "", utils.ErrDCRNotInitialized
 	}
@@ -549,42 +602,27 @@ func (asset *Asset) Broadcast(privatePassphrase, transactionLabel string) (strin
 		return "", err
 	}
 
-	// Build the tx to broadcast WITH subtract-fee-from-amount applied (if the
-	// user toggled it). Constructed fresh here rather than reusing the
-	// cached unsignedTransaction(): both now pass applySFFA=true and should
-	// converge to the same tx, but re-deriving at broadcast time keeps this
-	// path correct even if the cache is stale (a construct cycle the user
-	// didn't wait out) and keeps SFFA's recipient-covers-fee+dust validation
-	// error surfacing here, at send time, independent of the live estimate.
-	unsignedTx, err := asset.constructTransaction(true)
-	if err != nil {
-		return "", utils.TranslateError(err)
+	unsignedTx := draft.unsignedTx
+	errCoinInUse := errors.New(utils.ErrCoinInUse)
+	if len(draft.utxos) == 0 { // no coins picked by hand
+		errCoinInUse = errors.New(utils.ErrChosenCoinInUse)
 	}
-
 	dcrw := asset.Internal().DCR
-	// A picked coin locked since the list was shown is refused before the
+	// A coin locked since the send was confirmed is refused before the
 	// guard, whose available VAR leaves that coin out and would refuse it for
 	// the amount instead.
 	for _, in := range unsignedTx.Tx.TxIn {
 		if dcrw.LockedOutpoint(&in.PreviousOutPoint.Hash, in.PreviousOutPoint.Index) {
-			return "", errors.New(utils.ErrCoinInUse)
+			return "", errCoinInUse
 		}
 	}
-	srcAcct := asset.TxAuthoredInfo.sourceAccountNumber
+	srcAcct := draft.sourceAccountNumber
 	if asset.tradingGuard != nil {
 		var atoms int64 // a VAR send's amount and fee together
-		if !asset.TxAuthoredInfo.coinType.IsSKA() {
-			atoms = int64(unsignedTx.TotalInput)
-			sendMax := false
-			for _, d := range asset.TxAuthoredInfo.destinations {
-				sendMax = sendMax || d.SendMax
-			}
-			// A Max send's recipient is its "change" output: all of it goes.
-			if unsignedTx.ChangeIndex >= 0 && !sendMax {
-				atoms -= unsignedTx.Tx.TxOut[unsignedTx.ChangeIndex].Value
-			}
+		if !draft.coinType.IsSKA() {
+			atoms = draft.spent().Int64()
 		}
-		if err := asset.tradingGuard.CheckSend(srcAcct, asset.TxAuthoredInfo.coinType, atoms); err != nil {
+		if err := asset.tradingGuard.CheckSend(srcAcct, draft.coinType, atoms); err != nil {
 			return "", err
 		}
 	}
@@ -595,10 +633,17 @@ func (asset *Asset) Broadcast(privatePassphrase, transactionLabel string) (strin
 	// shortcut: check and lock are two wallet calls, so a lock the DEX client
 	// takes between them is missed (and then undone by the deferred unlock);
 	// close it with a test-and-set lock in the wallet if it shows up.
+	ctx, _ := asset.ShutdownContextWithCancel()
 	for _, in := range unsignedTx.Tx.TxIn {
 		op := in.PreviousOutPoint
+		// The publish misses a coin that a mined transaction has spent.
+		if _, err := dcrw.UnspentOutput(ctx, op, true); errors.Is(err, errors.NotExist) {
+			return "", errCoinInUse
+		} else if err != nil {
+			return "", err
+		}
 		if dcrw.LockedOutpoint(&op.Hash, op.Index) {
-			return "", errors.New(utils.ErrCoinInUse)
+			return "", errCoinInUse
 		}
 		dcrw.LockOutpoint(&op.Hash, op.Index)
 		defer dcrw.UnlockOutpoint(&op.Hash, op.Index)
@@ -625,7 +670,6 @@ func (asset *Asset) Broadcast(privatePassphrase, transactionLabel string) (strin
 	}
 
 	defer asset.holdUnlock()()
-	ctx, _ := asset.ShutdownContextWithCancel()
 	// The embedded wallet's unlock: asset.UnlockWallet also starts a VSP
 	// recovery.
 	err = asset.unlockHeldWith(asset.Wallet.UnlockWallet, privatePassphrase)
@@ -704,7 +748,7 @@ func (asset *Asset) Broadcast(privatePassphrase, transactionLabel string) (strin
 		// An input spent since the build, as by the DEX client's split
 		// funding an order: refused as a locked pick is.
 		if errors.Is(err, errors.DoubleSpend) {
-			return "", errors.New(utils.ErrCoinInUse)
+			return "", errCoinInUse
 		}
 		return "", utils.TranslateError(err)
 	}
@@ -763,7 +807,10 @@ func (asset *Asset) Broadcast(privatePassphrase, transactionLabel string) (strin
 	// inserts a complete record, then updateTxLabel with an empty label
 	// silently clobbers it back out a few microseconds later.
 	if transactionLabel != "" {
-		return txHash.String(), asset.updateTxLabel(txHash, transactionLabel)
+		// The send is out: reported as failed, it would be paid again.
+		if err := asset.updateTxLabel(txHash, transactionLabel); err != nil {
+			log.Errorf("Broadcast: label not saved for %s: %v", txHash, err)
+		}
 	}
 	return txHash.String(), nil
 }
@@ -778,11 +825,11 @@ func (asset *Asset) updateTxLabel(hash *chainhash.Hash, txLabel string) error {
 	return err
 }
 
-// unsignedTransaction builds (and caches) the ESTIMATE transaction — the one
-// behind EstimateFeeAndSize / the pre-send "Загальна сума" display. It is
-// constructed WITH subtract-fee-from-amount so the estimate's input selection
-// matches what Broadcast will actually author: under SFFA the inputs only have
-// to cover the amount itself (the fee comes out of the recipient's output).
+// unsignedTransaction builds (and caches) the transaction behind
+// EstimateFeeAndSize / the pre-send "Загальна сума" display, which is also the
+// one PrepareBroadcast sends. It is constructed WITH subtract-fee-from-amount:
+// under SFFA the inputs only have to cover the amount itself (the fee comes out
+// of the recipient's output).
 // The previous SFFA-free estimate required amount+fee of inputs even in SFFA
 // mode, so manually typing the FULL spendable balance — the exact send that
 // SFFA exists for, and that the Max button performs — failed the estimate with
@@ -792,7 +839,7 @@ func (asset *Asset) updateTxLabel(hash *chainhash.Hash, txLabel string) error {
 // correct, not noise.
 func (asset *Asset) unsignedTransaction() (*txauthor.AuthoredTx, error) {
 	if asset.TxAuthoredInfo.needsConstruct || asset.TxAuthoredInfo.unsignedTx == nil {
-		unsignedTx, err := asset.constructTransaction(true)
+		unsignedTx, err := asset.constructTransaction()
 		if err != nil {
 			return nil, err
 		}
@@ -804,12 +851,9 @@ func (asset *Asset) unsignedTransaction() (*txauthor.AuthoredTx, error) {
 	return asset.TxAuthoredInfo.unsignedTx, nil
 }
 
-// constructTransaction builds the unsigned tx. applySFFA controls whether a
-// recipient flagged SubtractFeeFromAmount actually absorbs the fee: with no
-// SFFA destination the flag is a no-op (index stays -1 → fee from change, the
-// default). Both the estimate path and the broadcast path pass true now, so
-// the displayed fee/total and the authored tx always agree on who pays.
-func (asset *Asset) constructTransaction(applySFFA bool) (*txauthor.AuthoredTx, error) {
+// constructTransaction builds the unsigned tx. A recipient flagged
+// SubtractFeeFromAmount absorbs the fee; with none it comes from change.
+func (asset *Asset) constructTransaction() (*txauthor.AuthoredTx, error) {
 	var err error
 	outputs := make([]*wire.TxOut, 0)
 	var outputSelectionAlgorithm w.OutputSelectionAlgorithm = w.OutputSelectionAlgorithmDefault
@@ -865,10 +909,8 @@ func (asset *Asset) constructTransaction(applySFFA bool) (*txauthor.AuthoredTx, 
 			// Record the fee-bearing recipient's position in the outputs
 			// slice (after the append below it's len(outputs)-1). Reject a
 			// second SFFA destination — the wallet can only subtract the fee
-			// from one output. Only honoured when applySFFA is set (broadcast
-			// path); the estimate path keeps the index at -1 so the displayed
-			// fee never depends on SFFA validation.
-			if applySFFA && destination.SubtractFeeFromAmount {
+			// from one output.
+			if destination.SubtractFeeFromAmount {
 				if subtractFeeFromAmountIdx >= 0 {
 					return nil, fmt.Errorf("cannot subtract fee from more than one recipient")
 				}
@@ -954,7 +996,10 @@ func (asset *Asset) constructTransaction(applySFFA bool) (*txauthor.AuthoredTx, 
 	// over the hand-picked set so the sweep drains EXACTLY those UTXOs (a nil
 	// source would wrap the store's drain-the-whole-account source, silently
 	// ignoring the user's selection).
-	if sendMax {
+	//
+	// The sweep pays nobody else, so Max beside other recipients is an ordinary
+	// send below: every coin goes in, and the Max recipient gets the change.
+	if sendMax && len(outputs) == 0 {
 		var sweepSource txauthor.InputSource
 		sweepRelayFee := override // Zero → upstream resolves RelayFeeForCoinType
 		if txCoinType.IsSKA() {
@@ -983,8 +1028,8 @@ func (asset *Asset) constructTransaction(applySFFA bool) (*txauthor.AuthoredTx, 
 		// Normal SKA send: deterministic source kills the random-selection
 		// fee cliff (see makeSKAInputSource). The coin type scopes selection
 		// to UTXOs of this exact SKA coin only. manualSelection forces every
-		// preset UTXO to be spent.
-		inputsSourceFunc = asset.makeSKAInputSource(unspents, txCoinType, manualSelection)
+		// preset UTXO to be spent, Max every one there is.
+		inputsSourceFunc = asset.makeSKAInputSource(unspents, txCoinType, manualSelection || sendMax)
 		// Override takes precedence over the wallet's chainparams
 		// default. Zero leaves it for upstream to fill in from
 		// RelayFeeForCoinType — the legacy code path.
@@ -994,8 +1039,9 @@ func (asset *Asset) constructTransaction(applySFFA bool) (*txauthor.AuthoredTx, 
 			relayFee = cointype.Zero()
 		}
 	} else {
-		// manualSelection forces every hand-picked UTXO to be spent.
-		inputsSourceFunc = asset.makeInputSource(manualSelection, unspents)
+		// manualSelection forces every hand-picked UTXO to be spent, Max
+		// every one there is.
+		inputsSourceFunc = asset.makeInputSource(manualSelection || sendMax, unspents)
 		// VAR override path: lift the user-specified rate (in VAR atoms)
 		// back into SKAAmount-shape for the unified upstream API.
 		if !override.IsZero() {
@@ -1007,17 +1053,25 @@ func (asset *Asset) constructTransaction(applySFFA bool) (*txauthor.AuthoredTx, 
 
 	// Route through the SFFA-aware entry point. subtractFeeFromAmountIdx is
 	// -1 for the normal case (fee from change) and a valid outputs-slice
-	// index when one recipient was flagged to absorb the fee; the SendMax
-	// path never sets it (it builds a changeSource and no fixed output).
-	return asset.Internal().DCR.NewUnsignedTransactionWithSFFA(ctx, outputs, relayFee, asset.TxAuthoredInfo.sourceAccountNumber,
+	// index when one recipient was flagged to absorb the fee.
+	unsignedTx, err := asset.Internal().DCR.NewUnsignedTransactionWithSFFA(ctx, outputs, relayFee, asset.TxAuthoredInfo.sourceAccountNumber,
 		requiredConfirmations, outputSelectionAlgorithm, changeSource, inputsSourceFunc, subtractFeeFromAmountIdx)
+	if err != nil {
+		return nil, err
+	}
+	// Change too small for an output goes to the fee; here it is the Max
+	// recipient's payment.
+	if sendMax && unsignedTx.ChangeIndex < 0 {
+		return nil, errors.E(errors.InsufficientBalance)
+	}
+	return unsignedTx, nil
 }
 
 // makeInputSource creates an InputSource that creates inputs for every unspent
 // output with non-zero output values. The input source aims to create the leanest
 // transaction possible. It plans not to spend all the utxos available when servicing
 // the current transaction spending amount if possible. useAllInputs forces every
-// supplied UTXO to be spent (no sub-selection) — true for a SendMax sweep AND for a
+// supplied UTXO to be spent (no sub-selection) — true for a SendMax AND for a
 // manual coin selection, where the user demands that exactly the chosen UTXOs be used.
 func (asset *Asset) makeInputSource(useAllInputs bool, utxos []*sharedW.UnspentOutput) txauthor.InputSource {
 	var (

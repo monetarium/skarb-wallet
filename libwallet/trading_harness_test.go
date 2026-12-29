@@ -900,7 +900,7 @@ func TestSendSkipsOrderCoins(t *testing.T) {
 	if err := dcrw.UnlockAccount(context.Background(), h.acct, []byte(hSpend)); err != nil {
 		t.Fatal(err)
 	}
-	txid, err := h.w.Broadcast(hSpend, "")
+	txid, err := broadcast(h.w, hSpend)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -970,7 +970,7 @@ func (h *tradingHarness) send(t *testing.T, atoms int64, utxos []*sharedW.Unspen
 	if err := h.w.AddSendDestination(0, varCtl(t, "alpha", "getnewaddress"), atoms, false); err != nil {
 		t.Fatal(err)
 	}
-	return h.w.Broadcast(hSpend, "")
+	return broadcast(h.w, hSpend)
 }
 
 // TestTradingAccountSends: the guards on Skarb's own sends from the trading
@@ -1005,7 +1005,7 @@ func TestTradingAccountSends(t *testing.T) {
 	if err := h.w.AddSendDestination(0, varCtl(t, "alpha", "getnewaddress"), 0, true); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := h.w.Broadcast(hSpend, ""); !errors.As(err, &over) {
+	if _, err := broadcast(h.w, hSpend); !errors.As(err, &over) {
 		t.Errorf("Max send from the trading account: %v, want at most %d available", err, bal.Available)
 	}
 
@@ -1247,7 +1247,7 @@ func TestTradingAccountSKA(t *testing.T) {
 	if err := h.w.AddSendDestinationBig(0, varCtl(t, "alpha", "getnewaddress"), 5e18, "5000000000000000000", false, false); err != nil {
 		t.Fatal(err)
 	}
-	skaSend, err := h.w.Broadcast(hSpend, "")
+	skaSend, err := broadcast(h.w, hSpend)
 	if err != nil {
 		t.Fatalf("SKA1 send: %v", err)
 	}
@@ -1767,7 +1767,7 @@ func TestSendAllThenRenewal(t *testing.T) {
 	if err := h.w.AddSendDestinationBig(0, varCtl(t, "alpha", "getnewaddress"), int64(bal.Available), "", false, true); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := h.w.Broadcast(hSpend, ""); err != nil {
+	if _, err := broadcast(h.w, hSpend); err != nil {
 		t.Fatalf("send of all %d available, fee from the amount: %v", bal.Available, err)
 	}
 	if after, err := h.core.AssetBalance(mon.BipID); err != nil || after.Available > 1e5 {

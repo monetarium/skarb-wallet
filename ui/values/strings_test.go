@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/monetarium/skarb-wallet/libwallet/utils"
 	"github.com/monetarium/skarb-wallet/ui/values/localizable"
 )
 
@@ -180,5 +181,25 @@ func TestNewlineEscapes(t *testing.T) {
 	}
 	if n := strings.Count(languageStrings[localizable.ENGLISH][StrTicketVoted], "\n"); n != 1 {
 		t.Errorf("ticketVoted: %d line breaks, want 1", n)
+	}
+}
+
+// TestChosenCoinInUseNamesButtons: the message names the two buttons it asks
+// for as they are labelled.
+func TestChosenCoinInUseNamesButtons(t *testing.T) {
+	defer func(l []string) { UserLanguages = l }(UserLanguages)
+	seen := map[string]bool{}
+	for _, lang := range []string{localizable.ENGLISH, localizable.UKRAINIAN} {
+		SetUserLanguage(lang)
+		text := TranslateErr(utils.ErrChosenCoinInUse)
+		seen[text] = true
+		for _, button := range []string{String(StrCancel), String(StrNext)} {
+			if !strings.Contains(text, button) {
+				t.Errorf("%s: %q does not name %q", lang, text, button)
+			}
+		}
+	}
+	if len(seen) != 2 {
+		t.Errorf("one text for both languages: %v", seen)
 	}
 }
