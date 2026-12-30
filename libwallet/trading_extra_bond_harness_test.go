@@ -51,7 +51,7 @@ func (c *penaltyCase) failAsMaker(t *testing.T) {
 	id := c.r.trade(true, c.r.h.w.CancelSync)
 	waitFor(t, c.name+": the match", time.Minute, func() bool { return c.r.match(id) != nil })
 	waitFor(t, c.name+": the server's penalty", 4*time.Minute, func() bool { return c.status(t).Score < before })
-	if m := c.r.match(id); m.Swap != nil {
+	if m := c.r.match(id); m.Swap != nil && !m.SwapUnsent { // on record before it is sent
 		t.Fatalf("%s: Skarb swapped, want no swap as maker: %+v", c.name, m)
 	}
 	if err := c.r.h.w.SpvSync(); err != nil {
