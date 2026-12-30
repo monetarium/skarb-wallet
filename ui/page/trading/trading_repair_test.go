@@ -107,6 +107,11 @@ func TestRepairDialog(t *testing.T) {
 		t.Errorf("a wrong password: asked %q, field error %v", f.asked(), m.startup.HasError())
 	}
 	f.wrong = false
+	m.startup.Editor.SetText("pas")
+	handle(m)
+	if m.startup.HasError() {
+		t.Error("the wrong password's error stays while another is typed")
+	}
 
 	// Refused, then repaired, in the same dialog.
 	answer := make(chan error)
@@ -125,11 +130,17 @@ func TestRepairDialog(t *testing.T) {
 	if drawn := strings.Join(drawnText(m, 900), " "); !strings.Contains(drawn, "Another program is using the files of the BTC wallet") || closed(win) != 0 {
 		t.Errorf("refused, closed %d: %s", closed(win), drawn)
 	}
+	waitFor(t, "the page is not read again after a refusal", func() bool { return len(changed) == 1 })
 	<-changed
 	confirm(m, "pass")
 	waitFor(t, "not tried again", func() bool { return len(f.asked()) == 2 })
 	answer <- nil
 	waitFor(t, "not closed at its end", func() bool { return closed(win) == 1 })
+	m.btnCancel.Click()
+	handle(m)
+	if closed(win) != 1 {
+		t.Errorf("a click after the end closes again: %d times", closed(win))
+	}
 	<-changed
 	if got := f.asked(); got[1] != "BTC pass" {
 		t.Errorf("asked for %q", got)
@@ -244,12 +255,17 @@ func TestCoinPageRepair(t *testing.T) {
 		pg.OnAttachedToNavigator(win)
 		pg.tick = 0
 		pg.refresh()
-		drawn := strings.Join(drawnCoin(pg), " ")
+		drawn := strings.Join(drawnCoin(pg, values.StrInfo), " ")
 		if !strings.Contains(drawn, want.line) || strings.Contains(drawn, "Repair wallet") != want.button {
 			t.Errorf("state %d: want %q, button %v: %s", s, want.line, want.button, drawn)
 		}
 		if strings.Contains(drawn, "Spendable") == want.closed || (f.count(&f.reads) == 0) != want.closed {
 			t.Errorf("state %d: the wallet read %d times, drawn: %s", s, f.reads, drawn)
+		}
+		for _, tab := range []string{values.StrSend, values.StrReceive} {
+			if got := drawnCoin(pg, tab); want.closed && strings.Join(got, " ") != drawn {
+				t.Errorf("state %d: with the wallet closed %s draws %q, want only %q", s, tab, got, drawn)
+			}
 		}
 		pg.repair.button.Click()
 		frame(pg)
@@ -267,11 +283,11 @@ func TestCoinPageRepair(t *testing.T) {
 	}
 }
 
-func drawnCoin(pg *CoinPage) []string {
+func drawnCoin(pg *CoinPage, tab string) []string {
 	pg.mu.Lock()
 	st := pg.state
 	pg.mu.Unlock()
-	return drawnText(layoutFunc(func(gtx C) D { return pg.layoutBody(gtx, st, values.StrInfo) }), 900)
+	return drawnText(layoutFunc(func(gtx C) D { return pg.layoutBody(gtx, st, tab) }), 900)
 }
 
 type layoutFunc func(C) D

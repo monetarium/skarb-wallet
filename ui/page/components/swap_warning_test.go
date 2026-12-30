@@ -175,12 +175,14 @@ func TestWhatIsOpen(t *testing.T) {
 
 // TestCoinNotLoadedWarns: with nothing open but a coin core did not load, a quit,
 // sync off and a network switch each show the dialog and go on only at its button.
+// The start's has nothing to go on with.
 func TestCoinNotLoadedWarns(t *testing.T) {
 	const held = "The LTC wallet for trading did not open, so swaps with LTC are on hold."
 	for kind, want := range map[SwapWarning][]string{
 		WarnQuit:          {"Swaps on hold", held, "Back", "Exit"},
 		WarnSyncOff:       {"Swaps on hold", held, "Keep sync on", "Turn sync off"},
 		WarnNetworkSwitch: {"Swaps on hold", "Swaps on Simulation do not progress while Skarb is on Testnet.", held, "Keep network", "Switch anyway"},
+		WarnOnHoldAtStart: {"Swaps on hold", held, "Got it"},
 	} {
 		for _, pressed := range []key.Name{key.NameEscape, key.NameReturn} {
 			nav, went := app.NewSimpleWindowNavigator(func() {}), make(chan bool, 2)
@@ -210,7 +212,7 @@ func TestCoinNotLoadedWarns(t *testing.T) {
 					t.Fatalf("step %d: the dialog stays", kind)
 				}
 			}
-			if got := len(went) == 1; got != (pressed == key.NameReturn) {
+			if got := len(went) == 1; got != (pressed == key.NameReturn && kind != WarnOnHoldAtStart) {
 				t.Errorf("step %d, %s: went on %v", kind, pressed, got)
 			}
 		}

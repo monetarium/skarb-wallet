@@ -308,6 +308,24 @@ func TestRepairUnlockFailed(t *testing.T) {
 	if got := r.state(stub, btc.BipID); got != RepairScanStuck {
 		t.Errorf("opened, its scan stuck: %v", got)
 	}
+
+	// The same for a wallet that was open and stuck: the new one, at the same
+	// height, has stood still for no look yet.
+	var stuck repairState
+	stuckAt(&stuck, 5)
+	locked := walletAt(5, 3, false)
+	locked.Open = false
+	stub = &repairCoreStub{st: walletAt(5, 3, false), recovered: locked, recover: func() error { return errors.New("unlock") }}
+	if _, err := stuck.run(stub, btc.BipID, []byte("pw"), plenty, noDB); err == nil {
+		t.Fatal("no error")
+	}
+	stub.opened = walletAt(5, 3, false)
+	if repaired, err := stuck.run(stub, btc.BipID, []byte("pw"), plenty, noDB); !repaired || err != nil {
+		t.Error(repaired, err)
+	}
+	if got := stuck.state(stub, btc.BipID); got != RepairScanning {
+		t.Errorf("stuck before, opened: %v", got)
+	}
 }
 
 // TestRepairConnectFailed: a repair that fails with the new files made, but not
@@ -517,6 +535,27 @@ func TestWatch(t *testing.T) {
 	if synced.noteUnsent(stub, btc.BipID, walletAt(9, 3, true)); len(synced.repaired[btc.BipID]) != 0 {
 		t.Error("a match made once synced is noted")
 	}
+
+	// Core stops while its orders are read: nothing is noted, and nothing panics.
+	var stopped repairState
+	stopped.setRepaired(btc.BipID, nil)
+	defer func() {
+		if p := recover(); p != nil || stopped.isRepaired(btc.BipID) {
+			t.Errorf("core stopped during the read: panic %v, counts as repaired %v", p, stopped.isRepaired(btc.BipID))
+		}
+	}()
+	stopped.noteUnsent(clearsOnRead{stub, &stopped}, btc.BipID, walletAt(5, 3, false))
+}
+
+// clearsOnRead is core that stops while its orders are read.
+type clearsOnRead struct {
+	*repairCoreStub
+	r *repairState
+}
+
+func (c clearsOnRead) ActiveOrders() (map[string][]*core.Order, map[string][]*core.InFlightOrder, error) {
+	c.r.clear()
+	return c.repairCoreStub.ActiveOrders()
 }
 
 // TestRepairBesideScan: a repair beside the other coin's scan needs the space of both.

@@ -114,6 +114,8 @@ func TestWarnSwaps(t *testing.T) {
 	onHold.OnHold = "BTC"
 	toRepair := onHold
 	toRepair.Repairable = true
+	varHeld := onHold
+	varHeld.OnHold = "VAR"
 	ltcToRepair := toRepair
 	ltcToRepair.Quote, ltcToRepair.OnHold = "LTC", "LTC"
 	off, on := fakeWallet{saved: map[string]any{}}, fakeWallet{connected: true}
@@ -129,6 +131,7 @@ func TestWarnSwaps(t *testing.T) {
 		{"a swap on hold", on, fakeSwaps{matches: []libwallet.ActiveMatch{onHold}}, []string{"Swaps on hold", "Market buy · VAR/BTC, 1 VAR", btc, "Got it"}, false, ""},
 		{"a swap on hold, to repair", on, fakeSwaps{matches: []libwallet.ActiveMatch{running, toRepair}}, []string{"Swaps on hold", btc, "Repair it on the BTC page", "Got it", "Repair wallet"}, false, "Repair the BTC wallet"},
 		{"two to repair, one dialog at a time", on, fakeSwaps{matches: []libwallet.ActiveMatch{toRepair, ltcToRepair}}, []string{btc, ltc, "Repair wallet"}, false, "Repair the BTC wallet"},
+		{"one no repair helps, one to repair", on, fakeSwaps{matches: []libwallet.ActiveMatch{varHeld, toRepair}}, []string{btc, "Repair wallet"}, false, "Repair the BTC wallet"},
 		{"sync off", off, fakeSwaps{matches: []libwallet.ActiveMatch{running}}, []string{"A swap is in progress", syncOff, "Market buy · VAR/BTC, 1 VAR", "Keep sync off", "Turn sync on"}, true, ""},
 		{"sync off, an open order", off, fakeSwaps{orders: 1}, []string{"You have open orders", syncOff, "Open orders: 1.", "Turn sync on"}, true, ""},
 		{"sync off, a coin not loaded too", off, fakeSwaps{matches: []libwallet.ActiveMatch{running}, unloaded: []string{"LTC"}}, []string{"A swap is in progress", syncOff, ltc, "Turn sync on"}, true, ""},
