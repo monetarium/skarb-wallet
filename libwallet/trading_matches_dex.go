@@ -165,9 +165,10 @@ func activeMatchRows(net dex.Network, orders map[string][]*core.Order, now time.
 
 // maySleep is whether the match, not on hold, only waits for core to end it: its
 // swap is past its lock time and not known as sent or refunded, and the wallet that
-// pays it is synced and has a peer, so that core can tell.
+// pays it is synced and has a peer, so that core can tell. Core does so at its next tick:
+// until then the swap may be out, and a taker's redeem be due by the maker's lock time.
 func maySleep(o *core.Order, m *core.Match, tm *TradingMatch, now time.Time, state func(uint32) *core.WalletState) bool {
-	if state == nil || !m.SwapUnsent || !m.Revoked || m.Refund != nil || m.Status >= order.MakerRedeemed || now.Before(tm.RefundFrom) {
+	if state == nil || !m.SwapUnsent || !m.Revoked || m.Refund != nil || m.Status >= order.MakerRedeemed || now.Before(tm.RefundFrom) || now.Before(tm.RedeemBy) {
 		return false
 	}
 	from := o.QuoteID

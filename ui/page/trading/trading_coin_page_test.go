@@ -43,6 +43,7 @@ type fakeCoins struct {
 	sendGate  chan struct{} // a send waits on it, when set
 	unclear   string        // the send to check
 	noteErr   error         // its read's
+	balance   chan struct{} // a wallet read waits on it, when set
 	checked   []string
 	nextErr   error
 	feeAsks   []string // "atoms subtract", per estimate
@@ -62,6 +63,11 @@ func (f *fakeCoins) TradingCoinWallet(string) (*libwallet.CoinWallet, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.reads++
+	if gate := f.balance; gate != nil {
+		f.mu.Unlock()
+		<-gate
+		f.mu.Lock()
+	}
 	return f.wallet, f.walletErr
 }
 
@@ -371,6 +377,36 @@ func TestCoinPageUnclear(t *testing.T) {
 	later.refresh()
 	if got := later.unclearSend(); got != "" {
 		t.Errorf("once checked: %q to check", got)
+	}
+}
+
+// TestCoinPageUnclearSlow: a balance that core takes long to read neither holds the
+// send to check back nor hides one that came meanwhile.
+func TestCoinPageUnclearSlow(t *testing.T) {
+	slow := func(f *fakeCoins, pg *CoinPage) (done func()) {
+		f.balance = make(chan struct{})
+		over := make(chan struct{})
+		go func() { pg.refresh(); close(over) }()
+		waitFor(t, "no balance read", func() bool { f.mu.Lock(); defer f.mu.Unlock(); return f.reads > 0 })
+		return func() { close(f.balance); <-over }
+	}
+	f := &fakeCoins{running: true, wallet: &libwallet.CoinWallet{Available: 1e8}, unclear: "tx1"}
+	pg := testPage(t, f, values.StrSend)
+	done := slow(f, pg)
+	if got := pg.unclearSend(); got != "tx1" {
+		t.Errorf("opened on Send, the balance not read yet: %q to check", got)
+	}
+	done()
+
+	f = &fakeCoins{running: true, wallet: &libwallet.CoinWallet{Available: 1e8}}
+	pg = testPage(t, f, values.StrSend)
+	done = slow(f, pg)
+	pg.mu.Lock()
+	pg.state.unclear = "tx2" // as the send's end does
+	pg.mu.Unlock()
+	done()
+	if got := pg.unclearSend(); got != "tx2" {
+		t.Errorf("a send that ended during the read: %q to check", got)
 	}
 }
 

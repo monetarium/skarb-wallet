@@ -152,6 +152,13 @@ func TestMaySleep(t *testing.T) {
 		{"not revoked", func(m *core.Match, _ *core.WalletState, _ *time.Time) { m.Revoked = false }, false},
 		{"before its lock time", func(_ *core.Match, _ *core.WalletState, now *time.Time) { *now = at.Add(19 * time.Hour) }, false},
 		{"redeemed", func(m *core.Match, _ *core.WalletState, _ *time.Time) { m.Status = order.MakerRedeemed }, false},
+		{"taker, past their lock times", func(m *core.Match, _ *core.WalletState, _ *time.Time) {
+			m.Side, m.Status = order.Taker, order.TakerSwapCast
+		}, true},
+		// It may be out after all, and the maker's swap be the user's to redeem.
+		{"taker, before the maker's", func(m *core.Match, _ *core.WalletState, now *time.Time) {
+			m.Side, m.Status, *now = order.Taker, order.TakerSwapCast, at.Add(19*time.Hour)
+		}, false},
 		{"refund sent", func(m *core.Match, _ *core.WalletState, _ *time.Time) { m.Refund = &core.Coin{StringID: "f"} }, false},
 		{"wallet with no peer", func(_ *core.Match, st *core.WalletState, _ *time.Time) { st.PeerCount = 0 }, false},
 		{"wallet not synced", func(_ *core.Match, st *core.WalletState, _ *time.Time) { st.Synced = false }, false},

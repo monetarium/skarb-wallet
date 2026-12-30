@@ -203,7 +203,7 @@ func (pg *CoinPage) OnNavigatedFrom() {
 // refresh reads the wallet and the transactions the tab shows.
 func (pg *CoinPage) refresh() {
 	pg.mu.Lock()
-	tab, before, unclear := pg.tab, pg.pages[len(pg.pages)-1], pg.state.unclear
+	tab, before := pg.tab, pg.pages[len(pg.pages)-1]
 	pg.mu.Unlock()
 	mgr := pg.be
 	st := coinState{running: mgr.TradingRunning(), before: before}
@@ -211,9 +211,12 @@ func (pg *CoinPage) refresh() {
 		st.repair = mgr.TradingWalletRepair(pg.symbol)
 	}
 	var unclearErr error
-	if st.running { // on every tab, whatever the wallet: Send must not open on an empty form
-		if st.unclear, unclearErr = mgr.TradingUnclearSend(pg.symbol); unclearErr != nil {
-			st.unclear = unclear
+	if st.running { // on every tab, and before a slow balance: Send must not open on an empty form
+		var tx string
+		if tx, unclearErr = mgr.TradingUnclearSend(pg.symbol); unclearErr == nil {
+			pg.mu.Lock()
+			pg.state.unclear = tx
+			pg.mu.Unlock()
 		}
 	}
 	if st.running && !walletClosed(st.repair) {
@@ -243,6 +246,7 @@ func (pg *CoinPage) refresh() {
 		qr = pg.qrImage(st.wallet.Address)
 	}
 	pg.mu.Lock()
+	st.unclear = pg.state.unclear // read above, or from a send that ended since
 	pg.state = st
 	if qr != nil {
 		pg.qr, pg.qrFor = qr, st.wallet.Address
