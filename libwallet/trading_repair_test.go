@@ -994,12 +994,14 @@ func TestRepairNothingMoved(t *testing.T) {
 			if c.want == RepairStuck {
 				stuckAt(&r, 5)
 			}
-			stub := &repairCoreStub{st: c.st, openErr: damaged, orders: unsent, recover: func() error { return damaged }}
-			files := []os.FileInfo{old, old}
-			if moved {
-				files[1] = made
-			}
-			db := func() os.FileInfo { fi := files[0]; files = files[1:]; return fi }
+			file := old
+			stub := &repairCoreStub{st: c.st, openErr: damaged, orders: unsent, recover: func() error {
+				if moved {
+					file = made
+				}
+				return damaged
+			}}
+			db := func() os.FileInfo { return file }
 			if _, err := r.run(stub, btc.BipID, []byte("pw"), plenty, db); !errors.Is(err, damaged) {
 				t.Errorf("%s: %v", c.name, err)
 			}
@@ -1010,6 +1012,47 @@ func TestRepairNothingMoved(t *testing.T) {
 				t.Errorf("%s, moved %v: counts as repaired %v, a send %v", c.name, moved, r.isRepaired(btc.BipID), err)
 			}
 		}
+	}
+}
+
+// TestRepairFailedAfterSync: a wallet repaired and synced stands still again, and
+// the next repair fails with its files in place: it does not count as syncing
+// since its repair once more, which would hold back orders in the coin.
+func TestRepairFailedAfterSync(t *testing.T) {
+	var r repairState
+	r.setRepaired(btc.BipID, nil)
+	for range syncedLooks {
+		r.look(btc.BipID, walletAt(9, 3, true), true)
+	}
+	stuckAt(&r, 9)
+	file, err := os.Stat(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	stub := &repairCoreStub{st: walletAt(9, 3, false), recover: func() error { return asset.ErrWalletInUse }}
+	before := r.state(stub, btc.BipID)
+	if _, err := r.run(stub, btc.BipID, []byte("pw"), plenty, func() os.FileInfo { return file }); !errors.Is(err, ErrTradingWalletInUse) {
+		t.Fatal(err)
+	}
+	if got := r.state(stub, btc.BipID); got != before || got != RepairScanStuck {
+		t.Errorf("after the failed repair: %v, before it %v", got, before)
+	}
+	r.look(btc.BipID, walletAt(10, 3, false), true)
+	if got := r.state(&repairCoreStub{st: walletAt(10, 3, false)}, btc.BipID); got != RepairNone {
+		t.Errorf("it moves again: %v", got)
+	}
+}
+
+// TestRepairOpenStopped: core that stops during the open says nothing about the
+// wallet, which was open before.
+func TestRepairOpenStopped(t *testing.T) {
+	var r repairState
+	stub := &repairCoreStub{st: walletAt(5, 3, true), openErr: ErrTradingNotRunning}
+	if err := r.open(stub, btc.BipID, []byte("pw")); !errors.Is(err, ErrTradingNotRunning) {
+		t.Fatal(err)
+	}
+	if r.isBroken(btc.BipID) {
+		t.Error("the wallet is marked as broken")
 	}
 }
 

@@ -600,14 +600,17 @@ func (r *repairState) stuck(id uint32, st *core.WalletState, online bool) bool {
 	return seen && l.n >= stuckLooks && !st.Synced && online && st.SyncStatus != nil && st.SyncStatus.Blocks == l.blocks
 }
 
-// stillStuck keeps a wallet stuck, at the height it has after a failed repair.
+// stillStuck keeps a wallet stuck, at the height it has after a failed repair. One
+// that had synced before, its files still in place, stays so.
 func (r *repairState) stillStuck(id uint32, st *core.WalletState) {
 	if notOpened(st) || st.SyncStatus == nil {
 		return
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.looks[id] = syncLook{blocks: st.SyncStatus.Blocks, n: stuckLooks}
+	l := r.looks[id]
+	l.blocks, l.n = st.SyncStatus.Blocks, stuckLooks
+	r.looks[id] = l
 }
 
 // listed is state, with one for a coin whose wallet core puts back at the end of
