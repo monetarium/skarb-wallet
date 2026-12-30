@@ -15,6 +15,16 @@ var ErrTradingAmountTooSmall = errors.New("trading_amount_too_small")
 // not cover; the UI reads its text as its "Insufficient funds".
 var ErrTradingInsufficientFunds = errors.New(utils.ErrInsufficientBalance)
 
+// ErrTradingSendOut refuses a BTC or LTC send while core has not returned from
+// the coin's one before, whose page may be gone: it may still go out.
+var ErrTradingSendOut = errors.New("trading_send_out")
+
+// SendUnclearError is a BTC or LTC send that may have gone out, or still may. The
+// coin's next send is refused with it until TradingSendChecked: it could pay twice.
+type SendUnclearError struct{ TxID string }
+
+func (e *SendUnclearError) Error() string { return "transaction " + e.TxID + " may have been sent" }
+
 // CoinWallet is one of core's BTC or LTC wallets, as its pages show it.
 // Amounts are in atoms.
 type CoinWallet struct {

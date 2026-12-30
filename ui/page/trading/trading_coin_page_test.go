@@ -41,6 +41,8 @@ type fakeCoins struct {
 	sendTxid  string
 	sendErr   error
 	sendGate  chan struct{} // a send waits on it, when set
+	unclear   string        // the send to check
+	checked   []string
 	nextErr   error
 	feeAsks   []string // "atoms subtract", per estimate
 	sends     []string // "address atoms subtract rate startup", per send
@@ -135,6 +137,19 @@ func (f *fakeCoins) TradingCoinSend(symbol, addr string, atoms uint64, subtract 
 	}
 	f.mu.Lock()
 	return f.sendTxid, f.sendErr
+}
+
+func (f *fakeCoins) TradingUnclearSend(string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.unclear, nil
+}
+
+func (f *fakeCoins) TradingSendChecked(symbol, txID string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.checked, f.unclear = append(f.checked, symbol+" "+txID), ""
+	return nil
 }
 
 func (f *fakeCoins) VerifyStartupPassphrase(string) error { return f.verifyErr }
@@ -296,6 +311,50 @@ func TestCoinPageSend(t *testing.T) {
 	pg.OnNavigatedFrom()
 	if got := pg.startup.Editor.Text() + pg.lastStartup; got != "" {
 		t.Errorf("page left: startup password kept %q", got)
+	}
+}
+
+// TestCoinPageUnclear: a send that may have gone out shows what to check in
+// place of the form, on a page opened later too, until the user has checked it.
+func TestCoinPageUnclear(t *testing.T) {
+	f := &fakeCoins{running: true, wallet: &libwallet.CoinWallet{Available: 1e8}, sendErr: &libwallet.SendUnclearError{TxID: "tx1"}}
+	pg := testPage(t, f, values.StrSend)
+	pg.refresh()
+	fillSend(t, pg, "pass")
+	settle(t, pg)
+	if got := pg.unclearSend(); got != "tx1" {
+		t.Fatalf("after the send: %q to check, want tx1", got)
+	}
+	if got := errShown(pg); got != "" {
+		t.Errorf("a line under the form too: %q", got)
+	}
+	if got := pg.address.Editor.Text() + pg.amount.Editor.Text() + pg.startup.Editor.Text(); got != "" {
+		t.Errorf("form %q, want it cleared", got)
+	}
+	drawSend(pg) // the form is gone, and its button
+	pg.send.Click()
+	frame(pg)
+	if n := len(f.sent()); n != 1 {
+		t.Errorf("%d sends, want 1", n)
+	}
+
+	f.mu.Lock()
+	f.unclear = "tx1"
+	f.mu.Unlock()
+	later := testPage(t, f, values.StrSend)
+	later.refresh()
+	if got := later.unclearSend(); got != "tx1" {
+		t.Errorf("a page opened later: %q to check", got)
+	}
+	later.checked.Click()
+	frame(later)
+	waitFor(t, "checked: libwallet not told", func() bool { f.mu.Lock(); defer f.mu.Unlock(); return len(f.checked) == 1 })
+	if f.checked[0] != "BTC tx1" {
+		t.Errorf("checked %v", f.checked)
+	}
+	later.refresh()
+	if got := later.unclearSend(); got != "" {
+		t.Errorf("once checked: %q to check", got)
 	}
 }
 

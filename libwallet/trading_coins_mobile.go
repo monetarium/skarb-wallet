@@ -22,6 +22,14 @@ func (mgr *AssetsManager) TradingCoinSend(symbol, address string, atoms uint64, 
 	return "", ErrTradingNotAvailable
 }
 
+func (mgr *AssetsManager) TradingUnclearSend(symbol string) (string, error) {
+	return "", ErrTradingNotAvailable
+}
+
+func (mgr *AssetsManager) TradingSendChecked(symbol, txID string) error {
+	return ErrTradingNotAvailable
+}
+
 func (mgr *AssetsManager) TradingCoinTxs(symbol string, n int, before string) ([]CoinTx, error) {
 	return nil, ErrTradingNotAvailable
 }
