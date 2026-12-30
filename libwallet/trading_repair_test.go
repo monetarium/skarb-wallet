@@ -1147,3 +1147,18 @@ func TestRepairHoldOff(t *testing.T) {
 		close(busy)
 	}
 }
+
+// TestUnsentSwapsSibling: a match with no swap yet, in an order whose swap before
+// it is on record and not sent, needs no restart: core looks for that one's change.
+func TestUnsentSwapsSibling(t *testing.T) {
+	made := &core.Match{Active: true, Status: order.MakerSwapCast, Swap: &core.Coin{StringID: "s"}, MatchID: []byte{1}}
+	next := &core.Match{Active: true, MatchID: []byte{2}}
+	orders := map[string][]*core.Order{"host": {{BaseID: btc.BipID, Sell: true, Matches: []*core.Match{made, next}}}}
+	if got := unsentSwaps(orders, btc.BipID); !slices.Equal(got, []string{next.MatchID.String()}) {
+		t.Errorf("the swap before is sent: %v", got)
+	}
+	made.SwapUnsent = true
+	if got := unsentSwaps(orders, btc.BipID); len(got) != 0 {
+		t.Errorf("the swap before is not sent: %v", got)
+	}
+}

@@ -317,7 +317,8 @@ func tradingMatch(net dex.Network, m *core.Match) TradingMatch {
 		Active: m.Active, Revoked: m.Revoked, Confirmed: m.Status == order.MatchConfirmed,
 		Rate: m.Rate, Qty: m.Qty,
 		RedeemBy: redeemBy(net, m.Side, m.Stamp), RefundFrom: refundFrom(net, m.Side, m.Stamp),
-		Swap: coin(m.Swap), CounterSwap: coin(m.CounterSwap),
+		SwapUnsent: m.SwapUnsent,
+		Swap:       coin(m.Swap), CounterSwap: coin(m.CounterSwap),
 		Redeem: coin(m.Redeem), CounterRedeem: coin(m.CounterRedeem), Refund: coin(m.Refund),
 	}
 }

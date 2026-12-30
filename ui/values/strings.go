@@ -1453,4 +1453,9 @@ const (
 	StrNoteRedemptionError    = "noteRedemptionError"
 	StrNoteSwapSendError      = "noteSwapSendError"
 	StrNoteMatchRecoveryError = "noteMatchRecoveryError"
+	StrNoteSwapUnsent         = "noteSwapUnsent"
+	StrSendUnclearTitle       = "sendUnclearTitle"
+	StrSendUnclear            = "sendUnclear"
+	StrSendChecked            = "sendChecked"
+	StrSendOut                = "sendOut"
 )

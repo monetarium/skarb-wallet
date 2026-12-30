@@ -4,6 +4,7 @@ import (
 	"errors"
 	"math"
 	"math/bits"
+	"slices"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -259,8 +260,12 @@ type TradingMatch struct {
 	Active, Revoked, Confirmed                       bool // Confirmed: core is done with it
 	Rate, Qty                                        uint64
 	RedeemBy, RefundFrom                             time.Time // by the lock times, see Times
+	SwapUnsent                                       bool      // Swap is on record, and not known as sent
 	Swap, CounterSwap, Redeem, CounterRedeem, Refund string
 }
+
+// swapSent is whether the user's swap is known as sent.
+func (m *TradingMatch) swapSent() bool { return m.Swap != "" && !m.SwapUnsent }
 
 // makerRedeemed is whether the maker's redeem is on record, whichever side the
 // user is on: from then on no swap is refunded.
@@ -281,7 +286,8 @@ func (m *TradingMatch) Times(now time.Time) (redeemBy, refundFrom time.Time) {
 	if now.Before(m.RedeemBy) && (!m.Revoked || m.CounterSwap != "") {
 		redeemBy = m.RedeemBy
 	}
-	if m.Swap != "" && m.Refund == "" && !m.makerRedeemed() {
+	// Past it, core gives back the coins of a swap that never got out.
+	if m.Swap != "" && m.Refund == "" && !m.makerRedeemed() && (!m.SwapUnsent || now.Before(m.RefundFrom)) {
 		refundFrom = m.RefundFrom
 	}
 	return
@@ -290,7 +296,7 @@ func (m *TradingMatch) Times(now time.Time) (redeemBy, refundFrom time.Time) {
 // waitsForRefund: the user's swap is out and can be refunded, and nothing has
 // ended the match otherwise.
 func (m *TradingMatch) waitsForRefund(now time.Time) bool {
-	return m.Swap != "" && !now.Before(m.RefundFrom) && m.Refund == "" && !m.makerRedeemed()
+	return m.swapSent() && !now.Before(m.RefundFrom) && m.Refund == "" && !m.makerRedeemed()
 }
 
 // OrderTopic is the topic of a note core stores on an order.
@@ -309,6 +315,11 @@ const (
 	NoteSwapSendError      OrderTopic = "SwapSendError"
 	NoteMatchRecoveryError OrderTopic = "MatchRecoveryError"
 )
+
+// MatchSwapUnsent is no note of core's: a match revoked or past its swap's lock
+// time, with the swap on record and not known as sent. Core gives its coins back
+// once it can tell.
+const MatchSwapUnsent OrderTopic = "MatchSwapUnsent"
 
 // OrderNote is a note core stored on an order. Core has no field for what it is
 // about: its English text names the order and, for some topics, the match or
@@ -384,9 +395,9 @@ func (m *TradingMatch) State(notes OrderNotes) MatchState {
 		return MatchTheyRedeemed
 	case m.Revoked:
 		return MatchRevoked
-	case m.Swap == "" && m.CounterSwap == "":
+	case !m.swapSent() && m.CounterSwap == "":
 		return MatchMatched
-	case m.Swap == "", m.Maker && m.CounterSwap != "":
+	case !m.swapSent(), m.Maker && m.CounterSwap != "":
 		return MatchTheirSwap
 	}
 	return MatchYourSwap
@@ -398,6 +409,18 @@ var coreStarted atomic.Int64
 // Lines are the topics to show on the order, each while it applies. Core's
 // notes name no match, so one can stand for another match of the order.
 func (o *TradingOrder) Lines(notes OrderNotes, now time.Time) (lines []OrderTopic) {
+	// By the match itself: a kill leaves no note.
+	for _, l := range []struct {
+		topic  OrderTopic
+		failed bool
+	}{{NoteSwapSendError, false}, {MatchSwapUnsent, true}} {
+		if !o.Past && slices.ContainsFunc(o.Matches, func(m TradingMatch) bool {
+			failed := m.Revoked || !now.Before(m.RefundFrom)
+			return m.Active && m.SwapUnsent && failed == l.failed && !m.makerRedeemed()
+		}) {
+			lines = append(lines, l.topic)
+		}
+	}
 	for _, l := range []struct {
 		topic   OrderTopic
 		applies func(m *TradingMatch) bool // on any match
@@ -430,7 +453,7 @@ func (o *TradingOrder) Lines(notes OrderNotes, now time.Time) (lines []OrderTopi
 			return m.CounterSwap == "" && (m.Maker && m.Redeem == "" || !m.Maker && m.Swap == "")
 		}},
 	} {
-		if notes.last(l.topic).IsZero() {
+		if notes.last(l.topic).IsZero() || slices.Contains(lines, l.topic) {
 			continue
 		}
 		for i := range o.Matches {

@@ -398,11 +398,13 @@ func bookedIn(orders map[string][]*core.Order, id uint32) bool {
 
 // unsentSwaps are the running matches whose own swap, in the coin, is not sent.
 // Core looks for the coins of such a swap at a login only, and a wallet made
-// again has none before its scan.
+// again has none before its scan. Not so in an order whose swap before it is on
+// record and not sent: core looks for that one's change itself.
 func unsentSwaps(orders map[string][]*core.Order, id uint32) (matches []string) {
 	for _, ords := range orders {
 		for _, o := range ords {
-			if from := map[bool]uint32{true: o.BaseID, false: o.QuoteID}[o.Sell]; from != id {
+			if from := map[bool]uint32{true: o.BaseID, false: o.QuoteID}[o.Sell]; from != id ||
+				slices.ContainsFunc(o.Matches, func(m *core.Match) bool { return m.Active && m.SwapUnsent }) {
 				continue
 			}
 			for _, m := range o.Matches {

@@ -547,6 +547,7 @@ func TestMatchRows(t *testing.T) {
 		libwallet.NoteMatchRefused:       "A match was refused: it did not fit the order, or this computer's clock is wrong.",
 		libwallet.NoteRedemptionError:    "Skarb could not redeem the counterparty's swap yet. Keep Skarb running and online: it tries again by itself. After the “Redeem by” time you can lose these coins.",
 		libwallet.NoteSwapSendError:      "Your swap could not be sent. Keep Skarb running and online. If it is not sent in time, the match fails and your VARDEX account can get a strike.",
+		libwallet.MatchSwapUnsent:        "The match failed, and it is not known if your swap was sent. Once its refund time has passed and the LTC wallet has synced, Skarb gives your coins back. The order can stay open for up to 15 days after that time.",
 		libwallet.NoteMatchRecoveryError: "Skarb could not check the counterparty's swap after the restart, so this swap is on hold. Left too long, it can lose coins. Restart Skarb to try again.",
 	} {
 		if got := noteText(topic, "LTC"); got != want {
@@ -565,7 +566,7 @@ func TestMatchRows(t *testing.T) {
 			}
 		}
 		for _, topic := range []libwallet.OrderTopic{libwallet.NoteSwapSpent, libwallet.NoteRefundFailure, libwallet.NoteAuditRefused, libwallet.NoteMatchRefused,
-			libwallet.NoteRedemptionError, libwallet.NoteSwapSendError, libwallet.NoteMatchRecoveryError} {
+			libwallet.NoteRedemptionError, libwallet.NoteSwapSendError, libwallet.MatchSwapUnsent, libwallet.NoteMatchRecoveryError} {
 			if text := noteText(topic, "BTC"); text == "" || seen[text] {
 				t.Errorf("%s: %v reads %q", lang, topic, text)
 			}

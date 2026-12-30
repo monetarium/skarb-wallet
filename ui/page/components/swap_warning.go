@@ -80,8 +80,10 @@ func NothingOpen(be OpenSwaps) bool {
 
 // SwapsActive is whether OpenTrades found a match, whose swap needs the computer
 // awake. A coin core did not load does not count: core cannot run its swaps
-// before a restart.
-func SwapsActive(matches []libwallet.ActiveMatch, _ int) bool { return len(matches) > 0 }
+// before a restart. Nor does a match with nothing urgent left.
+func SwapsActive(matches []libwallet.ActiveMatch, _ int) bool {
+	return slices.ContainsFunc(matches, func(m libwallet.ActiveMatch) bool { return !m.MaySleep })
+}
 
 // OpenSwaps is what the warning asks of libwallet.
 type OpenSwaps interface {

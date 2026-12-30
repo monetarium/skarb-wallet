@@ -106,14 +106,15 @@ func (mgr *AssetsManager) openedWallets(c orderCore) func(uint32) *core.WalletSt
 
 // onlyRedeemLeft is whether each running match has only its redeem left, or, not
 // revoked yet, waits for the counterparty: the user's swap is sent and not on its
-// way back.
+// way back. One on record and not known as sent needs its wallet: to send it, or
+// to give its coins back.
 func onlyRedeemLeft(matches []*core.Match) bool {
 	running := false
 	for _, m := range matches {
 		if !m.Active || m.IsCancel {
 			continue
 		}
-		if m.Swap == nil || m.Refund != nil || m.Revoked && m.Status < order.MakerRedeemed {
+		if m.Swap == nil || m.Refund != nil || (m.Revoked || m.SwapUnsent) && m.Status < order.MakerRedeemed {
 			return false
 		}
 		running = true
@@ -154,11 +155,27 @@ func activeMatchRows(net dex.Network, orders map[string][]*core.Order, now time.
 					RefundSent: m.Refund != nil,
 					OnHold:     held,
 					Repairable: repairable(held, state),
+					MaySleep:   held == "" && maySleep(o, m, &tm, now, state),
 				})
 			}
 		}
 	}
 	return rows
+}
+
+// maySleep is whether the match, not on hold, only waits for core to end it: its
+// swap is past its lock time and not known as sent, and the wallet that pays it is
+// synced, so that core can tell.
+func maySleep(o *core.Order, m *core.Match, tm *TradingMatch, now time.Time, state func(uint32) *core.WalletState) bool {
+	if state == nil || !m.SwapUnsent || !m.Revoked || m.Status >= order.MakerRedeemed || now.Before(tm.RefundFrom) {
+		return false
+	}
+	from := o.QuoteID
+	if o.Sell {
+		from = o.BaseID
+	}
+	st := state(from)
+	return st != nil && st.Open && st.Synced
 }
 
 // onHold is the coin whose wallet keeps core from running these matches of a
@@ -224,7 +241,7 @@ func ownStepDue(m *core.Match) bool {
 		return false
 	}
 	if m.Side == order.Maker {
-		return m.Status == order.NewlyMatched || m.Status == order.TakerSwapCast
+		return m.Status == order.NewlyMatched || m.Status == order.TakerSwapCast || m.SwapUnsent && m.Status == order.MakerSwapCast
 	}
-	return m.Status == order.MakerSwapCast || m.Status == order.MakerRedeemed
+	return m.Status == order.MakerSwapCast || m.SwapUnsent && m.Status == order.TakerSwapCast || m.Status == order.MakerRedeemed
 }
