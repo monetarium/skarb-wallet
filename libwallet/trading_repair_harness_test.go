@@ -94,6 +94,36 @@ func overwrite(t *testing.T, file string, from, n int64) {
 	}
 }
 
+// damageHeaders writes over the last 20 block headers of core's wallet, with times
+// far ahead. Neutrino then drops each peer, as a new header is older than those,
+// and the sync stands still. With random times it goes on in about 3 of 10 runs.
+func damageHeaders(t *testing.T, mgr *AssetsManager, sym string) {
+	t.Helper()
+	files, _ := filepath.Glob(filepath.Join(mgr.dexDir(), "assetdb", sym, "*", "block_headers.bin"))
+	if len(files) != 1 {
+		t.Fatalf("the %s header files: %v, want one", sym, files)
+	}
+	fi, err := os.Stat(files[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	const damaged = 20 * 80
+	if fi.Size() <= damaged {
+		t.Fatalf("the %s header file has %d bytes", sym, fi.Size())
+	}
+	overwrite(t, files[0], fi.Size()-damaged, damaged)
+	f, err := os.OpenFile(files[0], os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	for at := fi.Size() - damaged; at < fi.Size(); at += 80 {
+		if _, err := f.WriteAt([]byte{0xff, 0xff, 0xff, 0xff}, at+68); err != nil { // the header's time
+			t.Fatal(err)
+		}
+	}
+}
+
 func (r *repairRig) state(when string, want WalletRepair) {
 	r.t.Helper()
 	if got := r.h.mgr.TradingWalletRepair(r.coin()); got != want {
@@ -138,27 +168,21 @@ func (r *repairRig) held(when string, want bool) {
 	}
 }
 
-func TestRepairRedeemBTC(t *testing.T) { testRepairRedeem(t, btc.BipID) }
-func TestRepairRedeemLTC(t *testing.T) { testRepairRedeem(t, ltc.BipID) }
-
-// testRepairRedeem: Skarb, the taker, quits with its swap out and the maker
-// redeems it. The wallet's database is damaged. At the next start the match is
-// on hold; a repair with a wrong password, with the files held and with a
-// backup folder that cannot be written each fail and leave the wallet to be
-// repaired; the next one makes it again, and Skarb redeems.
-func testRepairRedeem(t *testing.T, quote uint32) {
-	r := newRepairRig(t, quote)
+// redeemDue makes a match with Skarb, who sells VAR, as the taker, and closes
+// Skarb with its swap out. The maker then redeems it: only Skarb's redeem is left.
+func (r *repairRig) redeemDue() (id dex.Bytes) {
+	r.t.Helper()
 	cpID := r.order(r.cp, "counterparty pass", false)
-	t.Cleanup(func() {
-		if t.Failed() {
-			cancelBooked(t, r.cp, cpID)
+	r.t.Cleanup(func() {
+		if r.t.Failed() {
+			cancelBooked(r.t, r.cp, cpID)
 		}
 	})
-	waitFor(t, "the counterparty's order booked", time.Minute, func() bool {
+	waitFor(r.t, "the counterparty's order booked", time.Minute, func() bool {
 		ord, err := r.cp.Order(cpID)
 		return err == nil && ord.Status == order.OrderStatusBooked
 	})
-	id := r.order(r.h.core, hStartup, true)
+	id = r.order(r.h.core, hStartup, true)
 	cpStatus := func() order.MatchStatus {
 		ord, err := r.cp.Order(cpID)
 		if err != nil || len(ord.Matches) == 0 {
@@ -169,6 +193,20 @@ func testRepairRedeem(t *testing.T, quote uint32) {
 	r.mined("Skarb's swap known to the maker", 3*time.Minute, func() bool { return cpStatus() >= order.TakerSwapCast })
 	shutdown(r.h.mgr)
 	r.mined("the maker's redeem", 3*time.Minute, func() bool { return cpStatus() >= order.MakerRedeemed })
+	return id
+}
+
+func TestRepairRedeemBTC(t *testing.T) { testRepairRedeem(t, btc.BipID) }
+func TestRepairRedeemLTC(t *testing.T) { testRepairRedeem(t, ltc.BipID) }
+
+// testRepairRedeem: Skarb, the taker, quits with its swap out and the maker
+// redeems it. The wallet's database is damaged. At the next start the match is
+// on hold; a repair with a wrong password, with the files held and with a
+// backup folder that cannot be written each fail and leave the wallet to be
+// repaired; the next one makes it again, and Skarb redeems.
+func testRepairRedeem(t *testing.T, quote uint32) {
+	r := newRepairRig(t, quote)
+	id := r.redeemDue()
 
 	folder := r.folder()
 	overwrite(t, filepath.Join(folder, "wallet.db"), 0, 64<<10)
@@ -264,6 +302,45 @@ func testRepairStuck(t *testing.T, quote uint32) {
 	}
 	r.redeemed("after the repair", id)
 	r.synced("redeemed")
+}
+
+func TestRepairFoundStuckBTC(t *testing.T) { testRepairFoundStuck(t, btc.BipID) }
+func TestRepairFoundStuckLTC(t *testing.T) { testRepairFoundStuck(t, ltc.BipID) }
+
+// testRepairFoundStuck: the wallet's last block headers are damaged while Skarb
+// is closed with its redeem due. The wallet opens and does not sync, Skarb finds
+// that by its own looks, here a second apart, the repair makes the wallet again,
+// and Skarb redeems.
+func testRepairFoundStuck(t *testing.T, quote uint32) {
+	stuckTick = time.Second
+	t.Cleanup(func() { stuckTick = time.Minute }) // after the managers' shutdowns, which end the looks
+	r := newRepairRig(t, quote)
+	id := r.redeemDue()
+	damageHeaders(t, r.h.mgr, r.sym)
+	mineAll(t)
+
+	start := time.Now()
+	r.h = r.h.restart(t)
+	waitFor(t, "the wallet found stuck", 3*time.Minute, func() bool {
+		return r.h.mgr.TradingWalletRepair(r.coin()) == RepairStuck
+	})
+	took := time.Since(start)
+	t.Logf("found stuck %v after the start; the redeem before the repair: %v", took, r.match(id).Redeem)
+	if took < stuckLooks*stuckTick {
+		t.Errorf("found stuck after %v, before %d looks", took, stuckLooks)
+	}
+	if n := len(activeMatches(r.h.mgr)); n != 1 {
+		t.Fatalf("%d active matches with the wallet stuck, want 1", n)
+	}
+	r.repair("found stuck")
+	r.mined("the redeem confirmed", 3*time.Minute, func() bool { return activeMatches(r.h.mgr) == nil })
+	if r.match(id).Redeem == nil {
+		t.Error("the match ended without Skarb's redeem")
+	}
+	r.synced("redeemed")
+	waitFor(t, "the repair over", time.Minute, func() bool {
+		return r.h.mgr.TradingWalletRepair(r.coin()) == RepairNone
+	})
 }
 
 // repairStuck repairs the open wallet, told to Skarb as stuck: anew each time, as
@@ -722,19 +799,7 @@ func TestRepairCutShortTurnOn(t *testing.T) {
 	}
 	shutdown(mgr) // waits for the one under way
 
-	files, _ := filepath.Glob(filepath.Join(mgr.dexDir(), "assetdb", "btc", "*", "block_headers.bin"))
-	if len(files) != 1 {
-		t.Fatalf("BTC's header files: %v, want one", files)
-	}
-	fi, err := os.Stat(files[0])
-	if err != nil {
-		t.Fatal(err)
-	}
-	const damaged = 20 * 80 // neutrino then drops each peer (its headers do not connect)
-	if fi.Size() <= damaged {
-		t.Fatalf("BTC's header file has %d bytes", fi.Size())
-	}
-	overwrite(t, files[0], fi.Size()-damaged, damaged)
+	damageHeaders(t, mgr, "btc")
 	mineAll(t)
 
 	dir := filepath.Dir(mgr.params.RootDir) // RootDir is under the network's folder
