@@ -257,7 +257,7 @@ func (win *Window) HandleEvents() {
 	var shuttingDown atomic.Bool
 
 	doShutdown := func() {
-		// The warning's confirmation and macOS's quit run this on their own goroutine.
+		// The warning's confirmation runs this on its own goroutine.
 		if !shuttingDown.CompareAndSwap(false, true) {
 			return
 		}
@@ -306,10 +306,10 @@ func (win *Window) HandleEvents() {
 		return destroyed
 	}
 
-	terminateAsked := make(chan struct{}, 1)
+	terminateAsked, shutdownAsked := make(chan struct{}, 1), make(chan struct{}, 1)
 	onAppTerminate(terminateAnswer(&shuttingDown, func() bool {
 		return components.NothingOpen(win.load.AssetsManager)
-	}, doShutdown, terminateAsked))
+	}, shutdownAsked, terminateAsked))
 
 	// Create window chan event and listen events from window event. An ack
 	// is false once the window is gone and stays closed.
@@ -333,6 +333,8 @@ func (win *Window) HandleEvents() {
 			quit(false, nil)
 		case <-terminateAsked:
 			quit(false, nil)
+		case <-shutdownAsked:
+			doShutdown()
 		case <-win.IsShutdown:
 			// backend processes shutdown is complete, exit UI process too.
 			_ = win.load.Device.SetScreenAwake(false)
@@ -355,22 +357,25 @@ func (win *Window) HandleEvents() {
 
 // terminateAnswer is what macOS gets when it asks to terminate the app (Cmd+Q, a
 // logout), which has no window event. With anything the quit warning names it is
-// false, and warn has the warning shown. Else it is true, and Skarb shuts down as
-// at a closed window and then ends itself.
-func terminateAnswer(shuttingDown *atomic.Bool, nothingOpen func() bool, shutdown func(), warn chan<- struct{}) func() bool {
+// false, and warn has the warning shown. Else it is true, and shutdown has Skarb
+// shut down as at a closed window and then end itself, with no second look at what
+// is open: macOS already waits. The window's loop does both, as it draws the pages
+// that a shutdown leaves.
+func terminateAnswer(shuttingDown *atomic.Bool, nothingOpen func() bool, shutdown, warn chan<- struct{}) func() bool {
 	return func() bool {
 		if shuttingDown.Load() { // a stopped core has nothing open
 			return true
 		}
-		if nothingOpen() {
-			go shutdown() // not on the main thread, which draws
-			return true
+		end := nothingOpen()
+		ask := warn
+		if end {
+			ask = shutdown
 		}
 		select {
-		case warn <- struct{}{}:
-		default:
+		case ask <- struct{}{}:
+		default: // one is waiting already
 		}
-		return false
+		return end
 	}
 }
 
