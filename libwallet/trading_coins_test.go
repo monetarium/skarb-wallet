@@ -388,6 +388,63 @@ type sentCoin struct{ asset.Coin }
 
 func (sentCoin) TxID() string { return "txid" }
 
+// TestSendGuardCoins: a send of one coin, its end, its ID to check and the check
+// change nothing of the other coin's.
+func TestSendGuardCoins(t *testing.T) {
+	for _, ids := range [][2]uint32{{btc.BipID, ltc.BipID}, {ltc.BipID, btc.BipID}} {
+		one, other := ids[0], ids[1]
+		var g sendGuard
+		stub := new(sendStub) // core stores no note
+		end := func(err error) func() (asset.Coin, error) {
+			return func() (asset.Coin, error) { return sentCoin{}, err }
+		}
+		send := func(id uint32) error { _, err := g.send(stub, id, 1, "addr", false, 5, "pass"); return err }
+		check := func(when string, id uint32, want string) {
+			t.Helper()
+			if got, err := g.unclear(stub, id); got != want || err != nil {
+				t.Errorf("%s: coin %d has %q to check, %v; want %q", when, id, got, err, want)
+			}
+		}
+		stub.send = end(&asset.TxMaybeSentError{TxID: "tx1", Err: errors.New("refused")})
+		if err := send(one); err == nil {
+			t.Fatal("no unclear send")
+		}
+		check("its own send", one, "tx1")
+		check("the other's send", other, "")
+		check("the other read", one, "tx1")
+		stub.send = end(nil)
+		if err := send(other); err != nil {
+			t.Errorf("coin %d, with %d's send to check: %v", other, one, err)
+		}
+		stub.send = end(&asset.TxMaybeSentError{TxID: "tx2", Err: errors.New("refused")})
+		if err := send(other); err == nil {
+			t.Fatal("no unclear send")
+		}
+		if err := g.checked(stub, other, "tx2"); err != nil {
+			t.Fatal(err)
+		}
+		check("checked", other, "")
+		check("the other checked", one, "tx1")
+
+		g, stub = sendGuard{}, new(sendStub)
+		in, out, first := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+		stub.send = func() (asset.Coin, error) { close(in); <-out; return sentCoin{}, nil }
+		go func() { first <- send(one) }()
+		<-in
+		stub.send = end(nil)
+		if err := send(other); err != nil {
+			t.Errorf("coin %d during %d's send: %v", other, one, err)
+		}
+		if err := send(one); !errors.Is(err, ErrTradingSendOut) {
+			t.Errorf("coin %d a second time, once %d's send has ended: %v", one, other, err)
+		}
+		close(out)
+		if err := <-first; err != nil {
+			t.Errorf("the first send: %v", err)
+		}
+	}
+}
+
 // TestSendGuardOrder: what reaches core, and which of several sends is checked.
 func TestSendGuardOrder(t *testing.T) {
 	var g sendGuard

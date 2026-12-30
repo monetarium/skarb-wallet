@@ -13,7 +13,9 @@ import (
 
 	"image"
 
+	"gioui.org/f32"
 	"gioui.org/io/input"
+	"gioui.org/io/pointer"
 	"gioui.org/layout"
 	"gioui.org/op"
 
@@ -350,8 +352,8 @@ func TestCoinPageUnclear(t *testing.T) {
 	if got := pg.address.Editor.Text() + pg.amount.Editor.Text() + pg.startup.Editor.Text(); got != "" {
 		t.Errorf("form %q, want it cleared", got)
 	}
-	if msg, _ := pg.Toast.Message(); msg != "Check before you send again" { // the user may have left the page
-		t.Errorf("message %q", msg)
+	if msg, success := pg.Toast.Message(); msg != "Check before you send again" || success { // the user may have left the page
+		t.Errorf("message %q, a success %v", msg, success)
 	}
 	drawSend(pg) // the form is gone, and its button
 	pg.send.Click()
@@ -412,11 +414,27 @@ func TestCoinPageUnclearShown(t *testing.T) {
 		t.Errorf("the block: %q", got)
 	}
 
-	router := new(input.Router)
-	pg.copyTx.Click()
-	pg.HandleUserInteractions(layout.Context{Ops: new(op.Ops), Source: router.Source()})
-	if _, got, ok := router.WriteClipboard(); !ok || string(got) != "tx1" {
-		t.Errorf("Copy: clipboard %q, %v; want the transaction's ID", got, ok)
+	router, copied := new(input.Router), ""
+	draw := func() {
+		var o op.Ops
+		gtx := layout.Context{Ops: &o, Source: router.Source(), Constraints: layout.Exact(image.Pt(900, 1000))}
+		pg.HandleUserInteractions(gtx)
+		pg.layoutBody(gtx, pg.state, values.StrSend)
+		router.Frame(&o)
+	}
+	draw()
+	for y := float32(4); y < 1000 && copied == "" && len(f.checked) == 0; y += 8 { // down to Copy, over the button
+		at := pointer.Event{Source: pointer.Mouse, Buttons: pointer.ButtonPrimary, Position: f32.Pt(8, y)}
+		press, release := at, at
+		press.Kind, release.Kind = pointer.Press, pointer.Release
+		router.Queue(press, release)
+		draw()
+		if _, got, ok := router.WriteClipboard(); ok {
+			copied = string(got)
+		}
+	}
+	if copied != "tx1" {
+		t.Fatalf("Copy, clicked where it is drawn: clipboard %q, want the transaction's ID", copied)
 	}
 
 	pg.checked.Click()
@@ -467,12 +485,23 @@ func TestCoinPageSendRefused(t *testing.T) {
 		if got := pg.address.Editor.Text() + pg.amount.Editor.Text(); got != "addr0.01" {
 			t.Errorf("%v: the form has %q", err, got)
 		}
+		if msg, _ := pg.Toast.Message(); msg != "" {
+			t.Errorf("%v: message %q", err, msg)
+		}
 	}
 	f := &fakeCoins{running: true, wallet: &libwallet.CoinWallet{Available: 1e8}, noteErr: errors.New("no notes")}
 	pg := testPage(t, f, values.StrSend)
 	pg.refresh()
 	if got := drawnCoin(pg, values.StrSend); !slices.Contains(got, "no notes") {
 		t.Errorf("the sends to check not read: %q", got)
+	}
+	pg = testPage(t, f, values.StrInfo)
+	if pg.refresh(); pg.state.err != nil {
+		t.Errorf("Info, which needs no notes: %v", pg.state.err)
+	}
+	f.walletErr = errors.New("no balance")
+	if pg.refresh(); !errors.Is(pg.state.err, f.walletErr) {
+		t.Errorf("Info, the wallet not read either: %v", pg.state.err)
 	}
 }
 

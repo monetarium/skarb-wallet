@@ -1187,6 +1187,9 @@ func TestUnsentSwapsSibling(t *testing.T) {
 	r.setRepaired(ltc.BipID, nil)
 	spend("during the scan", btc.BipID, ErrTradingSwapUnsent)
 	spend("the other coin", ltc.BipID, nil)
+	ord.Matches = []*core.Match{{Active: true, Status: order.MakerSwapCast, Swap: made.Swap, MatchID: []byte{4}}, made}
+	spend("not sent, after one that is", btc.BipID, ErrTradingSwapUnsent)
+	ord.Matches = []*core.Match{made, next}
 	made.Revoked = true
 	spend("revoked", btc.BipID, nil)
 	made.Revoked = false
