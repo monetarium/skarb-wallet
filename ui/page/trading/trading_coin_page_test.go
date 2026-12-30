@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -42,7 +43,9 @@ type fakeCoins struct {
 	sendErr   error
 	sendGate  chan struct{} // a send waits on it, when set
 	unclear   string        // the send to check
+	unclearIn string        // its coin; "" for any
 	noteErr   error         // its read's
+	checkErr  error
 	balance   chan struct{} // a wallet read waits on it, when set
 	checked   []string
 	nextErr   error
@@ -146,9 +149,12 @@ func (f *fakeCoins) TradingCoinSend(symbol, addr string, atoms uint64, subtract 
 	return f.sendTxid, f.sendErr
 }
 
-func (f *fakeCoins) TradingUnclearSend(string) (string, error) {
+func (f *fakeCoins) TradingUnclearSend(symbol string) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.unclearIn != "" && f.unclearIn != symbol {
+		return "", nil
+	}
 	if f.noteErr != nil {
 		return "", f.noteErr
 	}
@@ -158,6 +164,9 @@ func (f *fakeCoins) TradingUnclearSend(string) (string, error) {
 func (f *fakeCoins) TradingSendChecked(symbol, txID string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.checkErr != nil {
+		return f.checkErr
+	}
 	f.checked, f.unclear = append(f.checked, symbol+" "+txID), ""
 	return nil
 }
@@ -341,6 +350,9 @@ func TestCoinPageUnclear(t *testing.T) {
 	if got := pg.address.Editor.Text() + pg.amount.Editor.Text() + pg.startup.Editor.Text(); got != "" {
 		t.Errorf("form %q, want it cleared", got)
 	}
+	if msg, _ := pg.Toast.Message(); msg != "Check before you send again" { // the user may have left the page
+		t.Errorf("message %q", msg)
+	}
 	drawSend(pg) // the form is gone, and its button
 	pg.send.Click()
 	frame(pg)
@@ -377,6 +389,83 @@ func TestCoinPageUnclear(t *testing.T) {
 	later.refresh()
 	if got := later.unclearSend(); got != "" {
 		t.Errorf("once checked: %q to check", got)
+	}
+}
+
+// TestCoinPageUnclearShown: what the block says of LTC, its Copy and its button.
+func TestCoinPageUnclearShown(t *testing.T) {
+	f := &fakeCoins{running: true, wallet: &libwallet.CoinWallet{Available: 1e8}, unclear: "tx1", unclearIn: "LTC", checkErr: errors.New("no database")}
+	other := testPage(t, f, values.StrSend)
+	other.refresh()
+	if got := other.unclearSend(); got != "" {
+		t.Errorf("BTC, with LTC's send unclear: %q to check", got)
+	}
+	pg := testCoin(t, f, "LTC", values.StrSend)
+	pg.refresh()
+	shown := func() string { return strings.Join(drawnCoin(pg, values.StrSend), "\n") }
+	for _, want := range []string{"Check before you send again", "Your LTC may already be on the way", "Transaction ID", "tx1", "Copy", "I have checked it"} {
+		if got := shown(); !strings.Contains(got, want) {
+			t.Errorf("no %q in %q", want, got)
+		}
+	}
+	if got := shown(); strings.Contains(got, "%!") || strings.Contains(got, "Destination Address") {
+		t.Errorf("the block: %q", got)
+	}
+
+	router := new(input.Router)
+	pg.copyTx.Click()
+	pg.HandleUserInteractions(layout.Context{Ops: new(op.Ops), Source: router.Source()})
+	if _, got, ok := router.WriteClipboard(); !ok || string(got) != "tx1" {
+		t.Errorf("Copy: clipboard %q, %v; want the transaction's ID", got, ok)
+	}
+
+	pg.checked.Click()
+	frame(pg)
+	waitFor(t, "a check that failed: no message", func() bool { msg, _ := pg.Toast.Message(); return msg == "no database" })
+	f.mu.Lock()
+	f.checkErr, f.noteErr = nil, errors.New("no notes")
+	f.mu.Unlock()
+	pg.refresh()
+	if pg.state.err == nil || pg.unclearSend() != "tx1" {
+		t.Errorf("notes not read: error %v, %q to check", pg.state.err, pg.unclearSend())
+	}
+	f.mu.Lock()
+	f.noteErr = nil
+	f.mu.Unlock()
+
+	pg.OnNavigatedTo()
+	defer pg.OnNavigatedFrom()
+	settledReads(t, f)
+	begun := time.Now()
+	pg.checked.Click()
+	frame(pg)
+	waitFor(t, "checked: the block stays", func() bool { return pg.unclearSend() == "" })
+	if took := time.Since(begun); took > refreshTick/2 {
+		t.Errorf("checked: the block goes after %v", took)
+	}
+	if got := shown(); !strings.Contains(got, "Destination Address") || !slices.Equal(f.checked, []string{"LTC tx1"}) {
+		t.Errorf("checked %v: %q", f.checked, got)
+	}
+}
+
+// TestCoinPageUnclearClick: Send clicked just as a read finds a send to check.
+func TestCoinPageUnclearClick(t *testing.T) {
+	f := &fakeCoins{running: true, wallet: &libwallet.CoinWallet{Available: 1e8}, sendTxid: "txid"}
+	pg := testPage(t, f, values.StrSend)
+	pg.refresh()
+	pg.address.Editor.SetText("addr")
+	pg.amount.Editor.SetText("0.01")
+	pg.startup.Editor.SetText("pass")
+	drawFee(t, pg)
+	f.mu.Lock()
+	f.unclear = "tx1"
+	f.mu.Unlock()
+	pg.refresh()
+	pg.send.Click()
+	pg.HandleUserInteractions(layout.Context{Ops: new(op.Ops)})
+	settle(t, pg)
+	if n := len(f.sent()); n != 0 {
+		t.Errorf("%d sends", n)
 	}
 }
 
