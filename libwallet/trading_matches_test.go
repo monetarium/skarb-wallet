@@ -56,8 +56,10 @@ func TestOwnStepDue(t *testing.T) {
 		}
 	}
 	for side, st := range map[order.MatchSide]order.MatchStatus{order.Maker: order.MakerSwapCast, order.Taker: order.TakerSwapCast} {
-		if !ownStepDue(&core.Match{Side: side, Status: st, SwapUnsent: true}) {
-			t.Errorf("%s, swap on record and not sent: not due", side)
+		for at := order.NewlyMatched; at <= order.MatchConfirmed; at++ {
+			if got, want := ownStepDue(&core.Match{Side: side, Status: at, SwapUnsent: true}), due[side][at] || at == st; got != want {
+				t.Errorf("%s at %s, swap on record and not sent: due %v, want %v", side, at, got, want)
+			}
 		}
 		if ownStepDue(&core.Match{Side: side, Status: st, SwapUnsent: true, Revoked: true}) {
 			t.Errorf("%s, the same, revoked: due", side)
@@ -152,6 +154,7 @@ func TestMaySleep(t *testing.T) {
 		{"not revoked", func(m *core.Match, _ *core.WalletState, _ *time.Time) { m.Revoked = false }, false},
 		{"before its lock time", func(_ *core.Match, _ *core.WalletState, now *time.Time) { *now = at.Add(19 * time.Hour) }, false},
 		{"redeemed", func(m *core.Match, _ *core.WalletState, _ *time.Time) { m.Status = order.MakerRedeemed }, false},
+		{"redeemed by both", func(m *core.Match, _ *core.WalletState, _ *time.Time) { m.Status = order.MatchComplete }, false},
 		{"taker, past their lock times", func(m *core.Match, _ *core.WalletState, _ *time.Time) {
 			m.Side, m.Status = order.Taker, order.TakerSwapCast
 		}, true},
@@ -194,6 +197,20 @@ func TestMaySleep(t *testing.T) {
 		if len(rows) != 1 || rows[0].MaySleep != (syncs == btc.BipID) {
 			t.Errorf("a sell, coin %d not synced: %+v", syncs, rows)
 		}
+	}
+	locked := func(which uint32) func(uint32) *core.WalletState {
+		return func(id uint32) *core.WalletState {
+			st := *open
+			st.Open = id != which
+			return &st
+		}
+	}
+	if rows := activeMatchRows(dex.Mainnet, map[string][]*core.Order{"host": {o}}, past, locked(mon.BipID)); len(rows) != 1 || rows[0].MaySleep {
+		t.Errorf("a sell, VAR locked: %+v", rows)
+	}
+	o.ReadyToTick = false
+	if rows := activeMatchRows(dex.Mainnet, map[string][]*core.Order{"host": {o}}, past, locked(btc.BipID)); len(rows) != 1 || rows[0].MaySleep || rows[0].OnHold == "" {
+		t.Errorf("a sell on hold for BTC: %+v", rows)
 	}
 }
 

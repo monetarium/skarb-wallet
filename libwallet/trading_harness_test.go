@@ -1304,6 +1304,13 @@ func portOpen(addr string) bool {
 func (h *tradingHarness) restart(t *testing.T) *tradingHarness {
 	t.Helper()
 	shutdown(h.mgr)
+	return h.startAgain(t, "127.0.0.1:19660;127.0.0.1:19670", nil)
+}
+
+// startAgain is restart after the end of h's Skarb, with its VAR wallet on peers.
+// beforeSync, if set, runs with trading started and that wallet not syncing yet.
+func (h *tradingHarness) startAgain(t *testing.T, peers string, beforeSync func(*tradingHarness)) *tradingHarness {
+	t.Helper()
 	dir := filepath.Dir(h.mgr.params.RootDir) // RootDir is under the network's folder
 	mgr, err := NewAssetsManager(dir, filepath.Join(dir, "logs"), utils.Simulation)
 	if err != nil {
@@ -1317,17 +1324,20 @@ func (h *tradingHarness) restart(t *testing.T) *tradingHarness {
 		t.Fatal(err)
 	}
 	w := mgr.WalletWithID(h.w.GetWalletID()).(*dcr.Asset)
-	w.SaveUserConfigValue(sharedW.SpvPersistentPeerAddressesConfigKey, "127.0.0.1:19660;127.0.0.1:19670")
+	again := &tradingHarness{mgr: mgr, w: w, acct: h.acct, core: mgr.dex.core}
+	if beforeSync != nil {
+		beforeSync(again)
+	}
+	w.SaveUserConfigValue(sharedW.SpvPersistentPeerAddressesConfigKey, peers)
 	if err := w.SpvSync(); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, "the restarted wallet synced", 2*time.Minute, func() bool { return w.IsSynced() })
-	c := mgr.dex.core
 	waitFor(t, "core's VAR wallet synced, with peers", time.Minute, func() bool {
-		st := c.WalletState(mon.BipID)
+		st := again.core.WalletState(mon.BipID)
 		return st != nil && st.Synced && st.PeerCount > 0
 	})
-	return &tradingHarness{mgr: mgr, w: w, acct: h.acct, core: c}
+	return again
 }
 
 // TestSendBeforeServer: with VAR the bond asset and renewal on, and the

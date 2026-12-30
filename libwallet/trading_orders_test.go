@@ -592,6 +592,21 @@ func TestOrderNotes(t *testing.T) {
 	}
 
 	now := time.Now()
+	for _, c := range []struct {
+		name  string
+		notes []OrderTopic
+		of    []TradingMatch
+		want  []OrderTopic
+	}{
+		{"the second not sent", nil, []TradingMatch{mk(true, true, false, "s", "", "", "", ""), unsent(aheadMaker)}, []OrderTopic{NoteSwapSendError}},
+		{"one can still be sent, one failed", nil, []TradingMatch{unsent(aheadMaker), unsent(waits)}, []OrderTopic{NoteSwapSendError, MatchSwapUnsent}},
+		{"one on record, one not made", []OrderTopic{NoteSwapSendError}, []TradingMatch{unsent(aheadMaker), mk(true, true, false, "", "", "", "", "")}, []OrderTopic{NoteSwapSendError}},
+	} {
+		o := TradingOrder{ID: id, Matches: c.of}
+		if got := o.Lines(orderNotes(noted(c.notes...), id), now); !slices.Equal(got, c.want) {
+			t.Errorf("%s: %v, want %v", c.name, got, c.want)
+		}
+	}
 	notRun := TradingOrder{Past: true, Matches: []TradingMatch{unsent(aheadMaker)}}
 	if got := notRun.Lines(nil, now); len(got) != 0 {
 		t.Errorf("not sent, in an order core does not run: %v", got)
@@ -939,6 +954,7 @@ func TestOrderCalls(t *testing.T) {
 		}
 	}
 	save(coreNote(t, core.TopicRefundFailure, now.Add(-time.Hour), "1", "BTC", id))
+	save(coreNote(t, core.TopicSendUnclear, now.Add(-time.Hour), "ltc", "tx2"))
 	for i := range penaltyNotes + 1 {
 		save(coreNote(t, core.TopicRefundFailure, now.Add(time.Duration(i)*time.Second), "1", "BTC", "another"))
 	}
@@ -953,6 +969,15 @@ func TestOrderCalls(t *testing.T) {
 	}
 	if tx, err := mgr.TradingUnclearSend("BTC"); tx != "tx1" || err != nil {
 		t.Errorf("a send to check, once core started again: %q, %v", tx, err)
+	}
+	if tx, err := mgr.TradingUnclearSend("LTC"); tx != "tx2" || err != nil {
+		t.Errorf("a send to check from core's database, behind %d later notes: %q, %v", penaltyNotes+1, tx, err)
+	}
+	if err := mgr.TradingSendChecked("LTC", "tx2"); err != nil {
+		t.Error(err)
+	}
+	if tx, err := mgr.TradingUnclearSend("LTC"); tx != "" || err != nil {
+		t.Errorf("once checked: %q, %v", tx, err)
 	}
 	if at := coreStarted.Load(); at < begun || at > time.Now().UnixMilli() {
 		t.Errorf("the client's start is kept as %d, not between %d and now", at, begun)
