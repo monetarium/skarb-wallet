@@ -203,12 +203,18 @@ func (pg *CoinPage) OnNavigatedFrom() {
 // refresh reads the wallet and the transactions the tab shows.
 func (pg *CoinPage) refresh() {
 	pg.mu.Lock()
-	tab, before := pg.tab, pg.pages[len(pg.pages)-1]
+	tab, before, unclear := pg.tab, pg.pages[len(pg.pages)-1], pg.state.unclear
 	pg.mu.Unlock()
 	mgr := pg.be
 	st := coinState{running: mgr.TradingRunning(), before: before}
 	if st.running {
 		st.repair = mgr.TradingWalletRepair(pg.symbol)
+	}
+	var unclearErr error
+	if st.running { // on every tab, whatever the wallet: Send must not open on an empty form
+		if st.unclear, unclearErr = mgr.TradingUnclearSend(pg.symbol); unclearErr != nil {
+			st.unclear = unclear
+		}
 	}
 	if st.running && !walletClosed(st.repair) {
 		st.wallet, st.err = mgr.TradingCoinWallet(pg.symbol)
@@ -217,7 +223,7 @@ func (pg *CoinPage) refresh() {
 		case tab == values.StrInfo:
 			st.txs, st.err = mgr.TradingCoinTxs(pg.symbol, recentTxs, "")
 		case tab == values.StrSend:
-			st.unclear, st.err = mgr.TradingUnclearSend(pg.symbol)
+			st.err = unclearErr
 		case tab == values.StrTransactions:
 			// One more than shown says whether a next page exists.
 			st.txs, st.err = mgr.TradingCoinTxs(pg.symbol, txsPerPage+1, before)

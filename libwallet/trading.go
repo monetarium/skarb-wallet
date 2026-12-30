@@ -1105,7 +1105,6 @@ func (mgr *AssetsManager) startDEX() (*core.Core, error) {
 		return nil, err
 	}
 	coreStarted.Store(time.Now().UnixMilli())
-	mgr.dex.sends.forget()
 	c, err := core.New(&core.Config{
 		DBPath:        filepath.Join(mgr.dexDir(), "dexc.db"),
 		Net:           dexNets[mgr.NetType()],

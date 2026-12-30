@@ -416,7 +416,7 @@ func (o *TradingOrder) Lines(notes OrderNotes, now time.Time) (lines []OrderTopi
 	}{{NoteSwapSendError, false}, {MatchSwapUnsent, true}} {
 		if !o.Past && slices.ContainsFunc(o.Matches, func(m TradingMatch) bool {
 			failed := m.Revoked || !now.Before(m.RefundFrom)
-			return m.Active && m.SwapUnsent && failed == l.failed && !m.makerRedeemed()
+			return m.Active && m.SwapUnsent && m.Refund == "" && failed == l.failed && !m.makerRedeemed()
 		}) {
 			lines = append(lines, l.topic)
 		}

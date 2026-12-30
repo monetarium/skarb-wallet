@@ -272,7 +272,8 @@ func (g *sendGuard) set(id uint32, txID string) {
 	g.maybe[id] = txID
 }
 
-// forget drops what is known of the core before.
+// forget is for core's data deleted: until then an ID stays, as core may have failed
+// to store its note.
 func (g *sendGuard) forget() {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -306,7 +307,8 @@ type unclearSend struct {
 }
 
 // unclearWords are those of core's note, which has no field for the coin and
-// the transaction.
+// the transaction. A note keeps the words it was stored with: when core changes
+// them, add a pattern and keep this one.
 var unclearWords = regexp.MustCompile(`^Your (\S+) may have been sent, .*transaction (\S+) before`)
 
 // unclearSends are the coin's not checked yet, newest first, as core lists notes.
@@ -315,7 +317,12 @@ func unclearSends(notes []*db.Notification, id uint32) (sends []unclearSend) {
 		if n.TopicID != core.TopicSendUnclear || n.Ack {
 			continue
 		}
-		if m := unclearWords.FindStringSubmatch(n.DetailText); m != nil && strings.EqualFold(m[1], coinSymbol(id)) {
+		m := unclearWords.FindStringSubmatch(n.DetailText)
+		if m == nil {
+			log.Errorf("A send that may have gone out, not read: %s", n.DetailText)
+			continue
+		}
+		if strings.EqualFold(m[1], coinSymbol(id)) {
 			sends = append(sends, unclearSend{m[2], n.Id})
 		}
 	}

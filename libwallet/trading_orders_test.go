@@ -575,6 +575,7 @@ func TestOrderNotes(t *testing.T) {
 		{"taker's, with a note", []OrderTopic{NoteSwapSendError}, unsent(aheadTaker), []OrderTopic{NoteSwapSendError}},
 		{"past its time, core has not looked", []OrderTopic{NoteSwapSendError}, unsent(mk(false, true, false, "s", "c", "", "", "")), []OrderTopic{MatchSwapUnsent}},
 		{"the same, revoked before its lock time", []OrderTopic{NoteSwapSendError}, unsent(early), []OrderTopic{MatchSwapUnsent}},
+		{"past it, the refund sent", nil, unsent(mk(false, true, true, "s", "c", "", "", refund)), nil},
 		{"past it, no refund to fail", []OrderTopic{NoteRefundFailure, NoteSwapSpent}, unsent(waits), []OrderTopic{MatchSwapUnsent}},
 		{"not sent, but redeemed", nil, unsent(mk(false, true, true, "s", "c", "", "cr", "")), nil},
 		{"given up", nil, unsent(mk(true, false, true, "s", "", "", "", "")), nil},
@@ -945,9 +946,13 @@ func TestOrderCalls(t *testing.T) {
 	stop()
 	store.Run(ctx) // closes it
 
+	mgr.dex.sends.set(btc.BipID, "tx1") // core could not store its note
 	begun := time.Now().UnixMilli()
 	if _, err := mgr.startDEX(); err != nil {
 		t.Fatal(err)
+	}
+	if tx, err := mgr.TradingUnclearSend("BTC"); tx != "tx1" || err != nil {
+		t.Errorf("a send to check, once core started again: %q, %v", tx, err)
 	}
 	if at := coreStarted.Load(); at < begun || at > time.Now().UnixMilli() {
 		t.Errorf("the client's start is kept as %d, not between %d and now", at, begun)

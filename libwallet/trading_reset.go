@@ -291,6 +291,7 @@ func (mgr *AssetsManager) deleteTradingData() error {
 	if err := os.Rename(mgr.dexDir(), gone); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("deleting the trading data: %w", err)
 	}
+	mgr.dex.sends.forget()
 	return os.RemoveAll(gone)
 }
 

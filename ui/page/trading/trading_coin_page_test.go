@@ -42,6 +42,7 @@ type fakeCoins struct {
 	sendErr   error
 	sendGate  chan struct{} // a send waits on it, when set
 	unclear   string        // the send to check
+	noteErr   error         // its read's
 	checked   []string
 	nextErr   error
 	feeAsks   []string // "atoms subtract", per estimate
@@ -142,6 +143,9 @@ func (f *fakeCoins) TradingCoinSend(symbol, addr string, atoms uint64, subtract 
 func (f *fakeCoins) TradingUnclearSend(string) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.noteErr != nil {
+		return "", f.noteErr
+	}
 	return f.unclear, nil
 }
 
@@ -341,11 +345,23 @@ func TestCoinPageUnclear(t *testing.T) {
 	f.mu.Lock()
 	f.unclear = "tx1"
 	f.mu.Unlock()
-	later := testPage(t, f, values.StrSend)
+	later := testPage(t, f, values.StrInfo)
 	later.refresh()
-	if got := later.unclearSend(); got != "tx1" {
+	if got := later.unclearSend(); got != "tx1" { // known before Send opens
 		t.Errorf("a page opened later: %q to check", got)
 	}
+	later.tab = values.StrSend
+	f.walletErr = errors.New("no balance")
+	later.refresh()
+	if got := later.unclearSend(); got != "tx1" {
+		t.Errorf("the wallet not read: %q to check", got)
+	}
+	f.noteErr = errors.New("no notes")
+	later.refresh()
+	if got := later.unclearSend(); got != "tx1" {
+		t.Errorf("nothing read: %q to check", got)
+	}
+	f.walletErr, f.noteErr = nil, nil
 	later.checked.Click()
 	frame(later)
 	waitFor(t, "checked: libwallet not told", func() bool { f.mu.Lock(); defer f.mu.Unlock(); return len(f.checked) == 1 })

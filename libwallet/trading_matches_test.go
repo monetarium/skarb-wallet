@@ -141,7 +141,7 @@ func TestActiveMatchRows(t *testing.T) {
 func TestMaySleep(t *testing.T) {
 	at := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
 	past := at.Add(21 * time.Hour) // past the maker's lock time
-	open := &core.WalletState{Running: true, Open: true, Synced: true}
+	open := &core.WalletState{Running: true, Open: true, Synced: true, PeerCount: 1}
 	for _, c := range []struct {
 		name   string
 		change func(m *core.Match, st *core.WalletState, now *time.Time)
@@ -152,6 +152,8 @@ func TestMaySleep(t *testing.T) {
 		{"not revoked", func(m *core.Match, _ *core.WalletState, _ *time.Time) { m.Revoked = false }, false},
 		{"before its lock time", func(_ *core.Match, _ *core.WalletState, now *time.Time) { *now = at.Add(19 * time.Hour) }, false},
 		{"redeemed", func(m *core.Match, _ *core.WalletState, _ *time.Time) { m.Status = order.MakerRedeemed }, false},
+		{"refund sent", func(m *core.Match, _ *core.WalletState, _ *time.Time) { m.Refund = &core.Coin{StringID: "f"} }, false},
+		{"wallet with no peer", func(_ *core.Match, st *core.WalletState, _ *time.Time) { st.PeerCount = 0 }, false},
 		{"wallet not synced", func(_ *core.Match, st *core.WalletState, _ *time.Time) { st.Synced = false }, false},
 		{"wallet locked", func(_ *core.Match, st *core.WalletState, _ *time.Time) { st.Open = false }, false},
 	} {
