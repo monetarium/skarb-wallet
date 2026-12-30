@@ -485,7 +485,25 @@ func (r *repairState) spendable(c repairCore, id uint32) error {
 	if left {
 		return ErrTradingSwapUnsent
 	}
-	return err
+	if err != nil || !r.scans(id) {
+		return err
+	}
+	// Core sends a swap on record by itself, but sets its coins and its change aside
+	// only at the tick (90 s apart on mainnet) after the scan has found them.
+	orders, _, err := c.ActiveOrders()
+	if err != nil {
+		return fmt.Errorf("reading the DEX's orders: %w", err)
+	}
+	for _, ords := range orders {
+		for _, o := range ords {
+			if from := map[bool]uint32{true: o.BaseID, false: o.QuoteID}[o.Sell]; from == id && slices.ContainsFunc(o.Matches, func(m *core.Match) bool {
+				return m.Active && m.SwapUnsent && !m.Revoked
+			}) {
+				return ErrTradingSwapUnsent
+			}
+		}
+	}
+	return nil
 }
 
 // settling is the market's locked, broken or repaired wallet that an order has to wait

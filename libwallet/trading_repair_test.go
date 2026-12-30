@@ -1161,4 +1161,28 @@ func TestUnsentSwapsSibling(t *testing.T) {
 	if got := unsentSwaps(orders, btc.BipID); len(got) != 0 {
 		t.Errorf("the swap before is not sent: %v", got)
 	}
+	// Core sets such a swap's coins aside at a tick, once the scan has found them.
+	var r repairState
+	stub := &repairCoreStub{st: walletAt(5, 3, false), orders: orders["host"]}
+	spend := func(when string, id uint32, want error) {
+		t.Helper()
+		if err := r.spendable(stub, id); !errors.Is(err, want) {
+			t.Errorf("%s: a send %v, want %v", when, err, want)
+		}
+	}
+	spend("no repair", btc.BipID, nil)
+	r.setRepaired(btc.BipID, nil)
+	r.setRepaired(ltc.BipID, nil)
+	spend("during the scan", btc.BipID, ErrTradingSwapUnsent)
+	spend("the other coin", ltc.BipID, nil)
+	made.Revoked = true
+	spend("revoked", btc.BipID, nil)
+	made.Revoked = false
+	for range syncedLooks {
+		r.look(btc.BipID, walletAt(9, 3, true), true)
+	}
+	spend("synced", btc.BipID, nil)
+	if got := r.state(stub, btc.BipID); got != RepairNone { // core needs no restart for it
+		t.Errorf("synced: state %v", got)
+	}
 }

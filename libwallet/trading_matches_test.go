@@ -175,6 +175,19 @@ func TestMaySleep(t *testing.T) {
 			t.Errorf("%s: no wallet state read, and it may sleep", c.name)
 		}
 	}
+	// A sell pays in VAR.
+	m := &core.Match{Active: true, Revoked: true, SwapUnsent: true, Side: order.Maker, Status: order.MakerSwapCast, Swap: &core.Coin{StringID: "s"}, Stamp: uint64(at.UnixMilli())}
+	o := &core.Order{BaseID: mon.BipID, QuoteID: btc.BipID, BaseSymbol: "var", QuoteSymbol: "btc", Sell: true, ReadyToTick: true, Matches: []*core.Match{m}}
+	for _, syncs := range []uint32{mon.BipID, btc.BipID} {
+		rows := activeMatchRows(dex.Mainnet, map[string][]*core.Order{"host": {o}}, past, func(id uint32) *core.WalletState {
+			st := *open
+			st.Synced = id != syncs
+			return &st
+		})
+		if len(rows) != 1 || rows[0].MaySleep != (syncs == btc.BipID) {
+			t.Errorf("a sell, coin %d not synced: %+v", syncs, rows)
+		}
+	}
 }
 
 func activeMatches(mgr *AssetsManager) []ActiveMatch { matches, _ := mgr.OpenTrades(); return matches }
