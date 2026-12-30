@@ -448,6 +448,34 @@ func TestCoinPageUnclearShown(t *testing.T) {
 	}
 }
 
+// TestCoinPageSendRefused: a send refused as another is under way, or as a swap
+// needs the coins, says so on Send and keeps the form; so does Send opened while
+// the sends to check cannot be read.
+func TestCoinPageSendRefused(t *testing.T) {
+	for err, want := range map[error]string{
+		libwallet.ErrTradingSendOut:    "Your last send is still under way. Wait until it ends, then try again.",
+		libwallet.ErrTradingSwapUnsent: "A swap of yours still needs these coins.",
+	} {
+		f := &fakeCoins{running: true, wallet: &libwallet.CoinWallet{Available: 1e8}, sendErr: err}
+		pg := testPage(t, f, values.StrSend)
+		pg.refresh()
+		fillSend(t, pg, "pass")
+		settle(t, pg)
+		if got := strings.Join(drawnCoin(pg, values.StrSend), "\n"); !strings.Contains(got, want) || !strings.Contains(got, "Destination Address") {
+			t.Errorf("no %q over the form in %q", want, got)
+		}
+		if got := pg.address.Editor.Text() + pg.amount.Editor.Text(); got != "addr0.01" {
+			t.Errorf("%v: the form has %q", err, got)
+		}
+	}
+	f := &fakeCoins{running: true, wallet: &libwallet.CoinWallet{Available: 1e8}, noteErr: errors.New("no notes")}
+	pg := testPage(t, f, values.StrSend)
+	pg.refresh()
+	if got := drawnCoin(pg, values.StrSend); !slices.Contains(got, "no notes") {
+		t.Errorf("the sends to check not read: %q", got)
+	}
+}
+
 // TestCoinPageUnclearClick: Send clicked just as a read finds a send to check.
 func TestCoinPageUnclearClick(t *testing.T) {
 	f := &fakeCoins{running: true, wallet: &libwallet.CoinWallet{Available: 1e8}, sendTxid: "txid"}
