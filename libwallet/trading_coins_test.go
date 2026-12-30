@@ -273,6 +273,9 @@ func TestUnclearSend(t *testing.T) {
 	other := *note("btc", "tx8", 0)
 	other.DetailText = "in words of another version" // left out, and not the end of the list
 	notes = append(notes[:1:1], append([]*db.Notification{&other}, notes[1:]...)...)
+	topic := *note("btc", "tx7", 0)
+	topic.TopicID = core.TopicSendError // by the topic, not by the words alone
+	notes = append(notes, &topic)
 	for _, n := range notes {
 		n.Id = n.ID()
 	}
@@ -285,7 +288,7 @@ func TestUnclearSend(t *testing.T) {
 			got = append(got, u.txID)
 		}
 		if !slices.Equal(got, c.want) {
-			t.Errorf("%s: %v, want %v", coinSymbol(c.id), got, c.want)
+			t.Fatalf("%s: %v, want %v", coinSymbol(c.id), got, c.want)
 		}
 	}
 	if got := unclearSends(notes, btc.BipID)[1].note; !bytes.Equal(got, notes[4].Id) {
@@ -374,16 +377,6 @@ func TestSendGuard(t *testing.T) {
 		t.Errorf("notes not read: %v", err)
 	}
 	stub.noteErr = nil
-	in, out := make(chan struct{}), make(chan struct{})
-	stub.send = func() (asset.Coin, error) { close(in); <-out; return nil, unclear }
-	first := make(chan error)
-	go func() { first <- do(btc.BipID) }()
-	<-in
-	if err := do(btc.BipID); !errors.Is(err, ErrTradingSendOut) {
-		t.Errorf("a second at once: %v", err)
-	}
-	close(out)
-	wantUnclear("the first", <-first, "tx1")
 	// Core started again during a send.
 	g = sendGuard{}
 	stub.send = func() (asset.Coin, error) { g.forget(); return nil, unclear }
@@ -420,14 +413,20 @@ func TestSendGuardOrder(t *testing.T) {
 	first := send(btc.BipID)
 	<-in
 	stub.reading = nil
-	if got := <-send(btc.BipID); !errors.Is(got.err, ErrTradingSendOut) || len(in) != 0 {
-		t.Errorf("a second at once: %+v", got)
+	select {
+	case got := <-send(btc.BipID):
+		if !errors.Is(got.err, ErrTradingSendOut) {
+			t.Errorf("a second at once: %+v", got)
+		}
+	case <-in:
+		t.Error("a second at once reaches core")
 	}
 	other := send(ltc.BipID)
 	select {
 	case <-in:
 	case got := <-other:
 		t.Errorf("the other coin's at once: %+v", got)
+		other <- got
 	case <-time.After(10 * time.Second):
 		t.Error("the other coin's send does not start")
 	}
