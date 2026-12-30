@@ -287,6 +287,20 @@ func vspHasFee(status, vspHash string, feeHash chainhash.Hash) bool {
 	return false
 }
 
+// purchaseTickets buys tickets through the sync that is on. The wallet records
+// all of them, publishes them one by one, and drops those it could not publish.
+// The next sync would send the ones still recorded to its first peer, and they
+// could be bought again, so it waits for the purchase, see nextSyncer.
+func (asset *Asset) purchaseTickets(ctx context.Context, request *w.PurchaseTicketsRequest) (*w.PurchaseTicketsResponse, error) {
+	asset.purchases.Add(1) // before the backend is taken
+	defer asset.purchases.Add(-1)
+	networkBackend, err := asset.Internal().DCR.NetworkBackend()
+	if err != nil {
+		return nil, err
+	}
+	return asset.Internal().DCR.PurchaseTickets(ctx, networkBackend, request)
+}
+
 // PurchaseTickets purchases tickets from the asset.
 // Returns a slice of hashes for tickets purchased.
 //
@@ -327,13 +341,8 @@ func (asset *Asset) PurchaseTickets(account, numTickets int32, vspHost, passphra
 		}
 	}
 
-	networkBackend, err := asset.Internal().DCR.NetworkBackend()
-	if err != nil {
-		return nil, err
-	}
-
 	defer asset.holdUnlock()()
-	err = asset.unlockHeld(passphrase)
+	err := asset.unlockHeld(passphrase)
 	if err != nil {
 		return nil, utils.TranslateError(err)
 	}
@@ -356,7 +365,7 @@ func (asset *Asset) PurchaseTickets(account, numTickets int32, vspHost, passphra
 	}
 
 	ctx, _ := asset.ShutdownContextWithCancel()
-	ticketsResponse, err := asset.Internal().DCR.PurchaseTickets(ctx, networkBackend, request)
+	ticketsResponse, err := asset.purchaseTickets(ctx, request)
 	// Tickets may already be on-chain when the VSP fee step fails. Keep the
 	// hashes so the UI can show "bought N" instead of pretending nothing
 	// happened (the previous `if err != nil { return nil, err }` dropped them).
@@ -1033,11 +1042,6 @@ func (asset *Asset) buyTickets(ctx context.Context, passphrase string, sdiff dcr
 		}
 	}
 
-	networkBackend, err := asset.Internal().DCR.NetworkBackend()
-	if err != nil {
-		return err
-	}
-
 	if !asset.IsTicketBuyerAccountSet() {
 		return utils.ErrTicketPurchaseAccMissing
 	}
@@ -1062,7 +1066,7 @@ func (asset *Asset) buyTickets(ctx context.Context, passphrase string, sdiff dcr
 		Mixing:        false,
 	}
 
-	tix, err := asset.Internal().DCR.PurchaseTickets(ctx, networkBackend, request)
+	tix, err := asset.purchaseTickets(ctx, request)
 	if tix != nil {
 		for _, hash := range tix.TicketHashes {
 			log.Infof("[%d] Purchased ticket %v at stake difficulty %v", asset.ID, hash, sdiff)

@@ -36,6 +36,9 @@ type SyncData struct {
 	cancelSync   context.CancelFunc
 	cancelRescan context.CancelFunc
 	syncCanceled chan struct{}
+	// A sync that ends by itself starts again. CancelSync clears it, and so
+	// decides: a canceled syncer may end with the error of one that lost its peers.
+	autoRestart bool
 	// Closed by each transaction listener of this sync as it returns, so a
 	// cancel can wait for them before the wallet is unloaded.
 	txListenersDone []chan struct{}
@@ -220,6 +223,22 @@ func bootstrapPeerForNet(params *chaincfg.Params) string {
 	return ""
 }
 
+// The pause before a sync that ended by itself starts again. It doubles up to
+// the maximum, and a run that lasted the maximum resets it.
+const (
+	minRestartPause = 5 * time.Second
+	maxRestartPause = time.Minute
+)
+
+func nextRestartPause(pause, ran time.Duration) time.Duration {
+	if pause == 0 || ran >= maxRestartPause {
+		return minRestartPause
+	}
+	return min(2*pause, maxRestartPause)
+}
+
+// SpvSync starts the wallet's sync. One that ends by itself, as with the loss
+// of its last peer, starts again until CancelSync or a shutdown.
 func (asset *Asset) SpvSync() error {
 	// A wallet that failed to open has a nil internal *wallet.Wallet, and
 	// spv.NewSyncer below dereferences it — the app died with a SIGSEGV
@@ -237,48 +256,11 @@ func (asset *Asset) SpvSync() error {
 		return errors.New(utils.ErrSyncAlreadyInProgress)
 	}
 
-	peerAddresses := asset.ReadStringConfigValueForKey(sharedW.SpvPersistentPeerAddressesConfigKey, "")
-	if peerAddresses == "" {
-		if fallback := bootstrapPeerForNet(asset.chainParams); fallback != "" {
-			log.Infof("No user peer configured and DNSSeeds empty; using bootstrap peer %s", fallback)
-			peerAddresses = fallback
-		}
-	}
-	validPeerAddresses, errs := sharedW.ParseWalletPeers(peerAddresses, asset.chainParams.DefaultPort)
-	for _, err := range errs { // Log errors if any
-		log.Error(err)
-	}
-
-	if len(validPeerAddresses) == 0 && len(errs) > 0 {
-		return errors.New(utils.ErrInvalidPeers)
-	}
-
-	// Drop a stale peers.json before constructing the addrmgr. The on-disk
-	// format moved between dcrd versions; older caches deserialise as
-	// "unsupported IP type 0" and the addrmgr starts empty anyway. Removing
-	// the file removes an [ERR] line per launch and shaves a couple of
-	// seconds off bootstrap when the cache was the only seed.
-	if peersJSON := filepath.Join(asset.DataDir(), "peers.json"); peersJSON != "" {
-		if err := os.Remove(peersJSON); err != nil && !os.IsNotExist(err) {
-			log.Debugf("Could not remove stale peers.json: %v", err)
-		}
-	}
-
-	addr := &net.TCPAddr{IP: net.ParseIP("::1"), Port: 0}
-	addrManager := addrmgr.New(asset.DataDir()) // TODO: be mindful of tor
-	lp := p2p.NewLocalPeer(asset.chainParams, addr, addrManager)
-
 	ctx, cancel := asset.ShutdownContextWithCancel()
-
-	// Set the node to only connect to remote peers whose advertised best block
-	// height is greater than the currently synced.
-	_, height := dcrWallet.MainChainTip(ctx)
-	lp.RequirePeerHeight(height)
-
-	syncer := spv.NewSyncer(dcrWallet, lp)
-	syncer.SetNotifications(asset.spvSyncNotificationCallbacks())
-	if len(validPeerAddresses) > 0 {
-		syncer.SetPersistentPeers(validPeerAddresses)
+	syncer, err := asset.newSyncer(ctx, dcrWallet)
+	if err != nil {
+		cancel()
+		return err
 	}
 
 	asset.syncData.mu.Lock()
@@ -297,30 +279,92 @@ func (asset *Asset) SpvSync() error {
 	}
 	asset.waitingForHeaders = true
 	asset.syncData.restartSyncRequested = false
-	asset.syncData.syncing = true
-	asset.syncData.syncCtx = ctx
-	asset.syncData.cancelSync = cancel
-	asset.syncData.syncCanceled = make(chan struct{})
-	// holds data used to calculate sync estimates only during sync
-	asset.syncData.activeSyncData = &activeSyncData{
+	asset.syncData.autoRestart = true
+	asset.syncData.begin(ctx, cancel)
+	asset.syncData.activeSyncData = newActiveSyncData(syncer)
+	asset.syncData.mu.Unlock()
+
+	asset.notifySyncStarted()
+	go asset.runSync(ctx, cancel, syncer)
+	return nil
+}
+
+// begin marks a sync as running, until ctx is canceled. It is called with mu
+// held.
+func (s *SyncData) begin(ctx context.Context, cancel context.CancelFunc) {
+	s.syncing = true
+	s.syncCtx = ctx
+	s.cancelSync = cancel
+	s.syncCanceled = make(chan struct{})
+}
+
+// newActiveSyncData holds data used to calculate sync estimates only during sync
+func newActiveSyncData(syncer *spv.Syncer) *activeSyncData {
+	return &activeSyncData{
 		syncer:          syncer,
 		syncStage:       InvalidSyncStage,
 		scanStartHeight: -1,
 	}
-	asset.syncData.mu.Unlock()
+}
 
-	for _, listener := range asset.syncProgressListeners() {
-		if listener.OnSyncStarted != nil {
-			listener.OnSyncStarted()
+// newSyncer makes a syncer with the wallet's peers, not running yet.
+func (asset *Asset) newSyncer(ctx context.Context, dcrWallet *w.Wallet) (*spv.Syncer, error) {
+	peerAddresses := asset.ReadStringConfigValueForKey(sharedW.SpvPersistentPeerAddressesConfigKey, "")
+	if peerAddresses == "" {
+		if fallback := bootstrapPeerForNet(asset.chainParams); fallback != "" {
+			log.Infof("No user peer configured and DNSSeeds empty; using bootstrap peer %s", fallback)
+			peerAddresses = fallback
+		}
+	}
+	validPeerAddresses, errs := sharedW.ParseWalletPeers(peerAddresses, asset.chainParams.DefaultPort)
+	for _, err := range errs { // Log errors if any
+		log.Error(err)
+	}
+
+	if len(validPeerAddresses) == 0 && len(errs) > 0 {
+		return nil, errors.New(utils.ErrInvalidPeers)
+	}
+
+	// Drop a stale peers.json before constructing the addrmgr. The on-disk
+	// format moved between dcrd versions; older caches deserialise as
+	// "unsupported IP type 0" and the addrmgr starts empty anyway. Removing
+	// the file removes an [ERR] line per launch and shaves a couple of
+	// seconds off bootstrap when the cache was the only seed.
+	if peersJSON := filepath.Join(asset.DataDir(), "peers.json"); peersJSON != "" {
+		if err := os.Remove(peersJSON); err != nil && !os.IsNotExist(err) {
+			log.Debugf("Could not remove stale peers.json: %v", err)
 		}
 	}
 
-	// syncer.Run uses a wait group to block the thread until the sync context
-	// expires or is canceled or some other error occurs such as
-	// losing connection to all persistent peers.
-	go func() {
+	addr := &net.TCPAddr{IP: net.ParseIP("::1"), Port: 0}
+	addrManager := addrmgr.New(asset.DataDir()) // TODO: be mindful of tor
+	lp := p2p.NewLocalPeer(asset.chainParams, addr, addrManager)
+
+	// Set the node to only connect to remote peers whose advertised best block
+	// height is greater than the currently synced.
+	_, height := dcrWallet.MainChainTip(ctx)
+	lp.RequirePeerHeight(height)
+
+	syncer := spv.NewSyncer(dcrWallet, lp)
+	syncer.SetNotifications(asset.spvSyncNotificationCallbacks())
+	if len(validPeerAddresses) > 0 {
+		syncer.SetPersistentPeers(validPeerAddresses)
+	}
+	return syncer, nil
+}
+
+// runSync runs syncer, and after each end that nobody asked for a new one. The
+// pause between them is part of the sync: it reads as syncing, and CancelSync
+// ends it at once.
+func (asset *Asset) runSync(ctx context.Context, cancel context.CancelFunc, syncer *spv.Syncer) {
+	var pause time.Duration
+	for {
+		started := time.Now()
+		// syncer.Run uses a wait group to block the thread until the sync context
+		// expires or is canceled or some other error occurs such as
+		// losing connection to all persistent peers.
 		syncError := syncer.Run(ctx)
-		cancel() // ends a gap-limit discovery with its sync
+		cancel() // ends a gap-limit discovery and a rescan with their sync
 		// Log every exit reason so diagnosing "sync flips off" reports
 		// doesn't depend on stashed UI state. nil here means "errgroup.Wait
 		// returned without error" — usually a teardown via NoPeers that
@@ -338,10 +382,54 @@ func (asset *Asset) SpvSync() error {
 			}
 		}
 
-		// reset sync variables and close the sync's channel
-		asset.resetSyncData()
-	}()
-	return nil
+		ran := time.Since(started)
+		for {
+			// reset sync variables and close the sync's channel
+			if ctx, cancel = asset.resetSyncData(); ctx == nil {
+				return
+			}
+			pause = nextRestartPause(pause, ran)
+			ran = 0
+			log.Infof("[%d] Sync starts again in %s", asset.ID, pause)
+			select {
+			case <-ctx.Done():
+				continue // canceled: the reset ends the sync
+			case <-time.After(pause):
+			}
+			if syncer = asset.nextSyncer(ctx); syncer != nil {
+				break
+			}
+			cancel() // the reset makes a new one
+		}
+		asset.notifySyncStarted()
+	}
+}
+
+// nextSyncer makes the syncer of a sync that starts again. It is nil if that
+// failed or the sync was canceled meanwhile.
+func (asset *Asset) nextSyncer(ctx context.Context) *spv.Syncer {
+	// A purchase on the ended sync fails at its next ticket, after at most the
+	// VSP's answers for the one before.
+	for asset.purchases.Load() > 0 {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	// CancelSync waits for this sync to end before a shutdown unloads the wallet.
+	syncer, err := asset.newSyncer(ctx, asset.Internal().DCR)
+	if err != nil {
+		log.Errorf("[%d] Starting the sync again: %v", asset.ID, err)
+		return nil
+	}
+	asset.syncData.mu.Lock()
+	defer asset.syncData.mu.Unlock()
+	if ctx.Err() != nil {
+		return nil
+	}
+	asset.syncData.activeSyncData = newActiveSyncData(syncer)
+	return syncer
 }
 
 func (asset *Asset) RestartSpvSync() error {
@@ -364,9 +452,10 @@ func (asset *Asset) RestartSpvSync() error {
 // ended may have left one still reading the wallet.
 func (asset *Asset) CancelSync() {
 	// Both at once: the sync may end, and another start, while this waits.
-	asset.syncData.mu.RLock()
+	asset.syncData.mu.Lock()
 	cancelSync, syncCanceled := asset.syncData.cancelSync, asset.syncData.syncCanceled
-	asset.syncData.mu.RUnlock()
+	asset.syncData.autoRestart = false
+	asset.syncData.mu.Unlock()
 
 	if cancelSync != nil {
 		log.Info("Cancelling sync. May take a while for sync to fully cancel.")
@@ -466,11 +555,14 @@ func (asset *Asset) SyncData() *SyncData {
 }
 
 func (asset *Asset) PeerInfoRaw() ([]sharedW.PeerInfo, error) {
-	if !asset.IsConnectedToDecredNetwork() || asset.syncData.activeSyncData == nil {
+	asset.syncData.mu.RLock()
+	active := asset.syncData.activeSyncData
+	asset.syncData.mu.RUnlock()
+	if active == nil { // sync is off, or about to start again
 		return nil, errors.New(utils.ErrNotConnected)
 	}
 
-	syncer := asset.syncData.activeSyncData.syncer
+	syncer := active.syncer
 
 	infos := make([]sharedW.PeerInfo, 0, len(syncer.GetRemotePeers()))
 	for _, rp := range syncer.GetRemotePeers() {

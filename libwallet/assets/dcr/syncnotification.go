@@ -1,6 +1,7 @@
 package dcr
 
 import (
+	"context"
 	"math"
 	"time"
 
@@ -596,6 +597,14 @@ func (asset *Asset) estimateBlockHeadersCountAfter(lastHeaderTime int64) int32 {
 	return int32(math.Ceil(estimatedHeadersDifference))
 }
 
+func (asset *Asset) notifySyncStarted() {
+	for _, listener := range asset.syncProgressListeners() {
+		if listener.OnSyncStarted != nil {
+			listener.OnSyncStarted()
+		}
+	}
+}
+
 func (asset *Asset) notifySyncError(err error) {
 	// Log the exact error here — otherwise it only reaches the UI's silent
 	// OnSyncEndedWithError callback and the operator has to guess why
@@ -621,7 +630,10 @@ func (asset *Asset) notifySyncCanceled() {
 	}
 }
 
-func (asset *Asset) resetSyncData() {
+// resetSyncData ends the sync's run. If nobody canceled the sync, it goes on
+// in the same step, for runSync to start again: the context returned, with its
+// cancel, is its new one, or nil if sync is off now.
+func (asset *Asset) resetSyncData() (context.Context, context.CancelFunc) {
 	// It's possible that sync ends or errors while address discovery is ongoing.
 	// If this happens, it's important to stop the address discovery process before
 	// resetting sync data.
@@ -630,8 +642,14 @@ func (asset *Asset) resetSyncData() {
 	// Before the sync reads as ended: a later sync may need the wallet unlocked.
 	asset.LockWallet() // lock wallet if previously unlocked to perform account discovery.
 
+	// Locked now, a restored wallet would skip its account discovery: sync stays
+	// off, for the switch to ask for the password.
+	discovered := asset.ContainsDiscoveredAccounts()
+	ctx, cancel := asset.ShutdownContextWithCancel()
+
 	// One step: whoever waits on the channel finds the sync gone.
 	asset.syncData.mu.Lock()
+	defer asset.syncData.mu.Unlock()
 	asset.waitingForHeaders = true
 	asset.synced = false
 	asset.syncData.syncing = false
@@ -641,7 +659,14 @@ func (asset *Asset) resetSyncData() {
 	close(asset.syncData.syncCanceled)
 	asset.syncData.syncCanceled = nil
 	asset.syncData.activeSyncData = nil
-	asset.syncData.mu.Unlock()
+	// The syncer may report its last peers' ends out of order.
+	asset.syncData.numOfConnectedPeers = 0
+	if !asset.syncData.autoRestart || !discovered || ctx.Err() != nil {
+		cancel()
+		return nil, nil
+	}
+	asset.syncData.begin(ctx, cancel)
+	return ctx, cancel
 }
 
 func (asset *Asset) syncedWallet(synced bool) {
