@@ -39,6 +39,11 @@ import (
 #define MOUSE_DOWN 3
 #define MOUSE_SCROLL 4
 
+// Skarb's patch: gio_onShouldTerminate's answers.
+#define GIO_TERMINATE_CANCEL 0
+#define GIO_TERMINATE_NOW 1
+#define GIO_TERMINATE_SELF 2
+
 __attribute__ ((visibility ("hidden"))) void gio_main(void);
 __attribute__ ((visibility ("hidden"))) CFTypeRef gio_createView(int presentWithTrans);
 __attribute__ ((visibility ("hidden"))) CFTypeRef gio_createWindow(CFTypeRef viewRef, CGFloat width, CGFloat height, CGFloat minWidth, CGFloat minHeight, CGFloat maxWidth, CGFloat maxHeight);
@@ -994,16 +999,20 @@ func gio_onFinishLaunching() {
 }
 
 // ShouldTerminate, when set, is asked on the main thread when macOS asks the
-// app to terminate (the app menu's Quit, Cmd+Q, a logout): false cancels it.
-// It blocks the main thread while it runs. Skarb's patch: Gio has no event for this.
+// app to terminate (the app menu's Quit, Cmd+Q, a logout): false cancels it,
+// true means that the program ends the process itself, soon. It blocks the main
+// thread while it runs. Skarb's patch: Gio has no event for this.
 var ShouldTerminate func() bool
 
 //export gio_onShouldTerminate
 func gio_onShouldTerminate() C.int {
-	if ShouldTerminate == nil || ShouldTerminate() {
-		return 1
+	switch {
+	case ShouldTerminate == nil:
+		return C.GIO_TERMINATE_NOW
+	case ShouldTerminate():
+		return C.GIO_TERMINATE_SELF
 	}
-	return 0
+	return C.GIO_TERMINATE_CANCEL
 }
 
 func newWindow(win *callbacks, options []Option) {
