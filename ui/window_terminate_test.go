@@ -3,50 +3,45 @@ package ui
 import (
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
-// TestTerminateAnswer covers macOS asking to terminate the app: Skarb ends
-// itself, or shows the quit warning, and is never ended by macOS.
+// TestTerminateAnswer covers macOS asking to terminate the app: Skarb shuts
+// down and ends itself, or shows the quit warning.
 func TestTerminateAnswer(t *testing.T) {
 	for _, tc := range []struct {
-		name                          string
-		shuttingDown, ending, nothing bool
-		answer, wantEnding, signalled bool
+		name                       string
+		shuttingDown, nothing      bool
+		answer, wantShut, wantWarn bool
 	}{
-		{"nothing open", false, false, true, true, true, true},
-		{"something open", false, false, false, false, false, true},
-		{"asked again", false, true, false, true, true, false},
-		{"shutting down", true, false, false, true, false, false},
+		{"nothing open", false, true, true, true, false},
+		{"something open", false, false, false, false, true},
+		{"shutting down", true, false, true, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var shuttingDown, ending atomic.Bool
+			var shuttingDown atomic.Bool
 			shuttingDown.Store(tc.shuttingDown)
-			ending.Store(tc.ending)
-			asked := make(chan struct{}, 1)
-			ask := terminateAnswer(&shuttingDown, &ending, func() bool { return tc.nothing }, asked)
+			shut, warn := make(chan struct{}, 2), make(chan struct{}, 1)
+			ask := terminateAnswer(&shuttingDown, func() bool { return tc.nothing }, func() { shut <- struct{}{} }, warn)
 			if got := ask(); got != tc.answer {
 				t.Errorf("answer %v, want %v", got, tc.answer)
 			}
-			if got := ending.Load(); got != tc.wantEnding {
-				t.Errorf("ending %v, want %v", got, tc.wantEnding)
+			if tc.wantShut {
+				select {
+				case <-shut:
+				case <-time.After(10 * time.Second):
+					t.Error("no shutdown, and macOS waits for it")
+				}
 			}
-			if got := len(asked) == 1; got != tc.signalled {
-				t.Errorf("signalled %v, want %v", got, tc.signalled)
+			if len(shut) != 0 {
+				t.Error("a shutdown not asked for")
+			}
+			if got := len(warn) == 1; got != tc.wantWarn {
+				t.Errorf("warning asked for: %v, want %v", got, tc.wantWarn)
+			}
+			if tc.wantWarn {
+				ask() // the first is still unread: this must not block the main thread
 			}
 		})
 	}
-
-	t.Run("nothing open with a signal waiting", func(t *testing.T) {
-		var shuttingDown, ending atomic.Bool
-		asked := make(chan struct{}, 1)
-		open := true
-		ask := terminateAnswer(&shuttingDown, &ending, func() bool { return !open }, asked)
-		if ask() {
-			t.Fatal("ends with something open")
-		}
-		open = false
-		if !ask() || !ending.Load() {
-			t.Error("the loop is not told to end once nothing is open")
-		}
-	})
 }

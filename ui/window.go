@@ -254,12 +254,10 @@ func (win *Window) HandleEvents() {
 		return components.SwapsActive(win.load.AssetsManager.OpenTrades())
 	})
 
-	// ending is set once macOS was told that Skarb ends itself: no warning may
-	// stop it any more.
-	var shuttingDown, ending atomic.Bool
+	var shuttingDown atomic.Bool
 
 	doShutdown := func() {
-		// The warning's confirmation runs this on its own goroutine.
+		// The warning's confirmation and macOS's quit run this on their own goroutine.
 		if !shuttingDown.CompareAndSwap(false, true) {
 			return
 		}
@@ -293,10 +291,7 @@ func (win *Window) HandleEvents() {
 			doShutdown()
 			return false
 		}
-		warning = nil
-		if !ending.Load() {
-			warning = components.ShowSwapWarning(win.load, win.navigator, components.WarnQuit, "", doShutdown)
-		}
+		warning = components.ShowSwapWarning(win.load, win.navigator, components.WarnQuit, "", doShutdown)
 		log.Infof("Quit asked (window closed: %v); active-match warning shown: %v", destroyed, warning != nil)
 		if warning == nil {
 			doShutdown()
@@ -312,9 +307,9 @@ func (win *Window) HandleEvents() {
 	}
 
 	terminateAsked := make(chan struct{}, 1)
-	onAppTerminate(terminateAnswer(&shuttingDown, &ending, func() bool {
+	onAppTerminate(terminateAnswer(&shuttingDown, func() bool {
 		return components.NothingOpen(win.load.AssetsManager)
-	}, terminateAsked))
+	}, doShutdown, terminateAsked))
 
 	// Create window chan event and listen events from window event. An ack
 	// is false once the window is gone and stays closed.
@@ -360,19 +355,22 @@ func (win *Window) HandleEvents() {
 
 // terminateAnswer is what macOS gets when it asks to terminate the app (Cmd+Q, a
 // logout), which has no window event. With anything the quit warning names it is
-// false, and asked has the warning shown. Else it is true: asked has Skarb shut
-// down as at a closed window, and then end itself.
-func terminateAnswer(shuttingDown, ending *atomic.Bool, nothingOpen func() bool, asked chan<- struct{}) func() bool {
+// false, and warn has the warning shown. Else it is true, and Skarb shuts down as
+// at a closed window and then ends itself.
+func terminateAnswer(shuttingDown *atomic.Bool, nothingOpen func() bool, shutdown func(), warn chan<- struct{}) func() bool {
 	return func() bool {
-		if shuttingDown.Load() || ending.Load() { // a stopped core has nothing open
+		if shuttingDown.Load() { // a stopped core has nothing open
 			return true
 		}
-		ending.Store(nothingOpen()) // before the signal: a full queue is still read
+		if nothingOpen() {
+			go shutdown() // not on the main thread, which draws
+			return true
+		}
 		select {
-		case asked <- struct{}{}:
+		case warn <- struct{}{}:
 		default:
 		}
-		return ending.Load()
+		return false
 	}
 }
 
