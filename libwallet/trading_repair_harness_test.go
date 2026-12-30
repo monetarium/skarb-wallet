@@ -158,7 +158,8 @@ func (r *repairRig) synced(when string) {
 // wallet, to repair.
 func (r *repairRig) held(when string, want bool) {
 	r.t.Helper()
-	rows := activeMatches(r.h.mgr)
+	// Past OpenTrades' own wait it would be the last read's answer.
+	rows, _ := r.h.mgr.dex.openTradesWithin(time.Minute, func() openTrades { return r.h.mgr.readOpenTrades(r.h.core) })
 	coin := ""
 	if want {
 		coin = r.coin()
@@ -241,6 +242,9 @@ func testRepairRedeem(t *testing.T, quote uint32) {
 	r.held("no backup folder", true)
 
 	r.repair("the second try")
+	if last := r.h.mgr.dex.open.Load(); last == nil || len(last.matches) != 1 || last.matches[0].OnHold != "" || last.matches[0].Repairable {
+		t.Errorf("the last read, for when core is busy: %+v, want one match, not on hold", last)
+	}
 	r.held("repaired", false)
 	r.mined("the redeem", 3*time.Minute, func() bool { return r.match(id).Redeem != nil })
 	r.mined("the redeem confirmed", 3*time.Minute, func() bool { return activeMatches(r.h.mgr) == nil })
@@ -350,7 +354,7 @@ func (r *repairRig) repairStuck() (repaired bool, err error) {
 	for range stuckLooks + 1 {
 		r.h.mgr.dex.repair.look(r.quote, stuck, true)
 	}
-	return r.h.mgr.dex.repair.run(&stuckStub{Core: r.h.core, id: r.quote, st: stuck}, r.quote, []byte(hStartup), plenty, noDB)
+	return r.h.mgr.dex.repair.run(&stuckStub{Core: r.h.core, id: r.quote, st: stuck}, r.quote, []byte(hStartup), plenty, noDB, func() {})
 }
 
 // trades matches Skarb, who sells VAR, with the counterparty. The maker's order

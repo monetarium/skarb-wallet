@@ -204,7 +204,7 @@ func (mgr *AssetsManager) RepairTradingWallet(symbol, startupPass string) (repai
 		return u.Free, nil
 	}, func() os.FileInfo {
 		return walletDB(filepath.Join(mgr.dexDir(), "assetdb", dex.BipIDSymbol(id)))
-	})
+	}, func() { mgr.dex.holdOff(coinSymbol(id)) })
 	log.Infof("Repair of the DEX's %s wallet: made again %v, error: %v", symbol, repaired, err)
 	return repaired, err
 }
@@ -258,10 +258,16 @@ func (r *repairState) open(c repairCore, id uint32, appPW []byte) error {
 }
 
 // run repairs the wallet. free is the free disk space, and db the wallet's
-// wallet.db, nil with none.
-func (r *repairState) run(c repairCore, id uint32, appPW []byte, free func() (uint64, error), db func() os.FileInfo) (repaired bool, err error) {
+// wallet.db, nil with none. opened is called with the wallet open, before the
+// repair counts as over.
+func (r *repairState) run(c repairCore, id uint32, appPW []byte, free func() (uint64, error), db func() os.FileInfo, opened func()) (repaired bool, err error) {
 	r.setRunning(id, true)
-	defer r.setRunning(id, false)
+	defer func() {
+		if err == nil {
+			opened()
+		}
+		r.setRunning(id, false)
+	}()
 	st := c.WalletState(id)
 	if st == nil {
 		return false, ErrTradingWalletNotLoaded

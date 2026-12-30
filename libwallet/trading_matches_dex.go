@@ -56,6 +56,22 @@ func (d *dexState) openTradesWithin(wait time.Duration, read func() openTrades) 
 	return nil, 1
 }
 
+// holdOff takes the hold of a coin whose wallet is open again off the last read:
+// core can be busy right after a repair, with the redeem that waited for it.
+func (d *dexState) holdOff(coin string) {
+	last := d.open.Load()
+	if last == nil {
+		return
+	}
+	t := openTrades{matches: slices.Clone(last.matches), orders: last.orders}
+	for i := range t.matches {
+		if m := &t.matches[i]; m.OnHold == coin {
+			m.OnHold, m.Repairable = "", false
+		}
+	}
+	d.open.CompareAndSwap(last, &t) // a read since is newer
+}
+
 func (mgr *AssetsManager) readOpenTrades(c orderCore) (t openTrades) {
 	if mgr.dex.placing.Load() { // before the read, or it could end in between and count nowhere
 		t.orders++
