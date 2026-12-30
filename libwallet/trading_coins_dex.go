@@ -233,8 +233,7 @@ func (g *sendGuard) send(c sendCore, id uint32, atoms uint64, address string, su
 	}
 	coin, err := c.SendAtFeeRate([]byte(pass), id, atoms, address, subtract, rate)
 	var maybe *asset.TxMaybeSentError
-	if errors.As(err, &maybe) { // before coreRefusal, which goes by words
-		log.Errorf("%s send: %v", coinSymbol(id), err)
+	if errors.As(err, &maybe) { // before coreRefusal, which goes by words; core logs it
 		g.mu.Lock()
 		g.set(id, maybe.TxID)
 		g.mu.Unlock()
