@@ -748,8 +748,14 @@ func (pg *Page) startManualPurchasePasswordModal(accountNumber, numTickets int32
 			)
 		}).
 		SetPositiveButtonCallback(func(_, password string, pm *modal.CreatePasswordModal) bool {
-			if !pg.dcrWallet.IsConnectedToNetwork() {
+			if !components.IsOnline(pg.dcrWallet) {
 				pm.SetError(values.String(values.StrNotConnected))
+				return false
+			}
+			// The sync may have started again under this modal: until it is
+			// done, the ticket price is an old one.
+			if !pg.dcrWallet.IsSynced() {
+				pm.SetError(values.String(values.StrWalletSyncing))
 				return false
 			}
 			// Single-flight: the manual modal dismisses as soon as the user
@@ -869,7 +875,7 @@ func (pg *Page) startTicketBuyerPasswordModal() {
 		SetPositiveButtonCallback(func(_, password string, pm *modal.CreatePasswordModal) bool {
 			pg.stake.SetChecked(false)
 
-			if !pg.dcrWallet.IsConnectedToNetwork() {
+			if !components.IsOnline(pg.dcrWallet) {
 				pm.SetError(values.String(values.StrNotConnected))
 				_ = pg.dcrWallet.StopAutoTicketsPurchase() // Halt auto tickets purchase.
 				return false

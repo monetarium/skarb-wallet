@@ -58,6 +58,12 @@ type WalletSyncInfo struct {
 // progress on the sync status progress percentage.
 var syncProgressInfo *pageutils.SyncInfo
 
+// IsOnline is whether the wallet can reach the network now: its sync is on and
+// has a peer. A sync goes on without one while the network is gone.
+func IsOnline(wallet sharedW.Asset) bool {
+	return wallet.IsConnectedToNetwork() && wallet.ConnectedPeers() > 0
+}
+
 func NewWalletSyncInfo(l *load.Load, wallet sharedW.Asset, reload func(), backup func(sharedW.Asset)) *WalletSyncInfo {
 	wsi := &WalletSyncInfo{
 		Load:             l,
@@ -491,7 +497,8 @@ func (wsi *WalletSyncInfo) syncBoxTitleRow(gtx C) D {
 	textSize14 := values.TextSize14
 	statusLabel := wsi.Theme.Label(wsi.ConvertTextSize(textSize14), values.String(values.StrOffline))
 	wsi.walletStatusIcon.Color = wsi.Theme.Color.Danger
-	if wsi.wallet.IsConnectedToNetwork() {
+	online := IsOnline(wsi.wallet)
+	if online {
 		statusLabel.Text = values.String(values.StrOnline)
 		wsi.walletStatusIcon.Color = wsi.Theme.Color.Success
 	}
@@ -523,7 +530,7 @@ func (wsi *WalletSyncInfo) syncBoxTitleRow(gtx C) D {
 				}),
 				layout.Rigid(statusLabel.Layout),
 				layout.Rigid(func(gtx C) D {
-					if wsi.wallet.IsConnectedToNetwork() {
+					if online {
 						// Pass the int32 directly — StrConnectedTo's format
 						// is "Підключено до %d пірів". Pre-converting via
 						// Sprintf("%d", n) handed a string to %d and rendered
