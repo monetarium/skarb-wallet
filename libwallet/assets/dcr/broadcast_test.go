@@ -526,71 +526,77 @@ func (b *endingBackend) Done() <-chan struct{} { return b.done }
 // TestSendEndsWithSync: a send still publishing when its sync ends fails then and
 // is dropped. The next sync would send it, after the user was told it failed.
 func TestSendEndsWithSync(t *testing.T) {
-	c := draftCases[0]
-	asset := newUnlockableAsset(t, sendPass)
-	n := &endingBackend{publishing: make(chan struct{}), done: make(chan struct{})}
-	asset.Internal().DCR.SetNetworkBackend(n)
-	addrs, _ := payees(t, asset, 2)
-	c.author(t, asset, coins(t, asset, c.ct, c.in), addrs, 4)
-	send := prepareSend(t, asset)
-	sent := make(chan error, 1)
-	go func() {
-		_, err := send()
-		sent <- err
-	}()
-	select {
-	case <-n.publishing:
-	case err := <-sent:
-		t.Fatalf("state not reached: the send ended before its publish: %v", err)
-	}
-	unmined := func() int {
-		txs, err := asset.Internal().DCR.UnminedTransactions(context.Background())
-		if err != nil {
-			t.Error(err)
-		}
-		return len(txs)
-	}
-	if got := unmined(); got != 2 { // the coins' and the send
-		t.Fatalf("state not reached: %d transactions recorded, want 2", got)
-	}
-	close(n.done)
-	select {
-	case err := <-sent:
-		if err == nil {
-			t.Error("a send that no peer took is told as sent")
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("the send goes on after its sync")
-	}
-	if got := unmined(); got != 1 {
-		t.Errorf("%d transactions recorded after the failed send, want the coins' alone", got)
+	for _, c := range draftCases {
+		t.Run(c.name, func(t *testing.T) {
+			asset := newUnlockableAsset(t, sendPass)
+			n := &endingBackend{publishing: make(chan struct{}), done: make(chan struct{})}
+			asset.Internal().DCR.SetNetworkBackend(n)
+			addrs, _ := payees(t, asset, 2)
+			c.author(t, asset, coins(t, asset, c.ct, c.in), addrs, 4)
+			send := prepareSend(t, asset)
+			sent := make(chan error, 1)
+			go func() {
+				_, err := send()
+				sent <- err
+			}()
+			select {
+			case <-n.publishing:
+			case err := <-sent:
+				t.Fatalf("state not reached: the send ended before its publish: %v", err)
+			}
+			unmined := func() int {
+				txs, err := asset.Internal().DCR.UnminedTransactions(context.Background())
+				if err != nil {
+					t.Error(err)
+				}
+				return len(txs)
+			}
+			if got := unmined(); got != 2 { // the coins' and the send
+				t.Fatalf("state not reached: %d transactions recorded, want 2", got)
+			}
+			close(n.done)
+			select {
+			case err := <-sent:
+				if err == nil {
+					t.Error("a send that no peer took is told as sent")
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("the send goes on after its sync")
+			}
+			if got := unmined(); got != 1 {
+				t.Errorf("%d transactions recorded after the failed send, want the coins' alone", got)
+			}
+		})
 	}
 }
 
 // TestSendOnNewSync: a send whose sync ended before the publish goes out on the
 // one that runs then, or, with none, is not recorded.
 func TestSendOnNewSync(t *testing.T) {
-	c := draftCases[0]
-	for _, on := range []bool{true, false} {
-		asset, old := newSendAsset(t)
-		dcrw := asset.Internal().DCR
-		addrs, _ := payees(t, asset, 2)
-		c.author(t, asset, coins(t, asset, c.ct, c.in), addrs, 4)
-		next := new(publishBackend)
-		asset.SetTradingGuard(&sendGuard{then: func() {
-			if dcrw.SetNetworkBackend(nil); on {
-				dcrw.SetNetworkBackend(next)
+	for _, c := range draftCases {
+		t.Run(c.name, func(t *testing.T) {
+			for _, on := range []bool{true, false} {
+				asset, old := newSendAsset(t)
+				dcrw := asset.Internal().DCR
+				addrs, _ := payees(t, asset, 2)
+				c.author(t, asset, coins(t, asset, c.ct, c.in), addrs, 4)
+				next := new(publishBackend)
+				asset.SetTradingGuard(&sendGuard{then: func() {
+					if dcrw.SetNetworkBackend(nil); on {
+						dcrw.SetNetworkBackend(next)
+					}
+				}})
+				if _, err := prepareSend(t, asset)(); (err == nil) != on {
+					t.Errorf("a sync runs: %v, the send's error: %v", on, err)
+				}
+				if len(old.published) != 0 {
+					t.Error("the send went to the ended sync")
+				}
+				if on && len(next.published) != 1 {
+					t.Errorf("%d transactions on the new sync, want the send", len(next.published))
+				}
 			}
-		}})
-		if _, err := prepareSend(t, asset)(); (err == nil) != on {
-			t.Errorf("a sync runs: %v, the send's error: %v", on, err)
-		}
-		if len(old.published) != 0 {
-			t.Error("the send went to the ended sync")
-		}
-		if on && len(next.published) != 1 {
-			t.Errorf("%d transactions on the new sync, want the send", len(next.published))
-		}
+		})
 	}
 }
 
