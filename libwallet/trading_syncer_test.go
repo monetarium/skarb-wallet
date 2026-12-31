@@ -82,8 +82,10 @@ func TestQuitEndsDownloads(t *testing.T) {
 		mgr.passChange.Unlock()
 		<-quit
 	}()
-	go download()
 	for i := range 3 {
+		if i == 2 { // the quit has ended the first two
+			go download()
+		}
 		select {
 		case err := <-ended:
 			if err == nil {

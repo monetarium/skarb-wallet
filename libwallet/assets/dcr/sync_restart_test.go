@@ -339,7 +339,12 @@ func TestRestartWaitsForPurchase(t *testing.T) {
 				t.Errorf("syncing %v with %d peers under a purchase, want it to wait", asset.IsSyncing(), asset.ConnectedPeers())
 			}
 			if how == "turned off" {
-				quick(t, "a cancel", asset.CancelSync)
+				select {
+				case <-cancelSync(asset):
+				case <-time.After(within):
+					asset.purchases.Add(-n) // for the cleanup
+					t.Fatal("a cancel waits for the purchase")
+				}
 				staysOff(t, asset)
 				return
 			}
