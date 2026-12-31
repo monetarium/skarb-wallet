@@ -208,6 +208,19 @@ func waitSynced(asset *Asset) <-chan struct{} {
 	return synced
 }
 
+// TestPeerCountOutOfOrder: the count is of the sync's peers, whatever a peer's
+// late report says.
+func TestPeerCountOutOfOrder(t *testing.T) {
+	asset, _ := syncedWithPeer(t)
+	report := asset.spvSyncNotificationCallbacks()
+	for _, told := range []int32{0, 2} {
+		report.PeerDisconnected(told, "")
+		if n := asset.ConnectedPeers(); n != 1 {
+			t.Errorf("%d peers after a late report of %d, want 1", n, told)
+		}
+	}
+}
+
 // TestSyncOffStaysOff: a sync turned off stays off, turned off while synced,
 // when its syncer may end as one that lost its peers, or in the pause. The
 // peer is there all the time after.

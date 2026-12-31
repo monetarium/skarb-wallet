@@ -538,7 +538,11 @@ func TestSendEndsWithSync(t *testing.T) {
 		_, err := send()
 		sent <- err
 	}()
-	<-n.publishing
+	select {
+	case <-n.publishing:
+	case err := <-sent:
+		t.Fatalf("state not reached: the send ended before its publish: %v", err)
+	}
 	unmined := func() int {
 		txs, err := asset.Internal().DCR.UnminedTransactions(context.Background())
 		if err != nil {
@@ -560,6 +564,33 @@ func TestSendEndsWithSync(t *testing.T) {
 	}
 	if got := unmined(); got != 1 {
 		t.Errorf("%d transactions recorded after the failed send, want the coins' alone", got)
+	}
+}
+
+// TestSendOnNewSync: a send whose sync ended before the publish goes out on the
+// one that runs then, or, with none, is not recorded.
+func TestSendOnNewSync(t *testing.T) {
+	c := draftCases[0]
+	for _, on := range []bool{true, false} {
+		asset, old := newSendAsset(t)
+		dcrw := asset.Internal().DCR
+		addrs, _ := payees(t, asset, 2)
+		c.author(t, asset, coins(t, asset, c.ct, c.in), addrs, 4)
+		next := new(publishBackend)
+		asset.SetTradingGuard(&sendGuard{then: func() {
+			if dcrw.SetNetworkBackend(nil); on {
+				dcrw.SetNetworkBackend(next)
+			}
+		}})
+		if _, err := prepareSend(t, asset)(); (err == nil) != on {
+			t.Errorf("a sync runs: %v, the send's error: %v", on, err)
+		}
+		if len(old.published) != 0 {
+			t.Error("the send went to the ended sync")
+		}
+		if on && len(next.published) != 1 {
+			t.Errorf("%d transactions on the new sync, want the send", len(next.published))
+		}
 	}
 }
 

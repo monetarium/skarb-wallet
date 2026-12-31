@@ -596,7 +596,7 @@ func (asset *Asset) broadcast(draft *TxAuthor, privatePassphrase, transactionLab
 		return "", utils.ErrDCRNotInitialized
 	}
 
-	n, err := asset.Internal().DCR.NetworkBackend()
+	_, err := asset.Internal().DCR.NetworkBackend()
 	if err != nil {
 		log.Error(err)
 		return "", err
@@ -742,6 +742,13 @@ func (asset *Asset) broadcast(draft *TxAuthor, privatePassphrase, transactionLab
 			in.PreviousOutPoint.Tree, in.ValueIn)
 	}
 
+	// Asked again: a sync that ended since would take the transaction, fail, and
+	// leave it recorded for a moment, for a new one to send.
+	n, err := dcrw.NetworkBackend()
+	if err != nil {
+		log.Error(err)
+		return "", err
+	}
 	// The publish ends with its sync. The next one sends every recorded
 	// transaction, also one whose publish, still waiting on a lost peer, would
 	// then report it as failed, and the user could pay a second time.

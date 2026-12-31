@@ -12,12 +12,8 @@ import (
 
 func (asset *Asset) spvSyncNotificationCallbacks() *spv.Notifications {
 	return &spv.Notifications{
-		PeerConnected: func(peerCount int32, _ string) {
-			asset.handlePeerCountUpdate(peerCount)
-		},
-		PeerDisconnected: func(peerCount int32, _ string) {
-			asset.handlePeerCountUpdate(peerCount)
-		},
+		PeerConnected:                asset.peerCountChanged,
+		PeerDisconnected:             asset.peerCountChanged,
 		Synced:                       asset.syncedWallet,
 		FetchHeadersStarted:          asset.fetchHeadersStarted,
 		FetchHeadersProgress:         asset.fetchHeadersProgress,
@@ -33,8 +29,11 @@ func (asset *Asset) spvSyncNotificationCallbacks() *spv.Notifications {
 	}
 }
 
-func (asset *Asset) handlePeerCountUpdate(peerCount int32) {
+// peerCountChanged counts the sync's peers itself: two lost at once may report
+// their counts out of order.
+func (asset *Asset) peerCountChanged(int32, string) {
 	asset.syncData.mu.Lock()
+	peerCount := int32(len(asset.syncData.activeSyncData.syncer.GetRemotePeers()))
 	asset.syncData.numOfConnectedPeers = peerCount
 	shouldLog := asset.syncData.showLogs && asset.syncData.syncing
 	asset.syncData.mu.Unlock()
@@ -659,8 +658,6 @@ func (asset *Asset) resetSyncData() (context.Context, context.CancelFunc) {
 	close(asset.syncData.syncCanceled)
 	asset.syncData.syncCanceled = nil
 	asset.syncData.activeSyncData = nil
-	// The syncer may report its last peers' ends out of order.
-	asset.syncData.numOfConnectedPeers = 0
 	if !asset.syncData.autoRestart || !discovered || ctx.Err() != nil {
 		cancel()
 		return nil, nil
