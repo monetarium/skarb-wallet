@@ -47,7 +47,6 @@ func TestQuitEndsDownloads(t *testing.T) {
 	w := a.(*dcr.Asset)
 	backend := peerlessBackend{asked: make(chan struct{}, 3)}
 	w.Internal().DCR.SetNetworkBackend(backend)
-	t.Cleanup(func() { w.Internal().DCR.SetNetworkBackend(nil) })
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
