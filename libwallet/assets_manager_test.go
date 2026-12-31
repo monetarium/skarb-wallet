@@ -4,6 +4,8 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -150,5 +152,58 @@ func TestDeleteBadWalletRelativeRoot(t *testing.T) {
 	}
 	if _, err := os.Stat(files); !os.IsNotExist(err) {
 		t.Errorf("the wallet's files %s after its delete: %v, want them gone", files, err)
+	}
+}
+
+// slowWallet's shutdown ends once every wallet's has begun.
+type slowWallet struct {
+	sharedW.Asset
+	id    int
+	begun *sync.WaitGroup
+	late  *atomic.Bool
+	ended *atomic.Int32
+}
+
+func (w slowWallet) GetWalletID() int           { return w.id }
+func (w slowWallet) IsWatchingOnlyWallet() bool { return false }
+func (w slowWallet) CancelRescan()              {}
+
+func (w slowWallet) Shutdown() {
+	w.begun.Done()
+	all := make(chan struct{})
+	go func() {
+		w.begun.Wait()
+		close(all)
+	}()
+	select {
+	case <-all:
+	case <-time.After(2 * time.Second):
+		w.late.Store(true)
+	}
+	time.Sleep(200 * time.Millisecond)
+	w.ended.Add(1)
+}
+
+// TestShutdownEndsWalletsTogether: a shutdown does not wait for one wallet's
+// sync after another's, and returns once all have ended.
+func TestShutdownEndsWalletsTogether(t *testing.T) {
+	dir := t.TempDir()
+	mgr, err := NewAssetsManager(dir, filepath.Join(dir, "logs"), utils.Simulation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var begun sync.WaitGroup
+	var late atomic.Bool
+	var ended atomic.Int32
+	begun.Add(3)
+	for id := range 3 {
+		mgr.Assets.DCR.Wallets[id] = slowWallet{id: id, begun: &begun, late: &late, ended: &ended}
+	}
+	mgr.Shutdown()
+	if late.Load() {
+		t.Error("a wallet's shutdown waited for another's end")
+	}
+	if n := ended.Load(); n != 3 {
+		t.Errorf("the shutdown returned with %d of 3 wallets ended", n)
 	}
 }
