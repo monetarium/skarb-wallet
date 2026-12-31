@@ -23,6 +23,8 @@ func (mgr *AssetsManager) TurnOnTrading(walletID int, spendingPass, startupPass 
 
 func (mgr *AssetsManager) stopDEX() {}
 
+func (mgr *AssetsManager) endDownloads() {}
+
 func (mgr *AssetsManager) waitTurnOn() {}
 
 func (mgr *AssetsManager) StartTrading(startupPass string, progress func(TradingProgress)) error {

@@ -137,6 +137,7 @@ type dexState struct {
 	// or turn-on found them.
 	unloaded atomic.Pointer[[]string]
 	repair   repairState
+	quit     quitState
 
 	mu     sync.RWMutex
 	core   *core.Core
@@ -253,7 +254,7 @@ func (mgr *AssetsManager) TurnOnTrading(walletID int, spendingPass, startupPass 
 	mgr.stopCore(false)
 	// Before core starts: its start opens the VAR wallet it already holds.
 	dcrw := w.Internal().DCR
-	mon.SetHostWallet(dcrw, hostSyncer{dcrw}, acct)
+	mon.SetHostWallet(dcrw, mgr.dex.quit.syncer(w), acct)
 	c, err := mgr.startDEX()
 	if err != nil {
 		return err
@@ -785,7 +786,7 @@ func (mgr *AssetsManager) startTrading(startupPass string, progress func(Trading
 		return ErrTradingWalletUnusable
 	}
 	dcrw := w.Internal().DCR
-	mon.SetHostWallet(dcrw, hostSyncer{dcrw}, uint32(acct))
+	mon.SetHostWallet(dcrw, mgr.dex.quit.syncer(w), uint32(acct))
 	c, err := mgr.startDEX()
 	if err != nil {
 		return err
@@ -1043,7 +1044,7 @@ func (mgr *AssetsManager) setDEXWalletPassword(w *dcr.Asset, acct uint32, startu
 	ctx, _ := w.ShutdownContextWithCancel()
 	dcrw := w.Internal().DCR
 	appPW := []byte(startupPass)
-	mon.SetHostWallet(dcrw, hostSyncer{dcrw}, acct)
+	mon.SetHostWallet(dcrw, mgr.dex.quit.syncer(w), acct)
 	mgr.dex.mu.Lock()
 	running := mgr.dex.core != nil
 	mgr.dex.mu.Unlock()

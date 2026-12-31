@@ -511,7 +511,8 @@ func (p *peerProxy) away(off bool) {
 // started again past its lock time. Its VAR wallet's only peer goes silent as the
 // refund's search asks it for the swap's block, then away, then comes back. The
 // wallet's sync ends with its last peer and starts again by itself; the refund
-// goes out then, with no click and no restart.
+// goes out then, with no click and no restart. A quit in such an outage does not
+// wait for the search.
 func TestRefundPeerLost(t *testing.T) {
 	r := newRepairRig(t, btc.BipID)
 	pauseVARMiner(t)
@@ -526,20 +527,34 @@ func TestRefundPeerLost(t *testing.T) {
 	shutdown(r.h.mgr)
 	time.Sleep(time.Until(lock.Add(5 * time.Second)))
 	mineVAR(t, 12) // the chain's median time, of 11 blocks, is past the lock time now
-	proxy := newPeerProxy(t, "127.0.0.1:19660")
-	proxy.silentAtBlock()
-	r.h = r.h.startAgain(t, proxy.addr, nil)
 	searches := func() bool {
 		buf := make([]byte, 16<<20)
 		return strings.Contains(string(buf[:runtime.Stack(buf, true)]), "mon.(*ExchangeWallet).refundTx")
 	}
-	waitFor(t, "the refund's search, with the peer silent", time.Minute, func() bool { return proxy.silent() && searches() })
-	if time.Sleep(3 * time.Second); !searches() || r.match(id).Refund != nil {
-		t.Fatalf("the refund's search does not wait for the peer; refund %v", r.match(id).Refund)
+	// outage starts Skarb and takes the peer away under the search, which waits 40 s.
+	outage := func() (*peerProxy, time.Time) {
+		proxy := newPeerProxy(t, "127.0.0.1:19660")
+		proxy.silentAtBlock()
+		r.h = r.h.startAgain(t, proxy.addr, nil)
+		waitFor(t, "the refund's search, with the peer silent", time.Minute, func() bool { return proxy.silent() && searches() })
+		if time.Sleep(3 * time.Second); !searches() || r.match(id).Refund != nil {
+			t.Fatalf("the refund's search does not wait for the peer; refund %v", r.match(id).Refund)
+		}
+		start := time.Now()
+		proxy.away(true)
+		waitFor(t, "state not reached: the sync's end", time.Minute, func() bool { return !r.h.w.IsSynced() && r.h.w.ConnectedPeers() == 0 })
+		return proxy, start
 	}
-	start := time.Now()
-	proxy.away(true)
-	waitFor(t, "state not reached: the sync's end", time.Minute, func() bool { return !r.h.w.IsSynced() && r.h.w.ConnectedPeers() == 0 })
+	outage()
+	if !searches() {
+		t.Fatal("state not reached: the search ended with the sync")
+	}
+	quit := time.Now()
+	shutdown(r.h.mgr)
+	if took := time.Since(quit); took > 10*time.Second {
+		t.Errorf("a quit in the outage took %v", took.Round(time.Second))
+	}
+	proxy, start := outage()
 	time.Sleep(15 * time.Second)
 	if r.match(id).Refund != nil {
 		t.Fatal("state not reached: refunded with the peer away")

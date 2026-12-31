@@ -244,6 +244,7 @@ func (mgr *AssetsManager) Shutdown() { mgr.shutdownOnce.Do(mgr.shutdown) }
 func (mgr *AssetsManager) shutdown() {
 	log.Info("Shutting down libwallet")
 
+	mgr.endDownloads()    // first: a change below may wait for one
 	mgr.passChange.Lock() // waits for a change in progress
 	mgr.shuttingDown <- true
 
