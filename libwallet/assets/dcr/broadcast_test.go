@@ -8,6 +8,7 @@ import (
 	"math/big"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/monetarium/monetarium-node/cointype"
 	"github.com/monetarium/monetarium-node/txscript/stdaddr"
@@ -505,6 +506,60 @@ func TestSendLabel(t *testing.T) {
 	hash, err = send(sendPass, "rent")
 	if err != nil || len(n.published) != 1 || hash != n.published[0].TxHash().String() {
 		t.Errorf("sent %d, reported %q, %v", len(n.published), hash, err)
+	}
+}
+
+// endingBackend is a sync whose lost peer never takes a transaction.
+type endingBackend struct {
+	publishBackend
+	publishing, done chan struct{}
+}
+
+func (b *endingBackend) PublishTransactions(ctx context.Context, _ ...*wire.MsgTx) error {
+	close(b.publishing)
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func (b *endingBackend) Done() <-chan struct{} { return b.done }
+
+// TestSendEndsWithSync: a send still publishing when its sync ends fails then and
+// is dropped. The next sync would send it, after the user was told it failed.
+func TestSendEndsWithSync(t *testing.T) {
+	c := draftCases[0]
+	asset := newUnlockableAsset(t, sendPass)
+	n := &endingBackend{publishing: make(chan struct{}), done: make(chan struct{})}
+	asset.Internal().DCR.SetNetworkBackend(n)
+	addrs, _ := payees(t, asset, 2)
+	c.author(t, asset, coins(t, asset, c.ct, c.in), addrs, 4)
+	send := prepareSend(t, asset)
+	sent := make(chan error, 1)
+	go func() {
+		_, err := send()
+		sent <- err
+	}()
+	<-n.publishing
+	unmined := func() int {
+		txs, err := asset.Internal().DCR.UnminedTransactions(context.Background())
+		if err != nil {
+			t.Error(err)
+		}
+		return len(txs)
+	}
+	if got := unmined(); got != 2 { // the coins' and the send
+		t.Fatalf("state not reached: %d transactions recorded, want 2", got)
+	}
+	close(n.done)
+	select {
+	case err := <-sent:
+		if err == nil {
+			t.Error("a send that no peer took is told as sent")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the send goes on after its sync")
+	}
+	if got := unmined(); got != 1 {
+		t.Errorf("%d transactions recorded after the failed send, want the coins' alone", got)
 	}
 }
 

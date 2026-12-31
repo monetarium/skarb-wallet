@@ -290,7 +290,7 @@ func vspHasFee(status, vspHash string, feeHash chainhash.Hash) bool {
 // purchaseTickets buys tickets through the sync that is on. The wallet records
 // all of them, publishes them one by one, and drops those it could not publish.
 // The next sync would send the ones still recorded to its first peer, and they
-// could be bought again, so it waits for the purchase, see nextSyncer.
+// could be bought again, so it waits for the purchase, see runSync.
 func (asset *Asset) purchaseTickets(ctx context.Context, request *w.PurchaseTicketsRequest) (*w.PurchaseTicketsResponse, error) {
 	asset.purchases.Add(1) // before the backend is taken
 	defer asset.purchases.Add(-1)

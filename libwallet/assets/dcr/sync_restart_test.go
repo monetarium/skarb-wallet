@@ -9,9 +9,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/monetarium/monetarium-node/cointype"
 	"github.com/monetarium/monetarium-node/wire"
 	"github.com/monetarium/monetarium-wallet/errors"
 	"github.com/monetarium/monetarium-wallet/p2p"
+	w "github.com/monetarium/monetarium-wallet/wallet"
 
 	sharedW "github.com/monetarium/skarb-wallet/libwallet/assets/wallet"
 	"github.com/monetarium/skarb-wallet/libwallet/utils"
@@ -292,23 +294,28 @@ func TestRestartTriedAgain(t *testing.T) {
 }
 
 // TestRestartWaitsForPurchase: the next sync, which sends every recorded tx,
-// waits for a ticket purchase on the ended one to drop what it did not publish.
-// A cancel does not wait for it.
+// waits for a ticket purchase on the ended one to drop what it did not publish,
+// also when the user turned sync off and on. A cancel does not wait for it.
 func TestRestartWaitsForPurchase(t *testing.T) {
 	t.Parallel()
-	for _, off := range []bool{false, true} {
-		t.Run(fmt.Sprintf("turned off=%v", off), func(t *testing.T) {
+	for _, how := range []string{"by itself", "turned off", "off and on"} {
+		t.Run(how, func(t *testing.T) {
 			t.Parallel()
 			asset, peer := syncedWithPeer(t)
 			asset.purchases.Add(1)
-			peer.away(true)
-			waitFor(t, "the pause", func() bool { return pausing(asset) })
-			peer.away(false)
-			time.Sleep(minRestartPause + 2*time.Second)
-			if !pausing(asset) {
-				t.Error("the sync started again under a purchase")
+			if how == "off and on" {
+				quick(t, "a cancel", asset.CancelSync)
+				startSync(t, asset)
+			} else {
+				peer.away(true)
+				waitFor(t, "the pause", func() bool { return pausing(asset) })
+				peer.away(false)
 			}
-			if off {
+			time.Sleep(minRestartPause + 2*time.Second)
+			if !asset.IsSyncing() || asset.ConnectedPeers() > 0 {
+				t.Errorf("syncing %v with %d peers under a purchase, want it to wait", asset.IsSyncing(), asset.ConnectedPeers())
+			}
+			if how == "turned off" {
 				quick(t, "a cancel", asset.CancelSync)
 				staysOff(t, asset)
 				return
@@ -316,6 +323,38 @@ func TestRestartWaitsForPurchase(t *testing.T) {
 			asset.purchases.Add(-1)
 			waitFor(t, "the sync after the purchase", asset.IsSynced)
 		})
+	}
+}
+
+// TestPurchaseCounted: a purchase counts as under way while it publishes, and no
+// longer once its sync's end has ended it.
+func TestPurchaseCounted(t *testing.T) {
+	asset, _ := newSendAsset(t)
+	coins(t, asset, cointype.CoinTypeVAR, "1000000000")
+	if err := asset.UnlockWallet(sendPass); err != nil {
+		t.Fatal(err)
+	}
+	n := &endingBackend{publishing: make(chan struct{}), done: make(chan struct{})}
+	asset.Internal().DCR.SetNetworkBackend(n)
+	bought := make(chan error, 1)
+	go func() {
+		_, err := asset.purchaseTickets(context.Background(), &w.PurchaseTicketsRequest{Count: 1})
+		bought <- err
+	}()
+	select {
+	case <-n.publishing:
+	case err := <-bought:
+		t.Fatalf("state not reached: the purchase ended before it published: %v", err)
+	}
+	if got := asset.purchases.Load(); got != 1 {
+		t.Errorf("%d purchases counted while one publishes, want 1", got)
+	}
+	close(n.done)
+	if err := <-bought; err == nil {
+		t.Error("a purchase that no peer took is told as done")
+	}
+	if got := asset.purchases.Load(); got != 0 {
+		t.Errorf("%d purchases counted after the last, want 0", got)
 	}
 }
 

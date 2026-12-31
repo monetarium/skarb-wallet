@@ -742,7 +742,12 @@ func (asset *Asset) broadcast(draft *TxAuthor, privatePassphrase, transactionLab
 			in.PreviousOutPoint.Tree, in.ValueIn)
 	}
 
-	txHash, err := asset.Internal().DCR.PublishTransaction(ctx, &msgTx, n)
+	// The publish ends with its sync. The next one sends every recorded
+	// transaction, also one whose publish, still waiting on a lost peer, would
+	// then report it as failed, and the user could pay a second time.
+	pubCtx, cancel := w.WrapNetworkBackendContext(n, ctx)
+	defer cancel()
+	txHash, err := asset.Internal().DCR.PublishTransaction(pubCtx, &msgTx, n)
 	if err != nil {
 		log.Errorf("Broadcast: PublishTransaction failed hash=%s: %v", msgTx.TxHash(), err)
 		// An input spent since the build, as by the DEX client's split

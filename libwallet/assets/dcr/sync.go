@@ -359,6 +359,11 @@ func (asset *Asset) newSyncer(ctx context.Context, dcrWallet *w.Wallet) (*spv.Sy
 func (asset *Asset) runSync(ctx context.Context, cancel context.CancelFunc, syncer *spv.Syncer) {
 	var pause time.Duration
 	for {
+		// A purchase on an ended sync fails at its next ticket, after at most
+		// the VSP's answers for the one before.
+		for asset.purchases.Load() > 0 && ctx.Err() == nil {
+			time.Sleep(100 * time.Millisecond)
+		}
 		started := time.Now()
 		// syncer.Run uses a wait group to block the thread until the sync context
 		// expires or is canceled or some other error occurs such as
@@ -408,15 +413,6 @@ func (asset *Asset) runSync(ctx context.Context, cancel context.CancelFunc, sync
 // nextSyncer makes the syncer of a sync that starts again. It is nil if that
 // failed or the sync was canceled meanwhile.
 func (asset *Asset) nextSyncer(ctx context.Context) *spv.Syncer {
-	// A purchase on the ended sync fails at its next ticket, after at most the
-	// VSP's answers for the one before.
-	for asset.purchases.Load() > 0 {
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-time.After(100 * time.Millisecond):
-		}
-	}
 	// CancelSync waits for this sync to end before a shutdown unloads the wallet.
 	syncer, err := asset.newSyncer(ctx, asset.Internal().DCR)
 	if err != nil {
