@@ -532,13 +532,14 @@ func TestRefundPeerLost(t *testing.T) {
 		return strings.Contains(string(buf[:runtime.Stack(buf, true)]), "mon.(*ExchangeWallet).refundTx")
 	}
 	// outage starts Skarb and takes the peer away under the search, which waits 40 s.
+	// It does not ask core for the match: that call waits for the search.
 	outage := func() (*peerProxy, time.Time) {
 		proxy := newPeerProxy(t, "127.0.0.1:19660")
 		proxy.silentAtBlock()
 		r.h = r.h.startAgain(t, proxy.addr, nil)
 		waitFor(t, "the refund's search, with the peer silent", time.Minute, func() bool { return proxy.silent() && searches() })
-		if time.Sleep(3 * time.Second); !searches() || r.match(id).Refund != nil {
-			t.Fatalf("the refund's search does not wait for the peer; refund %v", r.match(id).Refund)
+		if time.Sleep(3 * time.Second); !searches() {
+			t.Fatal("the refund's search does not wait for the peer")
 		}
 		start := time.Now()
 		proxy.away(true)
