@@ -321,7 +321,11 @@ func TestRestartWaitsForPurchase(t *testing.T) {
 		t.Run(how, func(t *testing.T) {
 			t.Parallel()
 			asset, peer := syncedWithPeer(t)
-			asset.purchases.Add(1)
+			n := int32(1)
+			if how == "by itself" {
+				n = 2 // the ticket buyer's and the user's
+			}
+			asset.purchases.Add(n)
 			if how == "off and on" {
 				quick(t, "a cancel", asset.CancelSync)
 				startSync(t, asset)
@@ -339,7 +343,7 @@ func TestRestartWaitsForPurchase(t *testing.T) {
 				staysOff(t, asset)
 				return
 			}
-			asset.purchases.Add(-1)
+			asset.purchases.Add(-n)
 			waitFor(t, "the sync after the purchase", asset.IsSynced)
 		})
 	}

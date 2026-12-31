@@ -21,7 +21,7 @@ func TestIsOnline(t *testing.T) {
 		on    bool
 		peers int32
 		want  bool
-	}{{false, 0, false}, {false, -1, false}, {true, 0, false}, {true, 1, true}} {
+	}{{false, 0, false}, {false, -1, false}, {false, 1, false}, {true, 0, false}, {true, 1, true}} {
 		if got := IsOnline(syncStub{on: tc.on, peers: tc.peers}); got != tc.want {
 			t.Errorf("sync on %v, %d peers: online %v, want %v", tc.on, tc.peers, got, tc.want)
 		}
