@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"runtime"
 	"strings"
 	"sync"
@@ -17,7 +18,12 @@ import (
 
 	vspd "github.com/decred/vspd/types/v3"
 
+	"github.com/monetarium/monetarium-node/blockchain/stake"
 	"github.com/monetarium/monetarium-node/chaincfg/chainhash"
+	"github.com/monetarium/monetarium-node/cointype"
+	"github.com/monetarium/monetarium-node/dcrutil"
+	"github.com/monetarium/monetarium-node/wire"
+	w "github.com/monetarium/monetarium-wallet/wallet"
 	sharedW "github.com/monetarium/skarb-wallet/libwallet/assets/wallet"
 	"github.com/monetarium/skarb-wallet/libwallet/utils"
 )
@@ -35,10 +41,10 @@ func newUnlockableAsset(t *testing.T, pass string) *Asset {
 	t.Cleanup(func() {
 		_ = asset.StopAutoTicketsPurchase() // fails when none runs
 		buf := make([]byte, 1<<20)
-		for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
 			stacks := string(buf[:runtime.Stack(buf, true)])
 			if !strings.Contains(stacks, "(*Asset).UnlockWallet") && !strings.Contains(stacks, "(*Asset).StartTicketBuyer") &&
-				!strings.Contains(stacks, "(*Asset).holdUnlockWhile") {
+				!strings.Contains(stacks, "(*Asset).holdUnlockWhile") && !strings.Contains(stacks, "(*Asset).runTicketBuyer") {
 				return
 			}
 		}
@@ -87,6 +93,156 @@ func TestTicketBuyerLocksAgain(t *testing.T) {
 			t.Error("wallet left unlocked by a buyer that did not start")
 		}
 	})
+}
+
+// gatedBackend is a network whose publishes wait for open.
+type gatedBackend struct {
+	publishBackend
+	publishing chan struct{} // one for each publish
+	open       chan struct{}
+}
+
+func (b *gatedBackend) PublishTransactions(ctx context.Context, _ ...*wire.MsgTx) error {
+	b.publishing <- struct{}{}
+	select {
+	case <-b.open:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (b *gatedBackend) Done() <-chan struct{} { return nil } // never ends; publishBackend's has ended
+
+// buyingAsset runs the ticket buyer up to the publish of its first purchase's
+// split. attach gives the wallet the next block, as a sync does, and closes the
+// returned channel once the wallet has taken it.
+func buyingAsset(t *testing.T) (asset *Asset, n *gatedBackend, attach func() <-chan struct{}) {
+	t.Helper()
+	asset = newBuyerAsset(t)
+	n = &gatedBackend{publishing: make(chan struct{}, 1000), open: make(chan struct{})}
+	dcrw := asset.Internal().DCR
+	dcrw.SetNetworkBackend(n)
+	coins(t, asset, cointype.CoinTypeVAR, "1000000000")
+	asset.SaveUserConfigValue(sharedW.SpendUnconfirmedConfigKey, true)
+	asset.SetAutoTicketsBuyerConfig("", 0, 0)
+	if err := asset.StartTicketBuyer(buyerPass); err != nil {
+		t.Fatal(err)
+	}
+	attach = func() <-chan struct{} {
+		t.Helper()
+		ctx := context.Background()
+		tip, height := dcrw.MainChainTip(ctx)
+		_, filter, err := dcrw.CFilterV2(ctx, &tip) // the wallet does not check it
+		if err != nil {
+			t.Fatal(err)
+		}
+		header := &wire.BlockHeader{PrevBlock: tip, Height: uint32(height + 1), Bits: asset.chainParams.PowLimitBits,
+			SBits: asset.chainParams.MinimumStakeDiff, VoteBits: dcrutil.BlockValid}
+		hash := header.BlockHash()
+		attached := make(chan struct{})
+		go func() {
+			defer close(attached)
+			if _, err := dcrw.ChainSwitch(ctx, new(w.SidechainForest), []*w.BlockNode{w.NewBlockNode(header, &hash, filter)},
+				map[chainhash.Hash][]*wire.MsgTx{}); err != nil {
+				t.Error(err)
+			}
+		}()
+		waitFor(t, "the new tip", func() bool { h, _ := dcrw.MainChainTip(ctx); return h == hash })
+		return attached
+	}
+	for range 3 { // the run may not listen for blocks yet
+		<-attach()
+		select {
+		case <-n.publishing:
+			return asset, n, attach
+		case <-time.After(2 * time.Second):
+		}
+	}
+	t.Fatal("state not reached: no purchase after a block")
+	return nil, nil, nil
+}
+
+// takeBlock fails the test if the wallet does not take a block. It ends the run
+// then: a cleanup would wait for the hung wallet for good.
+func takeBlock(t *testing.T, attached <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-attached:
+	case <-time.After(10 * time.Second):
+		fmt.Fprintf(os.Stderr, "--- FAIL: %s: a block during a purchase stops the wallet\n", t.Name())
+		os.Exit(1)
+	}
+}
+
+// purchasing fails the test if no purchase is under way.
+func purchasing(t *testing.T, asset *Asset) {
+	t.Helper()
+	if got := asset.purchases.Load(); got != 1 {
+		t.Fatalf("state not reached: %d purchases under way, want 1", got)
+	}
+}
+
+// TestTicketBuyerBlockInPurchase: the wallet takes a block that arrives while the
+// buyer purchases, and the purchase goes on. The wallet hands the block over under
+// a lock that the purchase needs for its tickets. The buyer buys for the next one.
+func TestTicketBuyerBlockInPurchase(t *testing.T) {
+	asset, n, attach := buyingAsset(t)
+	attached := attach()
+	select {
+	case <-attached:
+	case <-time.After(500 * time.Millisecond): // it waits for the buyer
+	}
+	purchasing(t, asset)
+	close(n.open)
+	takeBlock(t, attached)
+	for start := time.Now(); asset.purchases.Load() > 0; time.Sleep(5 * time.Millisecond) {
+		if time.Since(start) > time.Minute { // 20 tickets, each with a few writes to the disk
+			t.Fatal("the purchase does not end")
+		}
+	}
+	time.Sleep(500 * time.Millisecond) // for a purchase that should not come
+	txs, err := asset.Internal().DCR.UnminedTransactions(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tickets, others := 0, 0
+	for _, tx := range txs {
+		if stake.IsSStx(tx) {
+			tickets++
+		} else {
+			others++
+		}
+	}
+	if tickets == 0 || others != 2 { // the coins' and one split
+		t.Errorf("%d tickets and %d other transactions, want some tickets and 2 others", tickets, others)
+	}
+	for len(n.publishing) > 0 {
+		<-n.publishing
+	}
+	takeBlock(t, attach())
+	select {
+	case <-n.publishing:
+	case <-time.After(10 * time.Second):
+		t.Error("the buyer buys nothing for the next block")
+	}
+}
+
+// TestTicketBuyerStoppedInPurchase: a buyer stopped during a purchase, after a
+// block has come, buys no more and locks the wallet again.
+func TestTicketBuyerStoppedInPurchase(t *testing.T) {
+	asset, n, attach := buyingAsset(t)
+	takeBlock(t, attach())
+	purchasing(t, asset)
+	if err := asset.StopAutoTicketsPurchase(); err != nil {
+		t.Fatal(err)
+	}
+	if !lockedSoon(asset) {
+		t.Error("wallet left unlocked after the buyer stopped")
+	}
+	if got := len(n.publishing); got != 0 {
+		t.Errorf("%d publishes after the stop, want none", got)
+	}
 }
 
 // TestTicketBuyerWrongPassphrase: the buyer does not start with a wrong or

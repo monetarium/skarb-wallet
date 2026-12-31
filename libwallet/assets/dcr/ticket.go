@@ -896,6 +896,18 @@ func (asset *Asset) StartTicketBuyer(passphrase string) error {
 func (asset *Asset) runTicketBuyer(ctx context.Context, passphrase string, cfg *TicketBuyerConfig) error {
 	c := asset.Internal().DCR.NtfnServer.MainTipChangedNotifications()
 	defer c.Done()
+	// The wallet hands a tip over under a lock that a purchase needs. So tips are
+	// always read, and one that comes while the loop is busy, as with a purchase, is
+	// let go: the next will do.
+	tips := make(chan *w.MainTipChangedNotification)
+	go func() {
+		for n := range c.C { // until Done
+			select {
+			case tips <- n:
+			default:
+			}
+		}
+	}()
 
 	ctx, outerCancel := context.WithCancel(ctx)
 	defer outerCancel()
@@ -915,7 +927,7 @@ func (asset *Asset) runTicketBuyer(ctx context.Context, passphrase string, cfg *
 				return err
 			}
 			return ctx.Err()
-		case n := <-c.C:
+		case n := <-tips:
 			if len(n.AttachedBlocks) == 0 {
 				continue
 			}
