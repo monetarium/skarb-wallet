@@ -71,7 +71,7 @@ func TestQuitEndsDownloads(t *testing.T) {
 	case <-time.After(200 * time.Millisecond):
 	}
 
-	mgr.dex.quit.peers = w.ConnectedPeers // none
+	mgr.dex.quit.syncer(w) // the wallet handed over last counts: no peer
 	mgr.passChange.Lock()
 	quit := make(chan struct{})
 	go func() {

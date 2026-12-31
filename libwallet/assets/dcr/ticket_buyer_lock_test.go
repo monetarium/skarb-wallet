@@ -351,6 +351,9 @@ func TestTicketBuyerKeepsUserUnlock(t *testing.T) {
 		if err := asset.buyTickets(t.Context(), buyerPass, 0, 0, asset.AutoTicketsBuyerConfig(), 1); err == nil {
 			t.Error("tickets bought without a network")
 		}
+		if got := asset.purchases.Load(); got != 0 {
+			t.Errorf("%d purchases counted after a refused one, want 0", got)
+		}
 		if asset.IsLocked() {
 			t.Error("the purchase did not unlock the wallet")
 		}

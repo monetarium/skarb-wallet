@@ -13,7 +13,6 @@ import (
 	"github.com/monetarium/monetarium-node/wire"
 	"github.com/monetarium/monetarium-wallet/errors"
 	"github.com/monetarium/monetarium-wallet/p2p"
-	w "github.com/monetarium/monetarium-wallet/wallet"
 
 	sharedW "github.com/monetarium/skarb-wallet/libwallet/assets/wallet"
 	"github.com/monetarium/skarb-wallet/libwallet/utils"
@@ -180,6 +179,9 @@ func TestSyncStartsAgain(t *testing.T) {
 		}
 		peer.away(false)
 		waitClosed(t, waitSynced(asset), "the sync to start again")
+		if n := asset.ConnectedPeers(); n != 1 {
+			t.Errorf("synced again with %d peers, want 1", n)
+		}
 	}
 	close(stop)
 	<-watched
@@ -287,7 +289,7 @@ func TestPeerChangeInPause(t *testing.T) {
 	})
 }
 
-// TestRestartTriedAgain: a restart that fails is tried again.
+// TestRestartTriedAgain: a restart that fails is tried again, after a longer pause.
 func TestRestartTriedAgain(t *testing.T) {
 	t.Parallel()
 	asset, peer := syncedWithPeer(t)
@@ -300,6 +302,10 @@ func TestRestartTriedAgain(t *testing.T) {
 		t.Error("no pause after a restart that failed")
 	}
 	asset.SaveUserConfigValue(sharedW.SpvPersistentPeerAddressesConfigKey, peer.addr)
+	time.Sleep(minRestartPause)
+	if !pausing(asset) {
+		t.Error("the second pause is no longer than the first")
+	}
 	waitClosed(t, waitSynced(asset), "the next try")
 	if !asset.IsSynced() {
 		t.Error("a restart that failed was not tried again")
@@ -344,14 +350,12 @@ func TestRestartWaitsForPurchase(t *testing.T) {
 func TestPurchaseCounted(t *testing.T) {
 	asset, _ := newSendAsset(t)
 	coins(t, asset, cointype.CoinTypeVAR, "1000000000")
-	if err := asset.UnlockWallet(sendPass); err != nil {
-		t.Fatal(err)
-	}
+	asset.SaveUserConfigValue(sharedW.SpendUnconfirmedConfigKey, true)
 	n := &endingBackend{publishing: make(chan struct{}), done: make(chan struct{})}
 	asset.Internal().DCR.SetNetworkBackend(n)
 	bought := make(chan error, 1)
 	go func() {
-		_, err := asset.purchaseTickets(context.Background(), &w.PurchaseTicketsRequest{Count: 1})
+		_, err := asset.PurchaseTickets(0, 1, "", sendPass, nil)
 		bought <- err
 	}()
 	select {
@@ -399,6 +403,21 @@ func TestUndiscoveredStaysOff(t *testing.T) {
 			asset.resetSyncData()
 		}
 	}
+}
+
+// TestUndiscoveredEndsOff: the same through a real sync. The state is set by hand
+// once it has completed: a first sync waits for a lost peer and ends by itself
+// only on an error.
+func TestUndiscoveredEndsOff(t *testing.T) {
+	t.Parallel()
+	asset, peer := syncedWithPeer(t)
+	asset.syncData.mu.Lock() // taken again before the sync's end reads it
+	asset.HasDiscoveredAccounts = false
+	asset.syncData.mu.Unlock()
+	peer.away(true)
+	waitFor(t, "the sync's end", func() bool { return !asset.IsConnectedToNetwork() })
+	peer.away(false)
+	staysOff(t, asset)
 }
 
 // TestRestartPause: the pause doubles up to its limit, and a run that lasted
