@@ -228,6 +228,9 @@ func TestSendNeedsCoins(t *testing.T) {
 	if got := errLine(fmt.Errorf("x: %w", libwallet.ErrTradingSwapUnsent)); !strings.Contains(got, "A swap of yours still needs these coins") {
 		t.Errorf("%q", got)
 	}
+	if got := errLine(libwallet.ErrTradingSendOut); !strings.Contains(got, "Your last send is still under way") {
+		t.Errorf("%q", got)
+	}
 }
 
 // repairLines are what each state says of BTC, whether it has the button and

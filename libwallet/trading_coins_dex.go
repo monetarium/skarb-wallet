@@ -4,12 +4,16 @@ package libwallet
 
 import (
 	"errors"
+	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"decred.org/dcrdex/client/asset"
 	"decred.org/dcrdex/client/core"
+	"decred.org/dcrdex/client/db"
+	"decred.org/dcrdex/dex"
 
 	"github.com/monetarium/skarb-wallet/libwallet/utils"
 )
@@ -149,7 +153,8 @@ func (mgr *AssetsManager) TradingCoinSendFee(symbol, address string, atoms uint6
 // even if the rate has moved since; the fee can still differ, if the wallet's
 // coins have changed. Core checks the startup passphrase, its app password. It
 // returns the transaction's ID. The send is refused with TradingCoinSendFee's
-// errors, and with ErrTradingSwapUnsent.
+// errors, and with ErrTradingSwapUnsent and ErrTradingSendOut; a SendUnclearError
+// is of this send or of one before it.
 func (mgr *AssetsManager) TradingCoinSend(symbol, address string, atoms uint64, subtract bool, rate uint64, startupPass string) (string, error) {
 	c, id, err := mgr.coinCore(symbol)
 	if err != nil {
@@ -166,11 +171,161 @@ func (mgr *AssetsManager) TradingCoinSend(symbol, address string, atoms uint64, 
 	} else if !valid {
 		return "", errors.New(utils.ErrInvalidAddress)
 	}
-	coin, err := c.SendAtFeeRate([]byte(startupPass), id, atoms, address, subtract, rate)
+	return mgr.dex.sends.send(c, id, atoms, address, subtract, rate, startupPass)
+}
+
+// TradingUnclearSend is the transaction ID of the coin's newest send that may
+// have gone out and is not checked yet, empty with none.
+func (mgr *AssetsManager) TradingUnclearSend(symbol string) (string, error) {
+	c, id, err := mgr.coinCore(symbol)
+	if err != nil {
+		return "", err
+	}
+	return mgr.dex.sends.unclear(c, id)
+}
+
+// TradingSendChecked is the user's word that they looked the transaction up.
+func (mgr *AssetsManager) TradingSendChecked(symbol, txID string) error {
+	c, id, err := mgr.coinCore(symbol)
+	if err != nil {
+		return err
+	}
+	return mgr.dex.sends.checked(c, id, txID)
+}
+
+// sendCore is what sendGuard asks of core.
+type sendCore interface {
+	SendAtFeeRate(pw []byte, assetID uint32, value uint64, address string, subtract bool, feeRate uint64) (asset.Coin, error)
+	Notifications(n int) (notes, pokes []*db.Notification, _ error)
+	AckNotes(ids []dex.Bytes)
+}
+
+// sendGuard keeps a coin's sends one at a time, and off after an unclear one.
+type sendGuard struct {
+	mu  sync.Mutex
+	out map[uint32]bool
+	// maybe is the ID of each coin's newest unclear send, empty with none: from
+	// core's notes once per start, then from the sends themselves. Reading the
+	// notes is a write to core's database, and a note may have failed to store.
+	maybe map[uint32]string
+}
+
+func (g *sendGuard) send(c sendCore, id uint32, atoms uint64, address string, subtract bool, rate uint64, pass string) (string, error) {
+	g.mu.Lock()
+	if g.out[id] {
+		g.mu.Unlock()
+		return "", ErrTradingSendOut
+	}
+	if g.out == nil {
+		g.out = make(map[uint32]bool)
+	}
+	g.out[id] = true
+	g.mu.Unlock()
+	defer func() {
+		g.mu.Lock()
+		delete(g.out, id)
+		g.mu.Unlock()
+	}()
+	if tx, err := g.unclear(c, id); err != nil {
+		return "", err
+	} else if tx != "" {
+		return "", &SendUnclearError{tx}
+	}
+	coin, err := c.SendAtFeeRate([]byte(pass), id, atoms, address, subtract, rate)
+	var maybe *asset.TxMaybeSentError
+	if errors.As(err, &maybe) { // before coreRefusal, which goes by words; core logs it
+		g.mu.Lock()
+		g.set(id, maybe.TxID)
+		g.mu.Unlock()
+		return "", &SendUnclearError{maybe.TxID}
+	}
 	if err != nil {
 		return "", coreRefusal(err)
 	}
 	return coin.TxID(), nil
+}
+
+func (g *sendGuard) unclear(c sendCore, id uint32) (string, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if tx, read := g.maybe[id]; read {
+		return tx, nil
+	}
+	notes, _, err := c.Notifications(0) // all of them
+	if err != nil {
+		return "", err
+	}
+	tx := ""
+	if sends := unclearSends(notes, id); len(sends) > 0 {
+		tx = sends[0].txID
+	}
+	g.set(id, tx)
+	return tx, nil
+}
+
+// set is called with mu held.
+func (g *sendGuard) set(id uint32, txID string) {
+	if g.maybe == nil {
+		g.maybe = make(map[uint32]string)
+	}
+	g.maybe[id] = txID
+}
+
+// forget is for core's data deleted: until then an ID stays, as core may have failed
+// to store its note.
+func (g *sendGuard) forget() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.maybe = nil
+}
+
+func (g *sendGuard) checked(c sendCore, id uint32, txID string) error {
+	notes, _, err := c.Notifications(0)
+	if err != nil {
+		return err
+	}
+	var ids []dex.Bytes
+	for _, s := range unclearSends(notes, id) {
+		if s.txID == txID {
+			ids = append(ids, s.note)
+		}
+	}
+	c.AckNotes(ids) // it only logs a failure: then the send is read as unclear again
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.maybe[id] == txID {
+		delete(g.maybe, id) // read again, for one before it
+	}
+	return nil
+}
+
+// unclearSend is core's note of a send that may have gone out.
+type unclearSend struct {
+	txID string
+	note dex.Bytes
+}
+
+// unclearWords are those of core's note, which has no field for the coin and
+// the transaction. A note keeps the words it was stored with: when core changes
+// them, add a pattern and keep this one.
+var unclearWords = regexp.MustCompile(`^Your (\S+) may have been sent, .*transaction (\S+) before`)
+
+// unclearSends are the coin's not checked yet, newest first, as core lists notes.
+func unclearSends(notes []*db.Notification, id uint32) (sends []unclearSend) {
+	for _, n := range notes {
+		if n.TopicID != core.TopicSendUnclear || n.Ack {
+			continue
+		}
+		m := unclearWords.FindStringSubmatch(n.DetailText)
+		if m == nil {
+			log.Errorf("A send that may have gone out, not read: %s", n.DetailText)
+			continue
+		}
+		if strings.EqualFold(m[1], coinSymbol(id)) {
+			sends = append(sends, unclearSend{m[2], n.Id})
+		}
+	}
+	return sends
 }
 
 // coreRefusal reads core's refusal of an amount too small to send as

@@ -120,6 +120,7 @@ type dexState struct {
 	// placing is set while core places an order, which may outlive the page
 	// that asked for it.
 	placing atomic.Bool
+	sends   sendGuard
 	// resetLogout: when a reset check with trading off last logged the core it
 	// kept out. Held under turnOn.
 	resetLogout time.Time

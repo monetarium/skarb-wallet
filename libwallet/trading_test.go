@@ -1581,8 +1581,12 @@ func TestDeleteBadTradingWallet(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The reset deletes core's data, and with it what the delete left.
+	mgr.dex.sends.set(0, "tx1")
 	if err := mgr.deleteTradingData(); err != nil {
 		t.Fatal(err)
+	}
+	if mgr.dex.sends.maybe != nil {
+		t.Error("a send to check is left after the trading data's delete")
 	}
 	if deleted, err := mgr.TradingWalletDeleted(); deleted || err != nil {
 		t.Errorf("after the trading data's delete: deleted %v, %v; want false", deleted, err)

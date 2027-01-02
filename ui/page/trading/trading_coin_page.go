@@ -45,6 +45,8 @@ type coinBackend interface {
 	TradingCoinNextAddress(symbol string) (string, error)
 	TradingCoinSendFee(symbol, address string, atoms uint64, subtract bool) (fee, rate uint64, err error)
 	TradingCoinSend(symbol, address string, atoms uint64, subtract bool, rate uint64, startupPass string) (string, error)
+	TradingUnclearSend(symbol string) (string, error)
+	TradingSendChecked(symbol, txID string) error
 	repairBackend
 }
 
@@ -59,6 +61,9 @@ type coinState struct {
 	more bool
 	// before: the page of Transactions read, as pages holds it.
 	before string
+	// unclear is the transaction ID of a send that may have gone out, on Send:
+	// it shows in place of the form until the user has checked it.
+	unclear string
 }
 
 // feeAge is how old a fee shown gets before the page asks for it again.
@@ -117,12 +122,12 @@ type CoinPage struct {
 	clearForm, clearStartup        bool
 	clearErrs                      bool // a refreshed fee: the form is good now
 
-	viewAll, copyAddr, nextAddr, prevPage, nextPage *cryptomaterial.Clickable
-	address, amount, startup                        cryptomaterial.Editor
-	max, send                                       cryptomaterial.Button
-	subtract                                        widget.Bool
-	lastInput                                       string // address, amount and subtract the fee is for
-	lastStartup                                     string
+	viewAll, copyAddr, copyTx, nextAddr, prevPage, nextPage *cryptomaterial.Clickable
+	address, amount, startup                                cryptomaterial.Editor
+	max, send, checked                                      cryptomaterial.Button
+	subtract                                                widget.Bool
+	lastInput                                               string // address, amount and subtract the fee is for
+	lastStartup                                             string
 }
 
 // NewCoinPage opens symbol's page on tab.
@@ -145,6 +150,7 @@ func newCoinPage(l *load.Load, be coinBackend, symbol, tab string) *CoinPage {
 		pages:            []string{""},
 		viewAll:          l.Theme.NewClickable(true),
 		copyAddr:         l.Theme.NewClickable(true),
+		copyTx:           l.Theme.NewClickable(true),
 		nextAddr:         l.Theme.NewClickable(true),
 		prevPage:         l.Theme.NewClickable(true),
 		nextPage:         l.Theme.NewClickable(true),
@@ -153,6 +159,7 @@ func newCoinPage(l *load.Load, be coinBackend, symbol, tab string) *CoinPage {
 		startup:          startupField(l.Theme),
 		max:              l.Theme.OutlineButton(values.String(values.StrMax)),
 		send:             l.Theme.Button(values.String(values.StrSend)),
+		checked:          l.Theme.OutlineButton(values.String(values.StrSendChecked)),
 	}
 	pg.address.Editor.SingleLine, pg.amount.Editor.SingleLine = true, true
 	pg.SelectTab(tab)
@@ -203,12 +210,23 @@ func (pg *CoinPage) refresh() {
 	if st.running {
 		st.repair = mgr.TradingWalletRepair(pg.symbol)
 	}
+	var unclearErr error
+	if st.running { // on every tab, and before a slow balance: Send must not open on an empty form
+		var tx string
+		if tx, unclearErr = mgr.TradingUnclearSend(pg.symbol); unclearErr == nil {
+			pg.mu.Lock()
+			pg.state.unclear = tx
+			pg.mu.Unlock()
+		}
+	}
 	if st.running && !walletClosed(st.repair) {
 		st.wallet, st.err = mgr.TradingCoinWallet(pg.symbol)
 		switch {
 		case st.err != nil:
 		case tab == values.StrInfo:
 			st.txs, st.err = mgr.TradingCoinTxs(pg.symbol, recentTxs, "")
+		case tab == values.StrSend:
+			st.err = unclearErr
 		case tab == values.StrTransactions:
 			// One more than shown says whether a next page exists.
 			st.txs, st.err = mgr.TradingCoinTxs(pg.symbol, txsPerPage+1, before)
@@ -228,6 +246,7 @@ func (pg *CoinPage) refresh() {
 		qr = pg.qrImage(st.wallet.Address)
 	}
 	pg.mu.Lock()
+	st.unclear = pg.state.unclear // read above, or from a send that ended since
 	pg.state = st
 	if qr != nil {
 		pg.qr, pg.qrFor = qr, st.wallet.Address
@@ -280,10 +299,18 @@ func (pg *CoinPage) HandleUserInteractions(gtx C) {
 		pg.refreshSoon()
 	}
 	if pg.copyAddr.Clicked(gtx) {
-		if addr := pg.qrAddress(); addr != "" {
-			gtx.Execute(clipboard.WriteCmd{Data: io.NopCloser(strings.NewReader(addr))})
-			pg.Toast.Notify(values.String(values.StrCopied))
-		}
+		pg.copyText(gtx, pg.qrAddress())
+	}
+	if pg.copyTx.Clicked(gtx) {
+		pg.copyText(gtx, pg.unclearSend())
+	}
+	if tx := pg.unclearSend(); pg.checked.Clicked(gtx) && tx != "" {
+		go func() {
+			if err := pg.be.TradingSendChecked(pg.symbol, tx); err != nil {
+				pg.Toast.NotifyError(errLine(err))
+			}
+			pg.refreshSoon()
+		}()
 	}
 	if pg.nextAddr.Clicked(gtx) {
 		go func() {
@@ -295,6 +322,20 @@ func (pg *CoinPage) HandleUserInteractions(gtx C) {
 	}
 	pg.repair.handle(gtx, pg.ParentWindow(), repair, pg.refreshSoon)
 	pg.handleSend(gtx)
+}
+
+func (pg *CoinPage) copyText(gtx C, text string) {
+	if text != "" {
+		gtx.Execute(clipboard.WriteCmd{Data: io.NopCloser(strings.NewReader(text))})
+		pg.Toast.Notify(values.String(values.StrCopied))
+	}
+}
+
+// unclearSend is the send to check, as last read; empty with none.
+func (pg *CoinPage) unclearSend() string {
+	pg.mu.Lock()
+	defer pg.mu.Unlock()
+	return pg.state.unclear
 }
 
 // handleSend runs the Send tab: Max, the fee estimate as the form changes, and
@@ -355,7 +396,7 @@ func (pg *CoinPage) handleSend(gtx C) {
 	}
 	// Clicked as drawn disabled, it does nothing: a send that ended since has
 	// yet to clear the form or show its error.
-	if !pg.send.Clicked(gtx) || !pg.send.Enabled() {
+	if !pg.send.Clicked(gtx) || !pg.send.Enabled() || pg.unclearSend() != "" {
 		return
 	}
 	atoms, err := parseCoinAmount(pg.amount.Editor.Text())
@@ -389,17 +430,23 @@ func (pg *CoinPage) handleSend(gtx C) {
 	pg.mu.Unlock()
 	go func() {
 		txid, startupErr, err := sendCoins(pg.be, pg.symbol, addr, atoms, subtract, quote.rate, startup)
+		var unclear *libwallet.SendUnclearError
+		maybe := errors.As(err, &unclear)
 		pg.mu.Lock()
 		pg.sending = false
 		pg.startupErr = startupErr
-		if !pg.setFieldErr(err) && err != nil {
+		if maybe {
+			pg.state.unclear = unclear.TxID
+		} else if !pg.setFieldErr(err) && err != nil {
 			pg.sendErr = errLine(err)
 		}
-		pg.clearForm = txid != ""
+		pg.clearForm = txid != "" || maybe
 		pg.clearStartup = true // each send asks for it again, as a VAR send does
 		pg.mu.Unlock()
 		if txid != "" {
 			pg.Toast.Notify(values.String(values.StrTxSent))
+		} else if maybe { // the page may be gone
+			pg.Toast.NotifyError(values.String(values.StrSendUnclearTitle))
 		}
 		pg.refreshSoon()
 	}()
@@ -631,6 +678,9 @@ func errLine(err error) string {
 	if errors.Is(err, libwallet.ErrTradingSwapUnsent) {
 		return values.String(values.StrSwapNeedsCoins)
 	}
+	if errors.Is(err, libwallet.ErrTradingSendOut) {
+		return values.String(values.StrSendOut)
+	}
 	line := values.TranslateErr(err.Error())
 	if line != err.Error() {
 		return line
@@ -702,7 +752,31 @@ func (pg *CoinPage) layoutReceive(gtx C) D {
 	)
 }
 
+// layoutUnclear is Send while the transaction tx may have gone out.
+func (pg *CoinPage) layoutUnclear(gtx C, tx string) D {
+	gap := layout.Rigid(layout.Spacer{Height: values.MarginPadding12}.Layout)
+	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+		layout.Rigid(pg.heading(values.String(values.StrSendUnclearTitle))),
+		layout.Rigid(pg.Theme.Body1(values.StringF(values.StrSendUnclear, pg.symbol)).Layout),
+		gap,
+		layout.Rigid(pg.Theme.Body2(values.String(values.StrTransactionID)).Layout),
+		layout.Rigid(pg.Theme.Body1(tx).Layout),
+		gap,
+		layout.Rigid(func(gtx C) D {
+			return pg.copyTx.Layout(gtx, pg.Theme.Body2(values.String(values.StrCopy)).Layout)
+		}),
+		gap,
+		layout.Rigid(func(gtx C) D {
+			gtx.Constraints.Min.X = 0 // as wide as its text
+			return pg.checked.Layout(gtx)
+		}),
+	)
+}
+
 func (pg *CoinPage) layoutSend(gtx C) D {
+	if tx := pg.unclearSend(); tx != "" {
+		return pg.layoutUnclear(gtx, tx)
+	}
 	fee, sendErr := pg.sendLines()
 	gap := layout.Rigid(layout.Spacer{Height: values.MarginPadding12}.Layout)
 	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,

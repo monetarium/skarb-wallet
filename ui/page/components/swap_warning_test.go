@@ -165,7 +165,8 @@ func TestWhatIsOpen(t *testing.T) {
 		nothing, awake bool
 	}{
 		{openSwaps{}, true, false}, {openSwaps{orders: 1}, false, false}, {openSwaps{matches: match}, false, true},
-		{openSwaps{matches: match, orders: 1}, false, true}, {openSwaps{matches: held}, false, true}, {openSwaps{unloaded: []string{"BTC"}}, false, false},
+		{openSwaps{matches: match, orders: 1}, false, true}, {openSwaps{matches: held}, false, true}, {openSwaps{matches: []libwallet.ActiveMatch{{MaySleep: true}}}, false, false},
+		{openSwaps{matches: []libwallet.ActiveMatch{{MaySleep: true}, {}}}, false, true}, {openSwaps{unloaded: []string{"BTC"}}, false, false},
 	} {
 		if nothing, awake := NothingOpen(c), SwapsActive(c.OpenTrades()); nothing != c.nothing || awake != c.awake {
 			t.Errorf("%d matches, %d orders, not loaded %v: nothing open %v, awake %v", len(c.matches), c.orders, c.unloaded, nothing, awake)

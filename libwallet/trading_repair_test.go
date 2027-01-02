@@ -1147,3 +1147,66 @@ func TestRepairHoldOff(t *testing.T) {
 		close(busy)
 	}
 }
+
+// TestUnsentSwapsSibling: a match with no swap yet, in an order whose swap before
+// it is on record and not sent, needs no restart: core looks for that one's change.
+func TestUnsentSwapsSibling(t *testing.T) {
+	made := &core.Match{Active: true, Status: order.MakerSwapCast, Swap: &core.Coin{StringID: "s"}, MatchID: []byte{1}}
+	next := &core.Match{Active: true, MatchID: []byte{2}}
+	ord := &core.Order{BaseID: mon.BipID, QuoteID: btc.BipID, Matches: []*core.Match{made, next}} // a buy pays in BTC
+	apart := &core.Match{Active: true, MatchID: []byte{3}}
+	orders := map[string][]*core.Order{"host": {ord}}
+	if got := unsentSwaps(orders, btc.BipID); !slices.Equal(got, []string{next.MatchID.String()}) {
+		t.Errorf("the swap before is sent: %v", got)
+	}
+	made.SwapUnsent = true
+	if got := unsentSwaps(orders, btc.BipID); len(got) != 0 {
+		t.Errorf("the swap before is not sent: %v", got)
+	}
+	orders["host"] = append(orders["host"], &core.Order{BaseID: mon.BipID, QuoteID: btc.BipID, Matches: []*core.Match{apart}})
+	if got := unsentSwaps(orders, btc.BipID); !slices.Equal(got, []string{apart.MatchID.String()}) {
+		t.Errorf("another order's: %v", got)
+	}
+	orders["host"] = orders["host"][:1]
+	made.Active = false
+	if got := unsentSwaps(orders, btc.BipID); !slices.Equal(got, []string{next.MatchID.String()}) {
+		t.Errorf("the match before is over: %v", got)
+	}
+	made.Active = true
+	// Core sets such a swap's coins aside at a tick, once the scan has found them.
+	var r repairState
+	stub := &repairCoreStub{st: walletAt(5, 3, false), orders: orders["host"]}
+	spend := func(when string, id uint32, want error) {
+		t.Helper()
+		if err := r.spendable(stub, id); !errors.Is(err, want) {
+			t.Errorf("%s: a send %v, want %v", when, err, want)
+		}
+	}
+	spend("no repair", btc.BipID, nil)
+	r.setRepaired(btc.BipID, nil)
+	r.setRepaired(ltc.BipID, nil)
+	spend("during the scan", btc.BipID, ErrTradingSwapUnsent)
+	spend("the other coin", ltc.BipID, nil)
+	ord.Matches = []*core.Match{{Active: true, Status: order.MakerSwapCast, Swap: made.Swap, MatchID: []byte{4}}, made}
+	spend("not sent, after one that is", btc.BipID, ErrTradingSwapUnsent)
+	ord.Matches = []*core.Match{made, next}
+	made.Revoked = true
+	spend("revoked", btc.BipID, nil)
+	made.Revoked = false
+	made.SwapUnsent = false
+	spend("sent", btc.BipID, nil)
+	made.SwapUnsent = true
+	ord.Sell = true
+	spend("a sell pays in VAR", btc.BipID, nil)
+	ord.Sell = false
+	stub.ordersErr = errors.New("database")
+	spend("orders not read", btc.BipID, stub.ordersErr)
+	stub.ordersErr = nil
+	for range syncedLooks {
+		r.look(btc.BipID, walletAt(9, 3, true), true)
+	}
+	spend("synced", btc.BipID, nil)
+	if got := r.state(stub, btc.BipID); got != RepairNone { // core needs no restart for it
+		t.Errorf("synced: state %v", got)
+	}
+}

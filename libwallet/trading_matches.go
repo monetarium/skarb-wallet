@@ -23,4 +23,7 @@ type ActiveMatch struct {
 	OnHold string
 	// Repairable: that wallet can be repaired. Else only a restart helps.
 	Repairable bool
+	// MaySleep: nothing of the match is urgent. Its swap never got out, and Skarb
+	// has only its coins to give back.
+	MaySleep bool
 }

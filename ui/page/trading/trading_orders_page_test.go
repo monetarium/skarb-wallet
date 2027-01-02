@@ -547,6 +547,7 @@ func TestMatchRows(t *testing.T) {
 		libwallet.NoteMatchRefused:       "A match was refused: it did not fit the order, or this computer's clock is wrong.",
 		libwallet.NoteRedemptionError:    "Skarb could not redeem the counterparty's swap yet. Keep Skarb running and online: it tries again by itself. After the “Redeem by” time you can lose these coins.",
 		libwallet.NoteSwapSendError:      "Your swap could not be sent. Keep Skarb running and online. If it is not sent in time, the match fails and your VARDEX account can get a strike.",
+		libwallet.MatchSwapUnsent:        "The match failed, and it is not known if your swap was sent. Once its refund time has passed and the LTC wallet has synced, Skarb gives your coins back. The order can stay open for up to 15 days after that time.",
 		libwallet.NoteMatchRecoveryError: "Skarb could not check the counterparty's swap after the restart, so this swap is on hold. Left too long, it can lose coins. Restart Skarb to try again.",
 	} {
 		if got := noteText(topic, "LTC"); got != want {
@@ -565,7 +566,7 @@ func TestMatchRows(t *testing.T) {
 			}
 		}
 		for _, topic := range []libwallet.OrderTopic{libwallet.NoteSwapSpent, libwallet.NoteRefundFailure, libwallet.NoteAuditRefused, libwallet.NoteMatchRefused,
-			libwallet.NoteRedemptionError, libwallet.NoteSwapSendError, libwallet.NoteMatchRecoveryError} {
+			libwallet.NoteRedemptionError, libwallet.NoteSwapSendError, libwallet.MatchSwapUnsent, libwallet.NoteMatchRecoveryError} {
 			if text := noteText(topic, "BTC"); text == "" || seen[text] {
 				t.Errorf("%s: %v reads %q", lang, topic, text)
 			}
@@ -606,6 +607,54 @@ func TestOrderOpened(t *testing.T) {
 	changed()
 	if got := drawn(); !slices.Contains(got, unconfirmed) || !slices.Contains(got, failed) {
 		t.Errorf("with its notes: %q", got)
+	}
+}
+
+// TestOrderOpenedUnsent: an opened order says what comes of a swap on record that
+// is not known as sent, before the match fails and after, beside another match and
+// with no note of core's.
+func TestOrderOpenedUnsent(t *testing.T) {
+	past, later := time.Now().Add(-time.Hour), time.Now().Add(5*time.Hour)
+	const (
+		trying = "Your swap could not be sent. Keep Skarb running and online. If it is not sent in time, the match fails and your VARDEX account can get a strike."
+		failed = "The match failed, and it is not known if your swap was sent. Once its refund time has passed and the BTC wallet has synced, Skarb gives your coins back. The order can stay open for up to 15 days after that time."
+	)
+	sent := libwallet.TradingMatch{ID: "aaaaaaaaaa", Maker: true, Active: true, Rate: 123, Qty: 200e8, Swap: "s", RefundFrom: later}
+	unsent := func(maker, revoked bool, from time.Time) libwallet.TradingMatch {
+		m := libwallet.TradingMatch{ID: "bbbbbbbbbb", Maker: maker, Active: true, Revoked: revoked, Rate: 123, Qty: 200e8, Swap: "u", SwapUnsent: true, RefundFrom: from}
+		if !maker {
+			m.CounterSwap = "c"
+		}
+		return m
+	}
+	for _, c := range []struct {
+		name         string
+		m            libwallet.TradingMatch
+		line, not    string
+		refundFromOn bool
+	}{
+		{"maker's", unsent(true, false, later), trying, failed, true},
+		{"taker's", unsent(false, false, later), trying, failed, true},
+		{"maker's, failed", unsent(true, true, later), failed, trying, true},
+		{"taker's, failed, past its refund time", unsent(false, true, past), failed, trying, false},
+	} {
+		f := &fakeMyOrders{open: []libwallet.TradingOrder{{ID: "one", Base: "VAR", Quote: "BTC", Rate: 123, Qty: 600e8, Matches: []libwallet.TradingMatch{sent, c.m}}}}
+		pg := ordersPage(t, f)
+		pg.refresh()
+		drawn := func() []string { ordersFrame(pg); return drawnText(pg, 900) }
+		if got := drawn(); slices.Contains(got, c.line) {
+			t.Errorf("%s: the line before a click: %q", c.name, got)
+		}
+		pg.rowClick("one").Click()
+		got := drawn()
+		if !inOrder(got, c.line, "MATCH 1 OF 2", "MATCH 2 OF 2") || slices.Contains(got, c.not) {
+			t.Errorf("%s: %q", c.name, got)
+		}
+		second := got[max(slices.Index(got, "MATCH 2 OF 2"), 0):]
+		if slices.Contains(second, "Your refund from") != c.refundFromOn {
+			t.Errorf("%s: a refund time %v, want %v: %q", c.name, !c.refundFromOn, c.refundFromOn, second)
+		}
+		pg.OnNavigatedFrom()
 	}
 }
 

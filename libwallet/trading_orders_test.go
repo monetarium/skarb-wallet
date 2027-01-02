@@ -382,6 +382,8 @@ func TestMatchStateLines(t *testing.T) {
 				m.CounterRedeem = coin("cr")
 			case "refund":
 				m.Refund = coin("rf")
+			case "unsent":
+				m.SwapUnsent = true
 			}
 		}
 		return m
@@ -413,6 +415,10 @@ func TestMatchStateLines(t *testing.T) {
 		{"taker's refund", rec(tk, order.TakerSwapCast, true, true, "swap counterswap refund"), MatchRefundSent},
 		{"taker's, confirmed", rec(tk, order.TakerSwapCast, false, true, "swap counterswap refund"), MatchRefunded},
 		{"maker's refund", rec(mk, order.MakerSwapCast, false, true, "swap refund"), MatchRefunded},
+		{"maker's swap not sent", rec(mk, order.MakerSwapCast, true, false, "swap unsent"), MatchMatched},
+		{"taker's swap not sent", rec(tk, order.TakerSwapCast, true, false, "swap counterswap unsent"), MatchTheirSwap},
+		{"not sent, revoked", rec(tk, order.TakerSwapCast, true, true, "swap counterswap unsent"), MatchRevoked},
+		{"not sent, but redeemed", rec(tk, order.MakerRedeemed, true, true, "swap counterswap counterredeem unsent"), MatchTheyRedeemed},
 	} {
 		m := tradingMatch(dex.Mainnet, c.m)
 		if got := m.State(nil); got != c.want {
@@ -437,6 +443,10 @@ func TestMatchStateLines(t *testing.T) {
 		{"maker, revoked before the taker's swap", rec(mk, order.MakerSwapCast, true, true, "swap"), at, none, h(20)},
 		{"taker's refund sent", rec(tk, order.TakerSwapCast, true, true, "swap counterswap refund"), h(9), h(20), none},
 		{"over", rec(mk, order.MatchConfirmed, false, false, "swap counterswap redeem"), at, none, none},
+		// Its coins are held until then, and it can be out.
+		{"swap not sent", rec(mk, order.MakerSwapCast, true, false, "swap unsent"), at, h(7), h(20)},
+		// By then core has mostly given its coins back.
+		{"swap not sent, past the refund's time", rec(tk, order.TakerSwapCast, true, true, "swap counterswap unsent"), h(9), h(20), none},
 	} {
 		m := tradingMatch(dex.Mainnet, c.m)
 		if by, from := m.Times(c.now); !by.Equal(c.redeemBy) || !from.Equal(c.refundAt) {
@@ -506,6 +516,7 @@ func TestOrderNotes(t *testing.T) {
 		return TradingMatch{ID: matchID.String(), Maker: maker, Active: active, Revoked: revoked, Swap: swap, CounterSwap: counter,
 			Redeem: redeem, CounterRedeem: counterRedeem, Refund: refundCoin, RedeemBy: at.Add(20 * time.Hour), RefundFrom: at.Add(8 * time.Hour)}
 	}
+	unsent := func(m TradingMatch) TradingMatch { m.SwapUnsent = true; return m }
 	coreStarted.Store(time.Now().UnixMilli())
 	waits := mk(false, true, true, "s", "c", "", "", "")
 	ahead := mk(true, true, false, "s", "c", "", "", "")
@@ -516,6 +527,9 @@ func TestOrderNotes(t *testing.T) {
 	aheadNoSwap.CounterSwap = ""
 	early := waits
 	early.RefundFrom = time.Now().Add(time.Hour)
+	aheadTaker, aheadMaker := early, early
+	aheadTaker.Revoked, aheadMaker.Revoked = false, false
+	aheadMaker.Maker, aheadMaker.CounterSwap = true, ""
 	for _, c := range []struct {
 		name  string
 		notes []OrderTopic
@@ -556,6 +570,15 @@ func TestOrderNotes(t *testing.T) {
 		{"taker's not sent", []OrderTopic{NoteSwapSendError}, mk(false, true, false, "", "c", "", "", ""), []OrderTopic{NoteSwapSendError}},
 		{"sent", []OrderTopic{NoteSwapSendError}, mk(true, true, false, "s", "", "", "", ""), nil},
 		{"revoked", []OrderTopic{NoteSwapSendError}, mk(true, false, true, "", "", "", "", ""), nil},
+		// On record and not known as sent: told with no note too, as after a kill.
+		{"maker's on record, not sent", nil, unsent(aheadMaker), []OrderTopic{NoteSwapSendError}},
+		{"taker's, with a note", []OrderTopic{NoteSwapSendError}, unsent(aheadTaker), []OrderTopic{NoteSwapSendError}},
+		{"past its time, core has not looked", []OrderTopic{NoteSwapSendError}, unsent(mk(false, true, false, "s", "c", "", "", "")), []OrderTopic{MatchSwapUnsent}},
+		{"the same, revoked before its lock time", []OrderTopic{NoteSwapSendError}, unsent(early), []OrderTopic{MatchSwapUnsent}},
+		{"past it, the refund sent", nil, unsent(mk(false, true, true, "s", "c", "", "", refund)), nil},
+		{"past it, no refund to fail", []OrderTopic{NoteRefundFailure, NoteSwapSpent}, unsent(waits), []OrderTopic{MatchSwapUnsent}},
+		{"not sent, but redeemed", nil, unsent(mk(false, true, true, "s", "c", "", "cr", "")), nil},
+		{"given up", nil, unsent(mk(true, false, true, "s", "", "", "", "")), nil},
 	} {
 		o := TradingOrder{ID: id, Matches: []TradingMatch{c.m}}
 		all := noted(c.notes...)
@@ -569,6 +592,25 @@ func TestOrderNotes(t *testing.T) {
 	}
 
 	now := time.Now()
+	for _, c := range []struct {
+		name  string
+		notes []OrderTopic
+		of    []TradingMatch
+		want  []OrderTopic
+	}{
+		{"the second not sent", nil, []TradingMatch{mk(true, true, false, "s", "", "", "", ""), unsent(aheadMaker)}, []OrderTopic{NoteSwapSendError}},
+		{"one can still be sent, one failed", nil, []TradingMatch{unsent(aheadMaker), unsent(waits)}, []OrderTopic{NoteSwapSendError, MatchSwapUnsent}},
+		{"one on record, one not made", []OrderTopic{NoteSwapSendError}, []TradingMatch{unsent(aheadMaker), mk(true, true, false, "", "", "", "", "")}, []OrderTopic{NoteSwapSendError}},
+	} {
+		o := TradingOrder{ID: id, Matches: c.of}
+		if got := o.Lines(orderNotes(noted(c.notes...), id), now); !slices.Equal(got, c.want) {
+			t.Errorf("%s: %v, want %v", c.name, got, c.want)
+		}
+	}
+	notRun := TradingOrder{Past: true, Matches: []TradingMatch{unsent(aheadMaker)}}
+	if got := notRun.Lines(nil, now); len(got) != 0 {
+		t.Errorf("not sent, in an order core does not run: %v", got)
+	}
 	stuck := TradingOrder{Matches: []TradingMatch{mk(false, true, true, "s", "c", "", "cr", "")}}
 	recovery := orderNotes([]*db.Notification{coreNote(t, core.TopicMatchRecoveryError, now.Add(time.Minute), texts(id)[NoteMatchRecoveryError]...)}, id)
 	if got := stuck.Lines(recovery, now); !slices.Equal(got, []OrderTopic{NoteMatchRecoveryError}) {
@@ -912,6 +954,7 @@ func TestOrderCalls(t *testing.T) {
 		}
 	}
 	save(coreNote(t, core.TopicRefundFailure, now.Add(-time.Hour), "1", "BTC", id))
+	save(coreNote(t, core.TopicSendUnclear, now.Add(-time.Hour), "ltc", "tx2"))
 	for i := range penaltyNotes + 1 {
 		save(coreNote(t, core.TopicRefundFailure, now.Add(time.Duration(i)*time.Second), "1", "BTC", "another"))
 	}
@@ -919,9 +962,22 @@ func TestOrderCalls(t *testing.T) {
 	stop()
 	store.Run(ctx) // closes it
 
+	mgr.dex.sends.set(btc.BipID, "tx1") // core could not store its note
 	begun := time.Now().UnixMilli()
 	if _, err := mgr.startDEX(); err != nil {
 		t.Fatal(err)
+	}
+	if tx, err := mgr.TradingUnclearSend("BTC"); tx != "tx1" || err != nil {
+		t.Errorf("a send to check, once core started again: %q, %v", tx, err)
+	}
+	if tx, err := mgr.TradingUnclearSend("LTC"); tx != "tx2" || err != nil {
+		t.Errorf("a send to check from core's database, behind %d later notes: %q, %v", penaltyNotes+1, tx, err)
+	}
+	if err := mgr.TradingSendChecked("LTC", "tx2"); err != nil {
+		t.Error(err)
+	}
+	if tx, err := mgr.TradingUnclearSend("LTC"); tx != "" || err != nil {
+		t.Errorf("once checked: %q, %v", tx, err)
 	}
 	if at := coreStarted.Load(); at < begun || at > time.Now().UnixMilli() {
 		t.Errorf("the client's start is kept as %d, not between %d and now", at, begun)

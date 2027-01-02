@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"decred.org/dcrdex/client/asset/btc"
+	"decred.org/dcrdex/client/asset/mon"
 	"decred.org/dcrdex/client/core"
 	"decred.org/dcrdex/dex"
 	"decred.org/dcrdex/dex/order"
@@ -51,6 +53,37 @@ func TestOwnStepDue(t *testing.T) {
 			if ownStepDue(&core.Match{Side: side, Status: st, Revoked: true}) {
 				t.Errorf("%s at %s, revoked: due", side, st)
 			}
+		}
+	}
+	for side, st := range map[order.MatchSide]order.MatchStatus{order.Maker: order.MakerSwapCast, order.Taker: order.TakerSwapCast} {
+		for at := order.NewlyMatched; at <= order.MatchConfirmed; at++ {
+			if got, want := ownStepDue(&core.Match{Side: side, Status: at, SwapUnsent: true}), due[side][at] || at == st; got != want {
+				t.Errorf("%s at %s, swap on record and not sent: due %v, want %v", side, at, got, want)
+			}
+		}
+		if ownStepDue(&core.Match{Side: side, Status: st, SwapUnsent: true, Revoked: true}) {
+			t.Errorf("%s, the same, revoked: due", side)
+		}
+	}
+}
+
+// TestOnlyRedeemLeftUnsent: a swap on record that is not known as sent still
+// needs its wallet, until the maker's redeem shows that it was out.
+func TestOnlyRedeemLeftUnsent(t *testing.T) {
+	swap := &core.Coin{StringID: "s"}
+	for _, c := range []struct {
+		name string
+		m    core.Match
+		want bool
+	}{
+		{"sent", core.Match{Status: order.TakerSwapCast}, true},
+		{"not sent", core.Match{Status: order.TakerSwapCast, SwapUnsent: true}, false},
+		{"not sent, revoked", core.Match{Status: order.TakerSwapCast, SwapUnsent: true, Revoked: true}, false},
+		{"the maker redeemed it", core.Match{Status: order.MakerRedeemed, SwapUnsent: true}, true},
+	} {
+		c.m.Active, c.m.Swap = true, swap
+		if got := onlyRedeemLeft([]*core.Match{&c.m}); got != c.want {
+			t.Errorf("%s: %v, want %v", c.name, got, c.want)
 		}
 	}
 }
@@ -102,6 +135,82 @@ func TestActiveMatchRows(t *testing.T) {
 		if got[i] != want[i] {
 			t.Errorf("row %d: %+v, want %+v", i, got[i], want[i])
 		}
+	}
+}
+
+// TestMaySleep: the computer may sleep only with a swap that never got out, as far
+// as Skarb knows, and that core will only give back the coins of.
+func TestMaySleep(t *testing.T) {
+	at := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+	past := at.Add(21 * time.Hour) // past the maker's lock time
+	open := &core.WalletState{Running: true, Open: true, Synced: true, PeerCount: 1}
+	for _, c := range []struct {
+		name   string
+		change func(m *core.Match, st *core.WalletState, now *time.Time)
+		want   bool
+	}{
+		{"never got out", func(*core.Match, *core.WalletState, *time.Time) {}, true},
+		{"sent", func(m *core.Match, _ *core.WalletState, _ *time.Time) { m.SwapUnsent = false }, false},
+		{"not revoked", func(m *core.Match, _ *core.WalletState, _ *time.Time) { m.Revoked = false }, false},
+		{"before its lock time", func(_ *core.Match, _ *core.WalletState, now *time.Time) { *now = at.Add(19 * time.Hour) }, false},
+		{"redeemed", func(m *core.Match, _ *core.WalletState, _ *time.Time) { m.Status = order.MakerRedeemed }, false},
+		{"redeemed by both", func(m *core.Match, _ *core.WalletState, _ *time.Time) { m.Status = order.MatchComplete }, false},
+		{"taker, past their lock times", func(m *core.Match, _ *core.WalletState, _ *time.Time) {
+			m.Side, m.Status = order.Taker, order.TakerSwapCast
+		}, true},
+		// It may be out after all, and the maker's swap be the user's to redeem.
+		{"taker, before the maker's", func(m *core.Match, _ *core.WalletState, now *time.Time) {
+			m.Side, m.Status, *now = order.Taker, order.TakerSwapCast, at.Add(19*time.Hour)
+		}, false},
+		{"refund sent", func(m *core.Match, _ *core.WalletState, _ *time.Time) { m.Refund = &core.Coin{StringID: "f"} }, false},
+		{"wallet with no peer", func(_ *core.Match, st *core.WalletState, _ *time.Time) { st.PeerCount = 0 }, false},
+		{"wallet not synced", func(_ *core.Match, st *core.WalletState, _ *time.Time) { st.Synced = false }, false},
+		{"wallet locked", func(_ *core.Match, st *core.WalletState, _ *time.Time) { st.Open = false }, false},
+	} {
+		m := &core.Match{Active: true, Revoked: true, SwapUnsent: true, Side: order.Maker, Status: order.MakerSwapCast, Swap: &core.Coin{StringID: "s"}, Stamp: uint64(at.UnixMilli())}
+		st, now := *open, past
+		c.change(m, &st, &now)
+		o := &core.Order{BaseID: mon.BipID, QuoteID: btc.BipID, BaseSymbol: "var", QuoteSymbol: "btc", ReadyToTick: true, Matches: []*core.Match{m}}
+		state := func(id uint32) *core.WalletState { // a buy pays in BTC
+			if id == btc.BipID {
+				return &st
+			}
+			return open
+		}
+		rows := activeMatchRows(dex.Mainnet, map[string][]*core.Order{"host": {o}}, now, state)
+		if len(rows) != 1 || rows[0].MaySleep != c.want {
+			t.Errorf("%s: %+v, want may sleep %v", c.name, rows, c.want)
+		}
+		if rows := activeMatchRows(dex.Mainnet, map[string][]*core.Order{"host": {o}}, now, nil); rows[0].MaySleep {
+			t.Errorf("%s: no wallet state read, and it may sleep", c.name)
+		}
+	}
+	// A sell pays in VAR.
+	m := &core.Match{Active: true, Revoked: true, SwapUnsent: true, Side: order.Maker, Status: order.MakerSwapCast, Swap: &core.Coin{StringID: "s"}, Stamp: uint64(at.UnixMilli())}
+	o := &core.Order{BaseID: mon.BipID, QuoteID: btc.BipID, BaseSymbol: "var", QuoteSymbol: "btc", Sell: true, ReadyToTick: true, Matches: []*core.Match{m}}
+	for _, syncs := range []uint32{mon.BipID, btc.BipID} {
+		rows := activeMatchRows(dex.Mainnet, map[string][]*core.Order{"host": {o}}, past, func(id uint32) *core.WalletState {
+			st := *open
+			st.Synced = id != syncs
+			return &st
+		})
+		if len(rows) != 1 || rows[0].MaySleep != (syncs == btc.BipID) {
+			t.Errorf("a sell, coin %d not synced: %+v", syncs, rows)
+		}
+	}
+	locked := func(which uint32) func(uint32) *core.WalletState {
+		return func(id uint32) *core.WalletState {
+			st := *open
+			st.Open = id != which
+			return &st
+		}
+	}
+	if rows := activeMatchRows(dex.Mainnet, map[string][]*core.Order{"host": {o}}, past, locked(mon.BipID)); len(rows) != 1 || rows[0].MaySleep {
+		t.Errorf("a sell, VAR locked: %+v", rows)
+	}
+	o.ReadyToTick = false
+	if rows := activeMatchRows(dex.Mainnet, map[string][]*core.Order{"host": {o}}, past, locked(btc.BipID)); len(rows) != 1 || rows[0].MaySleep || rows[0].OnHold == "" {
+		t.Errorf("a sell on hold for BTC: %+v", rows)
 	}
 }
 

@@ -454,8 +454,11 @@ func matchPath(m *libwallet.TradingMatch) []libwallet.MatchState {
 
 // noteText is the line of a topic on an order; coin is that of the user's swap.
 func noteText(topic libwallet.OrderTopic, coin string) string {
-	if topic == libwallet.NoteSwapSpent {
+	switch topic {
+	case libwallet.NoteSwapSpent:
 		return values.StringF(values.StrNoteSwapSpent, coin)
+	case libwallet.MatchSwapUnsent:
+		return values.StringF(values.StrNoteSwapUnsent, coin)
 	}
 	return values.String(map[libwallet.OrderTopic]string{
 		libwallet.NoteRefundFailure:      values.StrNoteRefundFailure,

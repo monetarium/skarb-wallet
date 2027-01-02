@@ -3,6 +3,7 @@
 package libwallet
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"slices"
@@ -10,8 +11,11 @@ import (
 	"time"
 
 	"decred.org/dcrdex/client/asset"
+	"decred.org/dcrdex/client/asset/btc"
+	"decred.org/dcrdex/client/asset/ltc"
 	"decred.org/dcrdex/client/core"
 	"decred.org/dcrdex/client/db"
+	"decred.org/dcrdex/dex"
 )
 
 // TestTradingCoinsNoCore: with no DEX client running, the pages are every
@@ -42,6 +46,12 @@ func TestTradingCoinsNoCore(t *testing.T) {
 	}
 	if err := try(func() error { _, _, err := mgr.TradingCoinSendFee("BTC", "addr", 1, false); return err }); !errors.Is(err, ErrTradingNotRunning) {
 		t.Errorf("no core: fee %v, want not running", err)
+	}
+	if err := try(func() error { _, err := mgr.TradingUnclearSend("BTC"); return err }); !errors.Is(err, ErrTradingNotRunning) {
+		t.Errorf("no core: a send to check %v, want not running", err)
+	}
+	if err := try(func() error { return mgr.TradingSendChecked("BTC", "tx1") }); !errors.Is(err, ErrTradingNotRunning) {
+		t.Errorf("no core: a send checked %v, want not running", err)
 	}
 	if err := try(func() error { _, err := mgr.TradingCoinWallet("VAR"); return err }); !errors.Is(err, ErrTradingNotAvailable) {
 		t.Errorf("VAR: wallet read %v, want refused", err)
@@ -245,4 +255,280 @@ func TestCoinTxPage(t *testing.T) {
 			t.Errorf("%d after %q: %v, %v; want %v", c.n, c.before, ids, err, c.want)
 		}
 	}
+}
+
+// TestUnclearSend: core's note of a send that may have gone out, in core's own
+// words, is read for its coin until it is checked, the newest first.
+func TestUnclearSend(t *testing.T) {
+	at := time.Now()
+	note := func(coin, tx string, age time.Duration) *db.Notification {
+		return coreNote(t, core.TopicSendUnclear, at.Add(-age), coin, tx)
+	}
+	acked := note("btc", "tx0", 0)
+	acked.Ack = true
+	notes := []*db.Notification{
+		acked, note("ltc", "tx1", time.Minute), note("btc", "tx2", 2*time.Minute), note("btc", "tx3", time.Hour),
+		coreNote(t, core.TopicSendError, at, "btc", "tx9"),
+	}
+	other := *note("btc", "tx8", 0)
+	other.DetailText = "in words of another version" // left out, and not the end of the list
+	notes = append(notes[:1:1], append([]*db.Notification{&other}, notes[1:]...)...)
+	topic := *note("btc", "tx7", 0)
+	topic.TopicID = core.TopicSendError // by the topic, not by the words alone
+	notes = append(notes, &topic)
+	for _, n := range notes {
+		n.Id = n.ID()
+	}
+	for _, c := range []struct {
+		id   uint32
+		want []string
+	}{{btc.BipID, []string{"tx2", "tx3"}}, {ltc.BipID, []string{"tx1"}}} {
+		var got []string
+		for _, u := range unclearSends(notes, c.id) {
+			got = append(got, u.txID)
+		}
+		if !slices.Equal(got, c.want) {
+			t.Fatalf("%s: %v, want %v", coinSymbol(c.id), got, c.want)
+		}
+	}
+	if got := unclearSends(notes, btc.BipID)[1].note; !bytes.Equal(got, notes[4].Id) {
+		t.Errorf("tx3's note: %s, want %s", got, notes[4].Id)
+	}
+}
+
+// sendStub is core for a send.
+type sendStub struct {
+	notes   []*db.Notification
+	noteErr error
+	reads   int
+	send    func() (asset.Coin, error)
+	sends   int
+	reading func()   // at each read of the notes
+	args    []string // of each send
+	noAck   bool     // core fails to store it
+}
+
+func (s *sendStub) Notifications(int) ([]*db.Notification, []*db.Notification, error) {
+	s.reads++
+	if s.reading != nil {
+		s.reading()
+	}
+	return s.notes, nil, s.noteErr
+}
+
+func (s *sendStub) AckNotes(ids []dex.Bytes) {
+	for _, n := range s.notes {
+		n.Ack = n.Ack || !s.noAck && slices.ContainsFunc(ids, func(id dex.Bytes) bool { return bytes.Equal(id, n.Id) })
+	}
+}
+
+func (s *sendStub) SendAtFeeRate(pass []byte, id uint32, atoms uint64, address string, subtract bool, rate uint64) (asset.Coin, error) {
+	s.sends++
+	s.args = append(s.args, fmt.Sprintf("%s %d %d %s %v %d", pass, id, atoms, address, subtract, rate))
+	return s.send()
+}
+
+// TestSendGuard: after a send that may have gone out nothing more of the coin
+// is sent until the user has checked it, and never two at a time.
+func TestSendGuard(t *testing.T) {
+	unclear := &asset.TxMaybeSentError{TxID: "tx1", Err: errors.New("the output is dust")}
+	stub := &sendStub{send: func() (asset.Coin, error) { return nil, unclear }}
+	var g sendGuard
+	do := func(id uint32) error { _, err := g.send(stub, id, 1, "addr", false, 5, "pass"); return err }
+	wantUnclear := func(when string, err error, tx string) {
+		t.Helper()
+		var got *SendUnclearError
+		if !errors.As(err, &got) || got.TxID != tx {
+			t.Errorf("%s: %v, want %s unclear", when, err, tx)
+		}
+	}
+	wantUnclear("the send", do(btc.BipID), "tx1")
+	// Core could not store its note.
+	wantUnclear("again", do(btc.BipID), "tx1")
+	if stub.sends != 1 {
+		t.Fatalf("%d sends, want 1", stub.sends)
+	}
+	// After a restart, by core's note alone.
+	g = sendGuard{}
+	n := coreNote(t, core.TopicSendUnclear, time.Now(), "btc", "tx1")
+	n.Id = n.ID()
+	stub.notes = []*db.Notification{n}
+	wantUnclear("after a restart", do(btc.BipID), "tx1")
+	if tx, err := g.unclear(stub, btc.BipID); tx != "tx1" || err != nil {
+		t.Errorf("read: %q, %v", tx, err)
+	}
+	stub.send = func() (asset.Coin, error) { return nil, asset.ErrInsufficientBalance }
+	if err := do(ltc.BipID); !errors.Is(err, ErrTradingInsufficientFunds) {
+		t.Errorf("another coin's send: %v", err)
+	}
+	if err := g.checked(stub, btc.BipID, "tx1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := do(btc.BipID); !errors.Is(err, ErrTradingInsufficientFunds) {
+		t.Errorf("once checked: %v", err)
+	}
+
+	if n := stub.reads; do(btc.BipID) == nil || stub.reads != n {
+		t.Error("core's notes, a write to its database, are read again for a coin already read")
+	}
+	g = sendGuard{}
+	stub.noteErr = errors.New("disk")
+	if err := do(btc.BipID); !errors.Is(err, stub.noteErr) {
+		t.Errorf("notes not read: %v", err)
+	}
+	stub.noteErr = nil
+	// Core started again during a send.
+	g = sendGuard{}
+	stub.send = func() (asset.Coin, error) { g.forget(); return nil, unclear }
+	wantUnclear("core started again", do(btc.BipID), "tx1")
+}
+
+// sentCoin is a send's result.
+type sentCoin struct{ asset.Coin }
+
+func (sentCoin) TxID() string { return "txid" }
+
+// TestSendGuardCoins: a send of one coin, its end, its ID to check and the check
+// change nothing of the other coin's.
+func TestSendGuardCoins(t *testing.T) {
+	for _, ids := range [][2]uint32{{btc.BipID, ltc.BipID}, {ltc.BipID, btc.BipID}} {
+		one, other := ids[0], ids[1]
+		var g sendGuard
+		stub := new(sendStub) // core stores no note
+		end := func(err error) func() (asset.Coin, error) {
+			return func() (asset.Coin, error) { return sentCoin{}, err }
+		}
+		send := func(id uint32) error { _, err := g.send(stub, id, 1, "addr", false, 5, "pass"); return err }
+		check := func(when string, id uint32, want string) {
+			t.Helper()
+			if got, err := g.unclear(stub, id); got != want || err != nil {
+				t.Errorf("%s: coin %d has %q to check, %v; want %q", when, id, got, err, want)
+			}
+		}
+		stub.send = end(&asset.TxMaybeSentError{TxID: "tx1", Err: errors.New("refused")})
+		if err := send(one); err == nil {
+			t.Fatal("no unclear send")
+		}
+		check("its own send", one, "tx1")
+		check("the other's send", other, "")
+		check("the other read", one, "tx1")
+		stub.send = end(nil)
+		if err := send(other); err != nil {
+			t.Errorf("coin %d, with %d's send to check: %v", other, one, err)
+		}
+		stub.send = end(&asset.TxMaybeSentError{TxID: "tx2", Err: errors.New("refused")})
+		if err := send(other); err == nil {
+			t.Fatal("no unclear send")
+		}
+		if err := g.checked(stub, other, "tx2"); err != nil {
+			t.Fatal(err)
+		}
+		check("checked", other, "")
+		check("the other checked", one, "tx1")
+
+		g, stub = sendGuard{}, new(sendStub)
+		in, out, first := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+		stub.send = func() (asset.Coin, error) { close(in); <-out; return sentCoin{}, nil }
+		go func() { first <- send(one) }()
+		<-in
+		stub.send = end(nil)
+		if err := send(other); err != nil {
+			t.Errorf("coin %d during %d's send: %v", other, one, err)
+		}
+		if err := send(one); !errors.Is(err, ErrTradingSendOut) {
+			t.Errorf("coin %d a second time, once %d's send has ended: %v", one, other, err)
+		}
+		close(out)
+		if err := <-first; err != nil {
+			t.Errorf("the first send: %v", err)
+		}
+	}
+}
+
+// TestSendGuardOrder: what reaches core, and which of several sends is checked.
+func TestSendGuardOrder(t *testing.T) {
+	var g sendGuard
+	in, out := make(chan struct{}, 2), make(chan struct{})
+	stub := &sendStub{send: func() (asset.Coin, error) { in <- struct{}{}; <-out; return sentCoin{}, nil }}
+	stub.reading = func() {
+		if !g.out[btc.BipID] {
+			t.Error("the notes are read before the send is marked as under way")
+		}
+	}
+	type result struct {
+		txID string
+		err  error
+	}
+	send := func(id uint32) chan result {
+		res := make(chan result, 1)
+		go func() {
+			txID, err := g.send(stub, id, 7, "addr", true, 5, "pass")
+			res <- result{txID, err}
+		}()
+		return res
+	}
+	first := send(btc.BipID)
+	<-in
+	stub.reading = nil
+	select {
+	case got := <-send(btc.BipID):
+		if !errors.Is(got.err, ErrTradingSendOut) {
+			t.Errorf("a second at once: %+v", got)
+		}
+	case <-in:
+		t.Error("a second at once reaches core")
+	}
+	other := send(ltc.BipID)
+	select {
+	case <-in:
+	case got := <-other:
+		t.Errorf("the other coin's at once: %+v", got)
+		other <- got
+	case <-time.After(10 * time.Second):
+		t.Error("the other coin's send does not start")
+	}
+	close(out)
+	if got := <-first; got.txID != "txid" || got.err != nil {
+		t.Errorf("the send: %+v", got)
+	}
+	<-other
+	if want := []string{fmt.Sprintf("pass %d 7 addr true 5", btc.BipID), fmt.Sprintf("pass %d 7 addr true 5", ltc.BipID)}; !slices.Equal(stub.args, want) {
+		t.Errorf("sent %q, want %q", stub.args, want)
+	}
+
+	// Two to check: the newer first, each by its own ID.
+	at := time.Now()
+	stub = &sendStub{notes: []*db.Notification{
+		coreNote(t, core.TopicSendUnclear, at, "btc", "tx2"), coreNote(t, core.TopicSendUnclear, at.Add(-time.Hour), "btc", "tx1"),
+	}}
+	for _, n := range stub.notes {
+		n.Id = n.ID()
+	}
+	check := func(when, want string) {
+		t.Helper()
+		if got, err := g.unclear(stub, btc.BipID); got != want || err != nil {
+			t.Errorf("%s: %q to check, %v; want %q", when, got, err, want)
+		}
+	}
+	g = sendGuard{}
+	check("two notes", "tx2")
+	stub.noAck = true
+	if err := g.checked(stub, btc.BipID, "tx2"); err != nil {
+		t.Fatal(err)
+	}
+	check("not stored as checked", "tx2")
+	stub.noAck, stub.noteErr = false, errors.New("disk")
+	if err := g.checked(stub, btc.BipID, "tx2"); !errors.Is(err, stub.noteErr) {
+		t.Errorf("notes not read: %v", err)
+	}
+	stub.noteErr = nil
+	if err := g.checked(stub, btc.BipID, "tx2"); err != nil {
+		t.Fatal(err)
+	}
+	check("the newer checked", "tx1")
+	g.set(btc.BipID, "tx3") // core could not store its note
+	if err := g.checked(stub, btc.BipID, "tx1"); err != nil {
+		t.Fatal(err)
+	}
+	check("another checked", "tx3")
 }
