@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -35,6 +36,7 @@ type fakeMarkets struct {
 	stopped bool   // trading not running
 	show    bool
 	books   []*fakeBook // opened, in order
+	fakeOrders
 }
 
 type fakeBook struct {
@@ -77,6 +79,15 @@ func (f *fakeMarkets) TradingUSDRate(symbol string) (float64, bool) {
 	return map[string]float64{"BTC": 60_000, "LTC": 80}[symbol], f.show
 }
 
+func (b *fakeBook) Side(sell bool) ([]libwallet.BookOrder, error) {
+	b.f.mu.Lock()
+	defer b.f.mu.Unlock()
+	if sell {
+		return b.bids, b.err
+	}
+	return b.asks, b.err
+}
+
 func (b *fakeBook) Best(n int) ([]libwallet.BookOrder, []libwallet.BookOrder, error) {
 	b.f.mu.Lock()
 	defer b.f.mu.Unlock()
@@ -113,13 +124,14 @@ func shownOrders(pg *MarketsPage) (rates [2]uint64) {
 func refreshed(pg *MarketsPage) {
 	pg.readMarkets()
 	pg.syncBook()
+	pg.readForm()
 }
 
 func marketsPage(t *testing.T, f *fakeMarkets) *MarketsPage {
 	t.Helper()
 	th := cryptomaterial.NewTheme(assets.FontCollection(), assets.DecredIcons, false)
 	l := &load.Load{AppInfo: &load.AppInfo{}, Theme: th, Toast: notification.NewToast(th), Device: &device.Device{}}
-	return newMarketsPage(l, f)
+	return newMarketsPage(l, f, nil)
 }
 
 func twoMarkets() []libwallet.TradingMarket {
@@ -448,6 +460,10 @@ func TestMarketsPageMarketsGone(t *testing.T) {
 	pg.shown = true
 	refreshed(pg)
 	f.markets, f.openErr = twoMarkets()[1:], errors.New("no")
+	pg.readMarkets()
+	if pg.hasBook {
+		t.Error("VAR/BTC gone: its book counts as VAR/LTC's until the next one opens")
+	}
 	refreshed(pg)
 	if got := shownOrders(pg); got != [2]uint64{} {
 		t.Errorf("VAR/BTC gone: its orders %v under VAR/LTC", got)
@@ -469,6 +485,40 @@ func TestMarketsPageMarketsGone(t *testing.T) {
 	if pg.current() == nil {
 		t.Error("opened with the server out of reach: the markets last known do not show")
 	}
+}
+
+// TestMarketsPageSlowForm: the price's USD line and the book do not wait for
+// what the form asks of core's wallets.
+func TestMarketsPageSlowForm(t *testing.T) {
+	f := formMarkets()
+	entered, answer := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	f.statusRead = func() { once.Do(func() { close(entered); <-answer }) }
+	f.show = true
+	pg := marketsPage(t, f)
+	pg.shown = true
+	book := func(market string) {
+		t.Helper()
+		waitFor(t, "the book or the USD line of "+market+" waits for the form", func() bool {
+			pg.mu.Lock()
+			defer pg.mu.Unlock()
+			return pg.book != nil && pg.bookOf == market && pg.usd != ""
+		})
+	}
+	var done atomic.Bool // the page's reads go one after another, so none may wait for the form
+	go func() { pg.refresh(); done.Store(true) }()
+	<-entered
+	waitFor(t, "the page's next read waits for the form", done.Load)
+	book("VAR/BTC")
+	pg.pick("VAR/LTC") // while the first one's form is still read
+	go pg.refresh()
+	book("VAR/LTC")
+	formRead := func() bool { pg.mu.Lock(); defer pg.mu.Unlock(); return pg.blockRead }
+	if formRead() {
+		t.Error("the form shows before its read")
+	}
+	close(answer)
+	waitFor(t, "the form was not read", formRead)
 }
 
 // TestMarketsPageSlowBook: while a book waits for the server, the markets are
@@ -577,6 +627,20 @@ func TestMarketsPageBookRefused(t *testing.T) {
 	pg.syncBook()
 	if pg.bookErr != nil {
 		t.Error("the page gone: the refusal kept, so its return would wait")
+	}
+}
+
+// TestStatColumns: the figures stand beside the market's list only where three
+// of the widest fit, else under it, in as many columns as fit.
+func TestStatColumns(t *testing.T) {
+	for _, c := range []struct {
+		width   int
+		beside  bool
+		columns int
+	}{{504, true, 3}, {503, false, 3}, {300, false, 3}, {299, false, 2}, {199, false, 1}, {50, false, 1}} {
+		if beside, columns := statColumns(c.width, 204, 100); beside != c.beside || columns != c.columns {
+			t.Errorf("%d wide: beside %v, %d columns; want %v, %d", c.width, beside, columns, c.beside, c.columns)
+		}
 	}
 }
 

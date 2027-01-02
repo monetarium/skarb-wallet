@@ -46,8 +46,9 @@ func tradingMarkets(x *core.Exchange, held func(assetID uint32) bool) []TradingM
 		tm := TradingMarket{
 			Base: coinSymbol(m.BaseID), Quote: coinSymbol(m.QuoteID),
 			BaseID: m.BaseID, QuoteID: m.QuoteID,
-			LotSize: m.LotSize, RateStep: m.RateStep,
+			LotSize: m.LotSize, RateStep: m.RateStep, ParcelSize: m.ParcelSize,
 		}
+		tm.MinPrice = tm.roundRate(m.MinimumRate, true)
 		if s := m.SpotPrice; s != nil && s.Rate > 0 {
 			tm.Spot = &TradingSpot{
 				Rate: s.Rate, High24: s.High24, Low24: s.Low24,

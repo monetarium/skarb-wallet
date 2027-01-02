@@ -7,6 +7,7 @@ import (
 	"math"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"testing"
 	"time"
 
@@ -384,6 +385,68 @@ func TestLastPenalty(t *testing.T) {
 	}
 	if got := lastPenalty(nil); got != nil {
 		t.Errorf("no penalty: %+v", got)
+	}
+
+	// Under 1,000 later notes of a refund that keeps failing it is found too;
+	// all are read only then.
+	var reads []int
+	stored := func(later int) func(int) ([]*db.Notification, []*db.Notification, error) {
+		reads = nil
+		all := make([]*db.Notification, 0, later+1)
+		for i := range later {
+			all = append(all, note(core.TopicRefundFailure, "no", uint64(9000-i)))
+		}
+		all = append(all, note(core.TopicPenalized, "FailureToAct", 7000))
+		return func(n int) ([]*db.Notification, []*db.Notification, error) {
+			reads = append(reads, n)
+			if n == 0 || n > len(all) {
+				n = len(all)
+			}
+			return all[:n], nil, nil
+		}
+	}
+	for later, want := range map[int][]int{10: {penaltyNotes}, 1000: {penaltyNotes, 0}} {
+		p, err := new(dexState).findPenalty(stored(later), oldPenalty{})
+		if err != nil || p == nil || p.Rule != "FailureToAct" || !slices.Equal(reads, want) {
+			t.Errorf("%d later notes: %+v %v after reads of %v, want %v", later, p, err, reads, want)
+		}
+	}
+	reads = nil
+	if p, err := new(dexState).findPenalty(func(n int) ([]*db.Notification, []*db.Notification, error) {
+		reads = append(reads, n)
+		return make([]*db.Notification, 0), nil, nil
+	}, oldPenalty{}); p != nil || err != nil || !slices.Equal(reads, []int{penaltyNotes}) {
+		t.Errorf("no notes: %+v %v after reads of %v", p, err, reads)
+	}
+	// The search of them all is kept until the reputation changes.
+	d, many := new(dexState), stored(1000)
+	for i, at := range []oldPenalty{{penalties: 1}, {penalties: 1}, {penalties: 2}, {penalties: 2, score: 5}, {penalties: 2, score: 5, core: new(core.Core)}} {
+		reads = nil
+		p, err := d.findPenalty(many, at)
+		want := []int{penaltyNotes, 0}
+		if i == 1 {
+			want = want[:1]
+		}
+		if err != nil || p == nil || p.Rule != "FailureToAct" || !slices.Equal(reads, want) {
+			t.Errorf("read %d: %+v %v after reads of %v, want %v", i, p, err, reads, want)
+		}
+	}
+	failed := errors.New("db closed")
+	if _, err := new(dexState).findPenalty(func(int) ([]*db.Notification, []*db.Notification, error) { return nil, nil, failed }, oldPenalty{}); !errors.Is(err, failed) {
+		t.Errorf("a failed read: %v", err)
+	}
+	// Nor is a failed search of them all kept as "no penalty".
+	d = new(dexState)
+	if p, err := d.findPenalty(func(n int) ([]*db.Notification, []*db.Notification, error) {
+		if n == 0 {
+			return nil, nil, failed
+		}
+		return many(n)
+	}, oldPenalty{}); p != nil || !errors.Is(err, failed) {
+		t.Errorf("a failed search of them all: %+v %v", p, err)
+	}
+	if p, err := d.findPenalty(many, oldPenalty{}); err != nil || p == nil {
+		t.Errorf("the search after a failed one: %+v %v", p, err)
 	}
 }
 

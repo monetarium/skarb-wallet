@@ -34,7 +34,7 @@ func TestActiveMatchesSwap(t *testing.T) {
 		ord, err := r.cp.Order(cpID)
 		return err == nil && ord.Status == order.OrderStatusBooked
 	})
-	if got := r.h.mgr.ActiveMatches(); got != nil {
+	if got := activeMatches(r.h.mgr); got != nil {
 		t.Fatalf("a booked order is no match: %+v", got)
 	}
 	id := r.order(r.h.core, hStartup, true)
@@ -44,13 +44,13 @@ func TestActiveMatchesSwap(t *testing.T) {
 		return m != nil && m.Status == order.MakerSwapCast
 	})
 	m := r.match(id)
-	rows := r.h.mgr.ActiveMatches()
+	rows := activeMatches(r.h.mgr)
 	want := ActiveMatch{Base: "VAR", Quote: "BTC", Limit: true, Sell: true, Qty: 1e8,
 		RedeemBy: time.UnixMilli(int64(m.Stamp)).UTC().Add(dex.LockTimeMaker(dex.Simnet)), OwnStepDue: true}
 	if len(rows) != 1 || rows[0] != want {
 		t.Fatalf("Skarb's swap due: rows %+v, want %+v", rows, want)
 	}
-	r.mined("Skarb's redeem confirmed", 5*time.Minute, func() bool { return r.h.mgr.ActiveMatches() == nil })
+	r.mined("Skarb's redeem confirmed", 5*time.Minute, func() bool { return activeMatches(r.h.mgr) == nil })
 }
 
 // TestStayLiveRig leaves a real active match on a data directory for the
@@ -71,7 +71,7 @@ func TestStayLiveRig(t *testing.T) {
 	waitFor(t, "the match", time.Minute, func() bool { return r.match(id) != nil })
 	r.stopCp()
 	r.mined("Skarb's swap", 2*time.Minute, func() bool { return r.match(id).Swap != nil })
-	if len(r.h.mgr.ActiveMatches()) != 1 {
+	if len(activeMatches(r.h.mgr)) != 1 {
 		t.Fatalf("no active match to leave: %+v", r.match(id))
 	}
 	matchID := r.match(id).MatchID

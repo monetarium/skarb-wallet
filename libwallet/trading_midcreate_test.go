@@ -108,7 +108,7 @@ func TestFinishNativeWallets(t *testing.T) {
 	// 1. Stored BTC and LTC wallets whose files then break: core holds both,
 	// and their folders stay where they are.
 	start(true, true)
-	if err := createNativeWallets(c, appPW, both); err != nil {
+	if err := createNativeWallets(c, appPW, both, nil); err != nil {
 		t.Fatal(err)
 	}
 	stop()
@@ -119,7 +119,7 @@ func TestFinishNativeWallets(t *testing.T) {
 	}
 	start(false, false)
 	held("stored wallets with broken files", btc.BipID, ltc.BipID)
-	if err := finishNativeWallets(c, appPW, mgr.dexDir(), both); err != nil {
+	if err := finishNativeWallets(c, appPW, mgr.dexDir(), both, nil); err != nil {
 		t.Fatal(err)
 	}
 	for _, sym := range syms {
@@ -134,7 +134,7 @@ func TestFinishNativeWallets(t *testing.T) {
 	// 2. Both folders, no wallet stored and no VAR wallet held, as when core
 	// could not read its wallets back: nothing moves, the create refuses.
 	start(true, false)
-	if err := finishNativeWallets(c, appPW, mgr.dexDir(), both); err == nil {
+	if err := finishNativeWallets(c, appPW, mgr.dexDir(), both, nil); err == nil {
 		t.Fatal("start with no VAR wallet held: wallets created, want the cut's folders refused")
 	}
 	for _, sym := range syms {
@@ -149,10 +149,10 @@ func TestFinishNativeWallets(t *testing.T) {
 	if err := os.RemoveAll(filepath.Join(assetdb, "ltc")); err != nil {
 		t.Fatal(err)
 	}
-	if err := createNativeWallets(c, appPW, map[uint32]*dex.Asset{ltc.BipID: {}}); err != nil {
+	if err := createNativeWallets(c, appPW, map[uint32]*dex.Asset{ltc.BipID: {}}, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := finishNativeWallets(c, appPW, mgr.dexDir(), both); err != nil {
+	if err := finishNativeWallets(c, appPW, mgr.dexDir(), both, nil); err != nil {
 		t.Fatalf("start after a BTC creation cut short: %v, want the wallet created again", err)
 	}
 	held("start after a BTC creation cut short", btc.BipID, ltc.BipID)
@@ -170,7 +170,7 @@ func TestFinishNativeWallets(t *testing.T) {
 	// 4. An LTC creation cut short, BTC's folder there too but BTC not
 	// listed: only LTC's folder moves, and LTC is created again.
 	start(true, true)
-	if err := finishNativeWallets(c, appPW, mgr.dexDir(), map[uint32]*dex.Asset{ltc.BipID: {}}); err != nil {
+	if err := finishNativeWallets(c, appPW, mgr.dexDir(), map[uint32]*dex.Asset{ltc.BipID: {}}, nil); err != nil {
 		t.Fatalf("start after an LTC creation cut short: %v, want the wallet created again", err)
 	}
 	held("start after an LTC creation cut short", ltc.BipID)
@@ -184,7 +184,7 @@ func TestFinishNativeWallets(t *testing.T) {
 	// 5. A second BTC cut, LTC not listed: BTC's folder moves aside beside
 	// the first cut's, LTC's stays.
 	start(true, true)
-	if err := finishNativeWallets(c, appPW, mgr.dexDir(), map[uint32]*dex.Asset{btc.BipID: {}}); err != nil {
+	if err := finishNativeWallets(c, appPW, mgr.dexDir(), map[uint32]*dex.Asset{btc.BipID: {}}, nil); err != nil {
 		t.Fatalf("start after a second BTC cut: %v, want the wallet created again", err)
 	}
 	held("start after a second BTC cut", btc.BipID)
@@ -201,7 +201,7 @@ func TestFinishNativeWallets(t *testing.T) {
 	if err := os.RemoveAll(filepath.Join(assetdb, "ltc")); err != nil {
 		t.Fatal(err)
 	}
-	if err := finishNativeWallets(c, appPW, mgr.dexDir(), map[uint32]*dex.Asset{ltc.BipID: {}}); err != nil {
+	if err := finishNativeWallets(c, appPW, mgr.dexDir(), map[uint32]*dex.Asset{ltc.BipID: {}}, nil); err != nil {
 		t.Fatalf("start with no LTC folder: %v, want the wallet created", err)
 	}
 	held("start with no LTC folder", ltc.BipID)

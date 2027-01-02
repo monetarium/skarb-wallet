@@ -72,21 +72,26 @@ func TestActiveMatchRows(t *testing.T) {
 		{BaseSymbol: "var", QuoteSymbol: "btc", Type: order.LimitOrderType, Matches: []*core.Match{
 			{Active: true, Side: order.Taker, Status: order.MakerSwapCast, Qty: 100e8, Stamp: stamp},
 		}},
+		// The user's swap is out: it can be refunded from its lock time on.
+		{BaseSymbol: "var", QuoteSymbol: "btc", Type: order.LimitOrderType, Matches: []*core.Match{
+			{Active: true, Side: order.Maker, Status: order.MakerSwapCast, Qty: 700e8, Stamp: stamp, Swap: &core.Coin{StringID: "s"}},
+		}},
 		// The taker refunded, and the maker's redemption can still beat it.
 		{BaseSymbol: "var", QuoteSymbol: "btc", Type: order.LimitOrderType, Matches: []*core.Match{
-			{Active: true, Side: order.Taker, Status: order.TakerSwapCast, Qty: 300e8, Stamp: stamp, Refund: &core.Coin{}},
+			{Active: true, Side: order.Taker, Status: order.TakerSwapCast, Qty: 300e8, Stamp: stamp, Refund: &core.Coin{StringID: "r"}},
 		}},
 		// The maker's redemption beat the refund: core cleared it, to redeem.
 		{BaseSymbol: "var", QuoteSymbol: "btc", Type: order.LimitOrderType, Matches: []*core.Match{
-			{Active: true, Side: order.Taker, Status: order.MakerRedeemed, Revoked: true, Qty: 500e8, Stamp: stamp},
+			{Active: true, Side: order.Taker, Status: order.MakerRedeemed, Revoked: true, Qty: 500e8, Stamp: stamp, CounterSwap: &core.Coin{StringID: "c"}},
 		}},
 		{BaseSymbol: "var", QuoteSymbol: "btc", Type: order.LimitOrderType}, // booked, no match
 	}}
-	got := activeMatchRows(dex.Mainnet, orders)
+	got := activeMatchRows(dex.Mainnet, orders, at, (&orderCoreStub{}).WalletState)
 	want := []ActiveMatch{
 		{Base: "VAR", Quote: "BTC", Limit: true, Sell: true, Qty: 200e8, RedeemBy: at.Add(7 * time.Hour), OwnStepDue: true},
 		{Base: "VAR", Quote: "LTC", Qty: 800e8, RedeemBy: at.Add(20 * time.Hour)},
 		{Base: "VAR", Quote: "BTC", Limit: true, Qty: 100e8, RedeemBy: at.Add(20 * time.Hour), OwnStepDue: true},
+		{Base: "VAR", Quote: "BTC", Limit: true, Qty: 700e8, RedeemBy: at.Add(7 * time.Hour), RefundFrom: at.Add(20 * time.Hour)},
 		{Base: "VAR", Quote: "BTC", Limit: true, Qty: 300e8, RedeemBy: at.Add(20 * time.Hour), RefundSent: true},
 		{Base: "VAR", Quote: "BTC", Limit: true, Qty: 500e8, RedeemBy: at.Add(20 * time.Hour)},
 	}
@@ -100,10 +105,42 @@ func TestActiveMatchRows(t *testing.T) {
 	}
 }
 
+func activeMatches(mgr *AssetsManager) []ActiveMatch { matches, _ := mgr.OpenTrades(); return matches }
+
+func openOrderCount(mgr *AssetsManager) int { _, orders := mgr.OpenTrades(); return orders }
+
+// TestOpenTradesBusyCore: core busy with an order, as in a cancel the server
+// is slow to answer, is not waited for: the last read answers, and one order
+// where that had none. The read that comes late is the next one's last.
+func TestOpenTradesBusyCore(t *testing.T) {
+	var d dexState
+	release := make(chan struct{})
+	slow := func(o openTrades) func() openTrades { return func() openTrades { <-release; return o } }
+	quick := func(o openTrades) func() openTrades { return func() openTrades { return o } }
+	check := func(when string, wait time.Duration, read func() openTrades, wantMatches, wantOrders int) {
+		t.Helper()
+		if m, n := d.openTradesWithin(wait, read); len(m) != wantMatches || n != wantOrders {
+			t.Errorf("%s: %d matches and %d orders, want %d and %d", when, len(m), n, wantMatches, wantOrders)
+		}
+	}
+	const wait = time.Millisecond
+	check("busy, never read", wait, slow(openTrades{orders: 3}), 0, 1)
+	close(release)
+	for end := time.Now().Add(5 * time.Second); d.open.Load() == nil && time.Now().Before(end); time.Sleep(wait) {
+	}
+	release = make(chan struct{})
+	defer close(release)
+	check("busy, 3 orders before", wait, slow(openTrades{}), 0, 3)
+	check("read", time.Minute, quick(openTrades{matches: make([]ActiveMatch, 1)}), 1, 0)
+	check("busy, a match before", wait, slow(openTrades{}), 1, 0)
+	check("nothing open", time.Minute, quick(openTrades{}), 0, 0)
+	check("busy, nothing before", wait, slow(openTrades{}), 0, 1)
+}
+
 // TestActiveMatchesNoCore: with no DEX client running, nothing is active.
 func TestActiveMatchesNoCore(t *testing.T) {
 	mgr := &AssetsManager{}
-	if got := mgr.ActiveMatches(); got != nil {
+	if got := activeMatches(mgr); got != nil {
 		t.Fatalf("no core: %+v", got)
 	}
 }
@@ -115,14 +152,14 @@ func TestActiveMatchesBusy(t *testing.T) {
 	mgr.dex.mu.Lock()
 	defer mgr.dex.mu.Unlock()
 	got := make(chan []ActiveMatch, 1)
-	go func() { got <- mgr.ActiveMatches() }()
+	go func() { got <- activeMatches(mgr) }()
 	select {
 	case m := <-got:
 		if m != nil {
 			t.Fatalf("busy client: %+v", m)
 		}
 	case <-time.After(time.Second):
-		t.Fatal("ActiveMatches waits on a busy DEX client")
+		t.Fatal("OpenTrades waits on a busy DEX client")
 	}
 }
 
@@ -136,8 +173,17 @@ func TestShutdownStopsDEX(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	coreStarted.Store(0)
 	if _, err := mgr.startDEX(); err != nil {
 		t.Fatal(err)
+	}
+	if coreStarted.Load() == 0 {
+		t.Error("the DEX client's start is not kept")
+	}
+	// A client that runs with trading off has nothing the user could cancel.
+	mgr.dex.placing.Store(true)
+	if n := openOrderCount(mgr); n != 0 {
+		t.Errorf("%d open orders with trading off", n)
 	}
 	done := mgr.dex.done
 	mgr.Shutdown()

@@ -20,7 +20,7 @@ const (
 	// tier and each penalty covered.
 	maxBondedBonds = 4
 	// penaltyNotes is how many of core's last notifications are searched for
-	// the last penalty.
+	// the last penalty before all of them are: core sorts what it reads.
 	penaltyNotes = 500
 	// maxBondAtoms is a million coins: a server's bond amount above it is not
 	// offered. A cap for thousands of penalties can still overflow a uint64;
@@ -66,11 +66,9 @@ func (mgr *AssetsManager) TradingBondStatus() (*BondStatus, error) {
 		return nil, err
 	}
 	if st.Suspended() {
-		notes, _, err := c.Notifications(penaltyNotes)
-		if err != nil {
+		if st.LastPenalty, err = mgr.dex.findPenalty(c.Notifications, oldPenalty{core: c, penalties: st.Penalties, score: st.Score}); err != nil {
 			return nil, err
 		}
-		st.LastPenalty = lastPenalty(notes)
 	}
 	return st, nil
 }
@@ -196,6 +194,38 @@ func bondsDue(auth *core.ExchangeAuth) (due, own int64) {
 	penalized := auth.LiveStrength - auth.Rep.EffectiveTier()
 	own = max(0, -past)
 	return own + max(0, min(penalized, int64(auth.PenaltyComps)-max(0, past))), own
+}
+
+// oldPenalty is a penalty older than core's newest notifications, or none, and
+// the core and the reputation it was found at: a later penalty changes them.
+type oldPenalty struct {
+	core      *core.Core
+	penalties uint16
+	score     int32
+	found     *Penalty
+}
+
+// findPenalty is the last penalty in core's notifications. A refund that keeps
+// failing alone stores hundreds a day, so it can be older than the newest. All
+// are searched once for the reputation in at: core sorts them for each read,
+// and the pages ask every few seconds.
+func (d *dexState) findPenalty(read func(n int) (notes, pokes []*db.Notification, err error), at oldPenalty) (*Penalty, error) {
+	notes, _, err := read(penaltyNotes)
+	if err != nil {
+		return nil, err
+	}
+	if p := lastPenalty(notes); p != nil || len(notes) < penaltyNotes { // the last, or all read
+		return p, nil
+	}
+	if old := d.oldPenalty.Load(); old != nil && old.core == at.core && old.penalties == at.penalties && old.score == at.score {
+		return old.found, nil
+	}
+	if notes, _, err = read(0); err != nil { // all of them
+		return nil, err
+	}
+	at.found = lastPenalty(notes)
+	d.oldPenalty.Store(&at)
+	return at.found, nil
 }
 
 // lastPenalty is the newest penalty among core's notifications, newest first.

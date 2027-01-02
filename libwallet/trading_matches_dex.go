@@ -11,50 +11,128 @@ import (
 	"decred.org/dcrdex/dex/order"
 )
 
-// ActiveMatches lists the running DEX client's active matches; none with
-// trading off or not logged in, when no swap progresses anyway. It never
-// starts a client and never waits on one starting or stopping.
-func (mgr *AssetsManager) ActiveMatches() []ActiveMatch {
-	// shortcut: a client busy starting or stopping counts as none; stopCore
-	// holds the lock until the client exits, which a quit must not wait on.
-	if !mgr.dex.mu.TryLock() {
-		return nil
-	}
-	c := mgr.dex.core
-	mgr.dex.mu.Unlock()
-	if c == nil || !c.Active() {
-		return nil
-	}
-	// Logged in, core lists its orders from memory, with no error.
-	orders, _, err := c.ActiveOrders()
-	if err != nil {
-		log.Errorf("Reading the DEX's active orders: %v", err)
-		return nil
-	}
-	return activeMatchRows(dexNets[mgr.NetType()], orders)
+// openTradesWait is how long OpenTrades waits for a busy core: it runs on the
+// frame and on the main thread.
+const openTradesWait = time.Second
+
+// openTrades is what core has open at a time.
+type openTrades struct {
+	matches []ActiveMatch
+	orders  int
 }
 
-func activeMatchRows(net dex.Network, orders map[string][]*core.Order) (rows []ActiveMatch) {
+// OpenTrades is what leaving core would leave waiting: its active matches, and
+// how many orders the server can still match, those in an epoch or booked and
+// one still being placed. None with trading off, or with a client starting or
+// stopping, which a quit must not wait on.
+//
+// Core holds an order's lock through a swap's wallet call and through a
+// cancel's request to the server, up to a minute. Past openTradesWait it is the
+// last read's answer, and one order where that had none: core is busy with it.
+func (mgr *AssetsManager) OpenTrades() (matches []ActiveMatch, orders int) {
+	c := mgr.runningCore()
+	if c == nil || mgr.TradingWalletID() < 0 { // a reset check with trading off keeps a client
+		return nil, 0
+	}
+	return mgr.dex.openTradesWithin(openTradesWait, func() openTrades { return mgr.readOpenTrades(c) })
+}
+
+func (d *dexState) openTradesWithin(wait time.Duration, read func() openTrades) ([]ActiveMatch, int) {
+	done := make(chan openTrades, 1)
+	go func() {
+		t := read()
+		d.open.Store(&t)
+		done <- t
+	}()
+	select {
+	case t := <-done:
+		return t.matches, t.orders
+	case <-time.After(wait):
+	}
+	if t := d.open.Load(); t != nil && (len(t.matches) > 0 || t.orders > 0) {
+		return t.matches, t.orders
+	}
+	return nil, 1
+}
+
+func (mgr *AssetsManager) readOpenTrades(c orderCore) (t openTrades) {
+	if mgr.dex.placing.Load() { // before the read, or it could end in between and count nowhere
+		t.orders++
+	}
+	state := mgr.openedWallets(c) // before the read, which the login's end could follow
+	active, _, err := c.ActiveOrders()
+	if err != nil {
+		log.Errorf("Reading the DEX's active orders: %v", err)
+		return t
+	}
+	t.orders += matchableOrders(active)
+	if c.Active() { // else not logged in, when no swap progresses anyway
+		t.matches = activeMatchRows(dexNets[mgr.NetType()], active, time.Now(), state)
+	}
+	return t
+}
+
+// openedWallets is core's WalletState once the login is over: during it the
+// wallets are still locked, which onHold would take for not opened.
+func (mgr *AssetsManager) openedWallets(c orderCore) func(uint32) *core.WalletState {
+	if mgr.dex.unloaded.Load() == nil {
+		return nil
+	}
+	return c.WalletState
+}
+
+func matchableOrders(orders map[string][]*core.Order) (n int) {
+	for _, ords := range orders {
+		for _, o := range ords {
+			if o.Status == order.OrderStatusEpoch || o.Status == order.OrderStatusBooked {
+				n++
+			}
+		}
+	}
+	return n
+}
+
+func activeMatchRows(net dex.Network, orders map[string][]*core.Order, now time.Time, state func(uint32) *core.WalletState) (rows []ActiveMatch) {
 	for _, ords := range orders {
 		for _, o := range ords {
 			for _, m := range o.Matches {
 				if !m.Active || m.IsCancel {
 					continue
 				}
+				tm := tradingMatch(net, m)
+				redeemBy, refundFrom := tm.Times(now)
 				rows = append(rows, ActiveMatch{
 					Base:       strings.ToUpper(o.BaseSymbol),
 					Quote:      strings.ToUpper(o.QuoteSymbol),
 					Limit:      o.Type == order.LimitOrderType,
 					Sell:       o.Sell,
 					Qty:        m.Qty,
-					RedeemBy:   redeemBy(net, m.Side, m.Stamp),
+					RedeemBy:   redeemBy,
+					RefundFrom: refundFrom,
 					OwnStepDue: ownStepDue(m),
 					RefundSent: m.Refund != nil,
+					OnHold:     onHold(o, state),
 				})
 			}
 		}
 	}
 	return rows
+}
+
+// onHold is the coin whose wallet keeps core from running a loaded order: core
+// skips it while a wallet is not both connected and unlocked at once with the
+// password, so one connected since, by a balance read, still counts. Empty
+// with the order running, on its way to, or with no state to read.
+func onHold(o *core.Order, state func(uint32) *core.WalletState) string {
+	if o.ReadyToTick || state == nil {
+		return ""
+	}
+	for _, id := range []uint32{o.BaseID, o.QuoteID} {
+		if st := state(id); notOpened(st) || !st.Open {
+			return coinSymbol(id)
+		}
+	}
+	return ""
 }
 
 // redeemBy is the redeem deadline Orders shows, from the match time: for a
@@ -67,6 +145,16 @@ func redeemBy(net dex.Network, side order.MatchSide, stamp uint64) time.Time {
 		return matched.Add(taker - taker/8)
 	}
 	return matched.Add(dex.LockTimeMaker(net))
+}
+
+// refundFrom is from when the user's own swap can be refunded: its lock time,
+// from the match time.
+func refundFrom(net dex.Network, side order.MatchSide, stamp uint64) time.Time {
+	matched := time.UnixMilli(int64(stamp)).UTC()
+	if side == order.Maker {
+		return matched.Add(dex.LockTimeMaker(net))
+	}
+	return matched.Add(dex.LockTimeTaker(net))
 }
 
 // ownStepDue is whether the match waits on the user's own swap or redeem,

@@ -13,6 +13,7 @@ import (
 	"gioui.org/font"
 	"gioui.org/layout"
 	"gioui.org/text"
+	"gioui.org/unit"
 	"gioui.org/widget"
 
 	"github.com/monetarium/skarb-wallet/app"
@@ -30,6 +31,10 @@ const (
 	bookDepth = 9 // orders shown of each side
 	noFigure  = "—"
 
+	// The market list's width, and the space between it and the figures.
+	marketWidth = unit.Dp(180)
+	marketGap   = unit.Dp(24)
+
 	spotMax   = time.Hour   // a market's figures older than this are not shown
 	bookRetry = time.Minute // from a refused order book to the next try
 )
@@ -40,10 +45,11 @@ type marketsBackend interface {
 	TradingMarkets() (markets []libwallet.TradingMarket, account bool, err error)
 	OpenTradingBook(baseID, quoteID uint32, changed func()) (libwallet.TradingBook, error)
 	TradingUSDRate(symbol string) (rate float64, show bool)
+	orderBackend
 }
 
-// MarketsPage is a market's last 24 hours and its order book (screens.md
-// steps 4 and 5).
+// MarketsPage is a market's last 24 hours, its order book and the order form
+// (screens.md steps 4 to 6).
 type MarketsPage struct {
 	*app.GenericPageModal
 	*load.Load
@@ -53,28 +59,45 @@ type MarketsPage struct {
 	list   *widget.List
 	market *cryptomaterial.DropDown
 	names  []string // the dropdown's
+	form   *orderForm
+	toBond func() // opens the Bond page
 
-	reads   sync.Mutex // one read at a time, so an older one never lands last
-	opens   sync.Mutex // one opening or closing of an order book at a time
-	mu      sync.Mutex
-	shown   bool
-	running bool
-	markets []libwallet.TradingMarket
-	err     error
-	picked  string
-	usd     string // the price's USD line
+	reads     sync.Mutex // one read at a time, so an older one never lands last
+	opens     sync.Mutex // one opening or closing of an order book at a time
+	bookReads sync.Mutex // one read of the book at a time, as reads
+	formReads sync.Mutex // the same for what stands in place of the form
+	mu        sync.Mutex
+	shown     bool
+	running   bool
+	markets   []libwallet.TradingMarket
+	err       error
+	picked    string
+	usd       string // the price's USD line
+	usdRate   float64
+	usdShow   bool
+	// block is what stands in place of the form, nil with nothing;
+	// blockRead: it was read for the market shown.
+	block     *formBlock
+	blockRead bool
 	// book is bookOf's order book; asks and bids its best orders.
 	book       libwallet.TradingBook
 	bookOf     string
 	asks, bids []libwallet.BookOrder
 	bookErr    error
 	bookTried  time.Time // when bookErr came
+	// sides are all the orders a buy can match, then a sell, bookSeq counting
+	// their changes; hasBook: they are those of the market shown.
+	sides   [2][]libwallet.BookOrder
+	bookSeq int
+	hasBook bool
 }
 
-// NewMarketsPage opens the Markets page.
-func NewMarketsPage(l *load.Load) *MarketsPage { return newMarketsPage(l, l.AssetsManager) }
+// NewMarketsPage opens the Markets page; toBond opens the Bond page.
+func NewMarketsPage(l *load.Load, toBond func()) *MarketsPage {
+	return newMarketsPage(l, l.AssetsManager, toBond)
+}
 
-func newMarketsPage(l *load.Load, be marketsBackend) *MarketsPage {
+func newMarketsPage(l *load.Load, be marketsBackend, toBond func()) *MarketsPage {
 	return &MarketsPage{
 		GenericPageModal: app.NewGenericPageModal(MarketsPageID),
 		Load:             l,
@@ -82,10 +105,23 @@ func newMarketsPage(l *load.Load, be marketsBackend) *MarketsPage {
 		be:               be,
 		chrome:           newChrome(l),
 		list:             &widget.List{List: layout.List{Axis: layout.Vertical}},
-		market:           l.Theme.NewCommonDropDown(nil, nil, values.MarginPadding180, values.MarketDropdownGroup, false),
+		market:           l.Theme.NewCommonDropDown(nil, nil, marketWidth, values.MarketDropdownGroup, false),
 		running:          be.TradingRunning(),
+		form:             newOrderForm(l),
+		toBond:           toBond,
 	}
 }
+
+// setOrders takes what the order book holds, nothing with no book; pg.mu held.
+func (pg *MarketsPage) setOrders(asks, bids []libwallet.BookOrder, sides [2][]libwallet.BookOrder, has bool) {
+	pg.asks, pg.bids = asks, bids
+	if has != pg.hasBook || !slices.Equal(sides[0], pg.sides[0]) || !slices.Equal(sides[1], pg.sides[1]) {
+		pg.sides, pg.hasBook = sides, has
+		pg.bookSeq++
+	}
+}
+
+func (pg *MarketsPage) dropOrders() { pg.setOrders(nil, nil, [2][]libwallet.BookOrder{}, false) }
 
 // OnNavigatedTo starts reading core while the page shows.
 func (pg *MarketsPage) OnNavigatedTo() { pg.show() }
@@ -93,6 +129,7 @@ func (pg *MarketsPage) OnNavigatedTo() { pg.show() }
 func (pg *MarketsPage) show() {
 	pg.mu.Lock()
 	pg.shown = true
+	pg.form.reshown = pg.form.reshown || pg.cancel == nil
 	pg.mu.Unlock()
 	pg.start(pg.refresh)
 }
@@ -119,11 +156,13 @@ func (pg *MarketsPage) current() *libwallet.TradingMarket {
 	return nil
 }
 
-// refresh reads the markets, then has the order book of the one shown opened:
-// off the reads, as the open waits for the server, up to a minute.
+// refresh reads the markets, then has the order book of the one shown opened
+// and what stands in place of its form read: off the reads, as the open waits
+// for the server, up to a minute, and the other for core's wallets.
 func (pg *MarketsPage) refresh() {
 	pg.readMarkets()
 	go pg.syncBook()
+	go pg.readForm()
 }
 
 func (pg *MarketsPage) readMarkets() {
@@ -140,12 +179,17 @@ func (pg *MarketsPage) readMarkets() {
 	if errors.Is(err, libwallet.ErrTradingNoServer) {
 		// The orders can be long gone; the server back, core's first book
 		// change brings the new ones.
-		pg.asks, pg.bids, pg.bookErr = nil, nil, nil
+		pg.dropOrders()
+		pg.bookErr = nil
 	}
+	before := pg.current()
 	if err == nil || len(markets) > 0 {
 		pg.markets = markets
 	}
 	m := pg.current()
+	if before != nil && m != nil && before.Name() != m.Name() { // the server dropped it
+		pg.dropMarket()
+	}
 	pg.mu.Unlock()
 	if m != nil {
 		var price uint64
@@ -155,11 +199,33 @@ func (pg *MarketsPage) readMarkets() {
 		rate, show := pg.be.TradingUSDRate(m.Quote)
 		pg.mu.Lock()
 		if pg.current().Name() == m.Name() { // not picked away meanwhile
-			pg.usd = usdLine(price, rate, show)
+			pg.usd, pg.usdRate, pg.usdShow = usdLine(price, rate, show), rate, show
 		}
 		pg.mu.Unlock()
 	}
 	pg.reads.Unlock()
+	pg.reload()
+}
+
+// readForm reads what stands in place of the form of the market shown.
+func (pg *MarketsPage) readForm() {
+	pg.formReads.Lock()
+	defer pg.formReads.Unlock()
+	pg.mu.Lock()
+	m, running, marketErr := pg.current(), pg.running, pg.err
+	pg.mu.Unlock()
+	if m == nil {
+		return
+	}
+	var block *formBlock
+	if running {
+		block = pg.readBlock(m, marketErr)
+	}
+	pg.mu.Lock()
+	if cur := pg.current(); cur != nil && cur.Name() == m.Name() { // not picked away meanwhile
+		pg.block, pg.blockRead = block, true
+	}
+	pg.mu.Unlock()
 	pg.reload()
 }
 
@@ -187,7 +253,8 @@ func (pg *MarketsPage) syncBook() {
 		return
 	}
 	old := pg.book
-	pg.book, pg.bookOf, pg.asks, pg.bids = nil, "", nil, nil
+	pg.book, pg.bookOf = nil, ""
+	pg.dropOrders()
 	if m == nil {
 		pg.bookErr = nil
 	}
@@ -214,14 +281,29 @@ func (pg *MarketsPage) syncBook() {
 // picked since it opened. One core closed is dropped: the next refresh opens
 // it again.
 func (pg *MarketsPage) readBook() {
+	pg.bookReads.Lock()
+	defer pg.bookReads.Unlock()
 	pg.mu.Lock()
 	book := pg.book
-	if m := pg.current(); book != nil && m != nil && m.Name() == pg.bookOf {
-		asks, bids, err := book.Best(bookDepth)
-		if err != nil {
-			pg.book, pg.bookOf, asks, bids = nil, "", nil, nil
+	pg.mu.Unlock()
+	if book == nil {
+		return
+	}
+	asks, bids, err := book.Best(bookDepth)
+	var sides [2][]libwallet.BookOrder
+	for i := range sides {
+		if err == nil {
+			sides[i], err = book.Side(i == 1)
 		}
-		pg.asks, pg.bids = asks, bids
+	}
+	pg.mu.Lock()
+	if m := pg.current(); pg.book == book && m != nil && m.Name() == pg.bookOf { // still the one shown
+		if err != nil {
+			pg.book, pg.bookOf = nil, ""
+			pg.dropOrders()
+		} else {
+			pg.setOrders(asks, bids, sides, true)
+		}
 	}
 	pg.mu.Unlock()
 	pg.reload()
@@ -247,15 +329,23 @@ func (pg *MarketsPage) HandleUserInteractions(gtx C) {
 	if pg.market.Changed(gtx) {
 		pg.pick(pg.market.Selected())
 	}
+	pg.handleForm(gtx)
 }
 
 // pick shows another market.
 func (pg *MarketsPage) pick(name string) {
 	pg.mu.Lock()
-	pg.picked, pg.usd = name, ""
-	pg.asks, pg.bids, pg.bookErr = nil, nil, nil
+	pg.picked = name
+	pg.dropMarket()
 	pg.mu.Unlock()
 	pg.refreshSoon()
+}
+
+// dropMarket forgets what was read for the market shown before; pg.mu held.
+func (pg *MarketsPage) dropMarket() {
+	pg.usd = ""
+	pg.block, pg.blockRead, pg.bookErr = nil, false, nil
+	pg.dropOrders()
 }
 
 // Layout draws the page.
@@ -283,7 +373,7 @@ func (pg *MarketsPage) Layout(gtx C) D {
 				rows = append(rows, l.Layout)
 			}
 			if m != nil {
-				rows = append(rows, pg.statsCard(m, usd), pg.bookCard(m, asks, bids))
+				rows = append(rows, pg.statsCard(m, usd), pg.orderRow(pg.formCard(m), pg.bookCard(m, asks, bids)))
 			}
 			return pg.Theme.List(pg.list).Layout(gtx, len(rows), func(gtx C, i int) D {
 				return layout.Inset{Bottom: values.MarginPadding10}.Layout(gtx, rows[i])
@@ -403,36 +493,60 @@ func usdLine(price uint64, usdRate float64, show bool) string {
 
 func (pg *MarketsPage) statsCard(m *libwallet.TradingMarket, usd string) layout.Widget {
 	stats := spotStats(m, usd)
-	const columns = 3
 	return func(gtx C) D {
+		market := layout.Rigid(func(gtx C) D {
+			return layout.Inset{Right: marketGap}.Layout(gtx, func(gtx C) D {
+				return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+					layout.Rigid(pg.Theme.Body2(values.String(values.StrMarket)).Layout),
+					layout.Rigid(pg.market.Layout),
+				)
+			})
+		})
 		return pg.card(gtx, layout.Rigid(func(gtx C) D {
-			return layout.Flex{}.Layout(gtx,
-				layout.Rigid(func(gtx C) D {
-					return layout.Inset{Right: values.MarginPadding24}.Layout(gtx, func(gtx C) D {
-						return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-							layout.Rigid(pg.Theme.Body2(values.String(values.StrMarket)).Layout),
-							layout.Rigid(pg.market.Layout),
-						)
-					})
-				}),
-				layout.Flexed(1, func(gtx C) D {
-					var rows []layout.FlexChild
-					for row := range slices.Chunk(stats, columns) {
-						rows = append(rows, layout.Rigid(func(gtx C) D {
-							var cells []layout.FlexChild
-							for _, s := range row {
-								cells = append(cells, layout.Flexed(1, func(gtx C) D { return pg.layoutStat(gtx, s) }))
-							}
-							return layout.Inset{Bottom: values.MarginPadding16}.Layout(gtx, func(gtx C) D {
-								return layout.Flex{}.Layout(gtx, cells...)
+			widest := 0
+			for _, s := range stats {
+				widest = max(widest, widthOf(gtx, func(gtx C) D { return pg.layoutStat(gtx, s) }))
+			}
+			widest += gtx.Dp(values.MarginPadding8)
+			beside, columns := statColumns(gtx.Constraints.Max.X, gtx.Dp(marketWidth+marketGap), widest)
+			figures := func(gtx C) D {
+				var rows []layout.FlexChild
+				for row := range slices.Chunk(stats, columns) {
+					rows = append(rows, layout.Rigid(func(gtx C) D {
+						cells := make([]layout.FlexChild, columns) // an uneven last row keeps the columns
+						for i := range cells {
+							cells[i] = layout.Flexed(1, func(gtx C) D {
+								if i >= len(row) {
+									return D{Size: gtx.Constraints.Min}
+								}
+								return pg.layoutStat(gtx, row[i])
 							})
-						}))
-					}
-					return layout.Flex{Axis: layout.Vertical}.Layout(gtx, rows...)
-				}),
-			)
+						}
+						return layout.Inset{Bottom: values.MarginPadding16}.Layout(gtx, func(gtx C) D {
+							return layout.Flex{}.Layout(gtx, cells...)
+						})
+					}))
+				}
+				return layout.Flex{Axis: layout.Vertical}.Layout(gtx, rows...)
+			}
+			if beside {
+				return layout.Flex{}.Layout(gtx, market, layout.Flexed(1, figures))
+			}
+			return layout.Flex{Axis: layout.Vertical}.Layout(gtx, market,
+				layout.Rigid(layout.Spacer{Height: values.MarginPadding16}.Layout), layout.Rigid(figures))
 		}))
 	}
+}
+
+// statColumns fits the figures, the widest of them given, in a card: beside
+// the market's list in three columns, else under it, in fewer if need be, so
+// that no amount breaks inside its digits.
+func statColumns(width, market, widest int) (beside bool, columns int) {
+	const most = 3
+	if width-market >= most*widest {
+		return true, most
+	}
+	return false, min(most, max(1, width/widest))
 }
 
 func (pg *MarketsPage) layoutStat(gtx C, s stat) D {

@@ -251,7 +251,7 @@ func (win *Window) HandleEvents() {
 	// While a DEX match is active, hold off the computer's idle sleep; idle
 	// timeouts are minutes, so a check every 15 s is enough.
 	go win.load.Device.KeepAwakeWhile(win.ctx, 15*time.Second, func() bool {
-		return len(win.load.AssetsManager.ActiveMatches()) > 0
+		return components.SwapsActive(win.load.AssetsManager.OpenTrades())
 	})
 
 	var shuttingDown atomic.Bool
@@ -306,20 +306,12 @@ func (win *Window) HandleEvents() {
 		return destroyed
 	}
 
-	// macOS terminates the app on Cmd+Q with no event: with an active match
-	// it is cancelled and the warning shows instead. Core can hold the
-	// matches' lock through a swap step's wallet call, and this runs on the
-	// main thread: a busy core counts as an active match.
+	// macOS terminates the app on Cmd+Q with no event: with anything
+	// the warning names it is cancelled and the warning shows instead.
 	terminateAsked := make(chan struct{}, 1)
 	onAppTerminate(func() bool {
-		active := make(chan bool, 1)
-		go func() { active <- len(win.load.AssetsManager.ActiveMatches()) > 0 }()
-		select {
-		case a := <-active:
-			if !a {
-				return true
-			}
-		case <-time.After(time.Second):
+		if components.NothingOpen(win.load.AssetsManager) {
+			return true
 		}
 		select {
 		case terminateAsked <- struct{}{}:
