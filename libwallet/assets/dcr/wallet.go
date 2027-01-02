@@ -32,6 +32,8 @@ type Asset struct {
 	cancelAutoTicketBuyer   context.CancelFunc `json:"-"`
 	cancelAutoTicketBuyerMu sync.RWMutex
 
+	purchases atomic.Int32 // ticket purchases under way, see purchaseTickets
+
 	// See holdUnlock.
 	unlockHoldMu sync.Mutex
 	unlockHolds  int

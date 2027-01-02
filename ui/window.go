@@ -434,7 +434,8 @@ func (win *Window) updateScreenAwake() {
 	win.lastAwakeCheck = time.Now()
 	syncing := false
 	for _, wal := range win.load.AssetsManager.AllWallets() {
-		if wal.IsSyncing() || wal.IsRescanning() {
+		// With no peer a sync only waits for the network: the screen may sleep.
+		if wal.IsSyncing() && wal.ConnectedPeers() > 0 || wal.IsRescanning() {
 			syncing = true
 			break
 		}

@@ -1357,7 +1357,7 @@ func (pg *TxDetailsPage) HandleUserInteractions(gtx C) {
 		// Connectivity is checked first, on the UI thread, so a click made
 		// while offline neither hits the network nor consumes a rate-limit
 		// slot.
-		if !pg.wallet.IsConnectedToNetwork() {
+		if !components.IsOnline(pg.wallet) {
 			errModal := modal.NewErrorModal(pg.Load, values.String(values.StrNotConnected), modal.DefaultClickFunc())
 			pg.ParentWindow().ShowModal(errModal)
 			return

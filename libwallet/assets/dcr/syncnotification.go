@@ -1,6 +1,7 @@
 package dcr
 
 import (
+	"context"
 	"math"
 	"time"
 
@@ -11,12 +12,8 @@ import (
 
 func (asset *Asset) spvSyncNotificationCallbacks() *spv.Notifications {
 	return &spv.Notifications{
-		PeerConnected: func(peerCount int32, _ string) {
-			asset.handlePeerCountUpdate(peerCount)
-		},
-		PeerDisconnected: func(peerCount int32, _ string) {
-			asset.handlePeerCountUpdate(peerCount)
-		},
+		PeerConnected:                asset.peerCountChanged,
+		PeerDisconnected:             asset.peerCountChanged,
 		Synced:                       asset.syncedWallet,
 		FetchHeadersStarted:          asset.fetchHeadersStarted,
 		FetchHeadersProgress:         asset.fetchHeadersProgress,
@@ -32,8 +29,11 @@ func (asset *Asset) spvSyncNotificationCallbacks() *spv.Notifications {
 	}
 }
 
-func (asset *Asset) handlePeerCountUpdate(peerCount int32) {
+// peerCountChanged counts the sync's peers itself: two lost at once may report
+// their counts out of order.
+func (asset *Asset) peerCountChanged(int32, string) {
 	asset.syncData.mu.Lock()
+	peerCount := int32(len(asset.syncData.activeSyncData.syncer.GetRemotePeers()))
 	asset.syncData.numOfConnectedPeers = peerCount
 	shouldLog := asset.syncData.showLogs && asset.syncData.syncing
 	asset.syncData.mu.Unlock()
@@ -596,6 +596,14 @@ func (asset *Asset) estimateBlockHeadersCountAfter(lastHeaderTime int64) int32 {
 	return int32(math.Ceil(estimatedHeadersDifference))
 }
 
+func (asset *Asset) notifySyncStarted() {
+	for _, listener := range asset.syncProgressListeners() {
+		if listener.OnSyncStarted != nil {
+			listener.OnSyncStarted()
+		}
+	}
+}
+
 func (asset *Asset) notifySyncError(err error) {
 	// Log the exact error here — otherwise it only reaches the UI's silent
 	// OnSyncEndedWithError callback and the operator has to guess why
@@ -621,7 +629,10 @@ func (asset *Asset) notifySyncCanceled() {
 	}
 }
 
-func (asset *Asset) resetSyncData() {
+// resetSyncData ends the sync's run. If nobody canceled the sync, it goes on
+// in the same step, for runSync to start again: the context returned, with its
+// cancel, is its new one, or nil if sync is off now.
+func (asset *Asset) resetSyncData() (context.Context, context.CancelFunc) {
 	// It's possible that sync ends or errors while address discovery is ongoing.
 	// If this happens, it's important to stop the address discovery process before
 	// resetting sync data.
@@ -630,8 +641,14 @@ func (asset *Asset) resetSyncData() {
 	// Before the sync reads as ended: a later sync may need the wallet unlocked.
 	asset.LockWallet() // lock wallet if previously unlocked to perform account discovery.
 
+	// Locked now, a restored wallet would skip its account discovery: sync stays
+	// off, for the switch to ask for the password.
+	discovered := asset.ContainsDiscoveredAccounts()
+	ctx, cancel := asset.ShutdownContextWithCancel()
+
 	// One step: whoever waits on the channel finds the sync gone.
 	asset.syncData.mu.Lock()
+	defer asset.syncData.mu.Unlock()
 	asset.waitingForHeaders = true
 	asset.synced = false
 	asset.syncData.syncing = false
@@ -641,7 +658,12 @@ func (asset *Asset) resetSyncData() {
 	close(asset.syncData.syncCanceled)
 	asset.syncData.syncCanceled = nil
 	asset.syncData.activeSyncData = nil
-	asset.syncData.mu.Unlock()
+	if !asset.syncData.autoRestart || !discovered || ctx.Err() != nil {
+		cancel()
+		return nil, nil
+	}
+	asset.syncData.begin(ctx, cancel)
+	return ctx, cancel
 }
 
 func (asset *Asset) syncedWallet(synced bool) {

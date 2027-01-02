@@ -4,7 +4,9 @@ package libwallet
 
 import (
 	"context"
+	"sync"
 
+	"decred.org/dcrdex/client/asset/mon"
 	"github.com/monetarium/monetarium-node/chaincfg/chainhash"
 	"github.com/monetarium/monetarium-node/dcrutil"
 	"github.com/monetarium/monetarium-node/mixing"
@@ -12,7 +14,54 @@ import (
 	"github.com/monetarium/monetarium-node/wire"
 	"github.com/monetarium/monetarium-wallet/p2p"
 	"github.com/monetarium/monetarium-wallet/wallet"
+
+	"github.com/monetarium/skarb-wallet/libwallet/assets/dcr"
 )
+
+// quitState ends core's VAR block downloads at a quit with no peer. Core does
+// not cancel them as it stops: its search for a refund's block would hold the
+// quit for 40 seconds.
+type quitState struct {
+	mu    sync.Mutex // not dexState's, which a stop of core holds
+	ctx   context.Context
+	end   context.CancelFunc
+	peers func() int32 // of the wallet last handed to core
+}
+
+// syncer is the sync of w to hand to core.
+func (q *quitState) syncer(w *dcr.Asset) mon.HostSyncer {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.ctx == nil {
+		q.ctx, q.end = context.WithCancel(context.Background())
+	}
+	q.peers = w.ConnectedPeers
+	return quitSyncer{hostSyncer{w.Internal().DCR}, q.ctx}
+}
+
+// endDownloads ends core's VAR block downloads for a shutdown, those to come
+// too, unless the wallet has a peer: a redeem or refund under way may need one.
+func (mgr *AssetsManager) endDownloads() {
+	q := &mgr.dex.quit
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.ctx != nil && q.peers() == 0 {
+		q.end()
+	}
+}
+
+// quitSyncer is a hostSyncer whose block downloads end with quit.
+type quitSyncer struct {
+	hostSyncer
+	quit context.Context
+}
+
+func (s quitSyncer) Blocks(ctx context.Context, hashes []*chainhash.Hash) ([]*wire.MsgBlock, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	defer context.AfterFunc(s.quit, cancel)()
+	return s.hostSyncer.Blocks(ctx, hashes)
+}
 
 // The methods below forward to the network backend running at the call.
 

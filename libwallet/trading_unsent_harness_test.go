@@ -510,8 +510,9 @@ func (p *peerProxy) away(off bool) {
 // TestRefundPeerLost: Skarb, the maker, sold VAR to a counterparty that quit, and is
 // started again past its lock time. Its VAR wallet's only peer goes silent as the
 // refund's search asks it for the swap's block, then away, then comes back. The
-// wallet's sync ends with its last peer; once the user turns it on again, the
-// refund goes out, with no restart.
+// wallet's sync ends with its last peer and starts again by itself; the refund
+// goes out then, with no click and no restart. A quit in such an outage does not
+// wait for the search.
 func TestRefundPeerLost(t *testing.T) {
 	r := newRepairRig(t, btc.BipID)
 	pauseVARMiner(t)
@@ -526,28 +527,93 @@ func TestRefundPeerLost(t *testing.T) {
 	shutdown(r.h.mgr)
 	time.Sleep(time.Until(lock.Add(5 * time.Second)))
 	mineVAR(t, 12) // the chain's median time, of 11 blocks, is past the lock time now
-	proxy := newPeerProxy(t, "127.0.0.1:19660")
-	proxy.silentAtBlock()
-	r.h = r.h.startAgain(t, proxy.addr, nil)
 	searches := func() bool {
 		buf := make([]byte, 16<<20)
 		return strings.Contains(string(buf[:runtime.Stack(buf, true)]), "mon.(*ExchangeWallet).refundTx")
 	}
-	waitFor(t, "the refund's search, with the peer silent", time.Minute, func() bool { return proxy.silent() && searches() })
-	if time.Sleep(3 * time.Second); !searches() || r.match(id).Refund != nil {
-		t.Fatalf("the refund's search does not wait for the peer; refund %v", r.match(id).Refund)
+	// outage starts Skarb and takes the peer away under the search, which waits 40 s.
+	// It does not ask core for the match: that call waits for the search.
+	outage := func() (*peerProxy, time.Time) {
+		proxy := newPeerProxy(t, "127.0.0.1:19660")
+		proxy.silentAtBlock()
+		r.h = r.h.startAgain(t, proxy.addr, nil)
+		waitFor(t, "the refund's search, with the peer silent", time.Minute, func() bool { return proxy.silent() && searches() })
+		if time.Sleep(3 * time.Second); !searches() {
+			t.Fatal("the refund's search does not wait for the peer")
+		}
+		start := time.Now()
+		proxy.away(true)
+		waitFor(t, "state not reached: the sync's end", time.Minute, func() bool { return !r.h.w.IsSynced() && r.h.w.ConnectedPeers() == 0 })
+		return proxy, start
 	}
-	start := time.Now()
-	proxy.away(true)
+	outage()
+	if !searches() {
+		t.Fatal("state not reached: the search ended with the sync")
+	}
+	quit := time.Now()
+	shutdown(r.h.mgr)
+	if took := time.Since(quit); took > 10*time.Second {
+		t.Errorf("a quit in the outage took %v", took.Round(time.Second))
+	}
+	proxy, start := outage()
 	time.Sleep(15 * time.Second)
-	proxy.away(false)
-	waitFor(t, "the sync's end", 2*time.Minute, func() bool { return !r.h.w.IsSynced() && !r.h.w.IsSyncing() })
-	if err := r.h.w.SpvSync(); err != nil {
-		t.Fatal(err)
+	if r.match(id).Refund != nil {
+		t.Fatal("state not reached: refunded with the peer away")
 	}
-	waitFor(t, "the VAR wallet synced again", 2*time.Minute, r.h.w.IsSynced)
+	proxy.away(false)
+	waitFor(t, "the VAR wallet synced again, by itself", 2*time.Minute, r.h.w.IsSynced)
 	r.mined("the refund", 8*time.Minute, func() bool { return r.match(id).Refund != nil })
 	t.Logf("refunded %v after the peer went away", time.Since(start).Round(time.Second))
+}
+
+// TestRedeemPeerLost: Skarb, the maker, buys VAR. Its VAR wallet, unlocked, loses
+// its only peer with the counterparty's swap known and not mined yet; the swap is
+// mined in the outage. With the peer back the redeem goes out, with no click. A
+// sync turned off in the pause after its end stays off.
+func TestRedeemPeerLost(t *testing.T) {
+	r := newSwapRig(t)
+	pauseVARMiner(t)
+	proxy := newPeerProxy(t, "127.0.0.1:19660")
+	shutdown(r.h.mgr)
+	r.h = r.h.startAgain(t, proxy.addr, nil)
+	w := r.h.w
+	id := r.trade(false, nil)
+	waitFor(t, "the counterparty's swap known to Skarb", 3*time.Minute, func() bool {
+		if m := r.match(id); m != nil && m.CounterSwap != nil {
+			return true
+		}
+		btcCtl(t, "mine-alpha", "1")
+		time.Sleep(time.Second)
+		return false
+	})
+	r.maker("redeem", id)
+	if err := w.UnlockWallet(hSpend); err != nil {
+		t.Fatal(err)
+	}
+	ended := func() bool { return !w.IsSynced() && w.ConnectedPeers() == 0 }
+	start := time.Now()
+	proxy.away(true)
+	waitFor(t, "state not reached: the sync's end", time.Minute, ended)
+	waitFor(t, "the wallet locked by the sync's end", 10*time.Second, w.IsLocked)
+	mineVAR(t, 1) // the redeem is due
+	time.Sleep(15 * time.Second)
+	if m := r.match(id); m.Status != order.TakerSwapCast || m.Redeem != nil || w.IsSynced() {
+		t.Fatalf("state not reached: match %v, redeem %v, synced %v with the peer away", m.Status, m.Redeem, w.IsSynced())
+	}
+	proxy.away(false)
+	r.mined("the redeem", 4*time.Minute, func() bool { return r.match(id).Redeem != nil })
+	t.Logf("redeemed %v after the peer went away", time.Since(start).Round(time.Second))
+
+	waitFor(t, "the VAR wallet synced", time.Minute, w.IsSynced)
+	proxy.away(true)
+	waitFor(t, "state not reached: the pause", time.Minute, func() bool { return ended() && w.IsSyncing() })
+	w.CancelSync()
+	proxy.away(false)
+	for off := time.Now(); time.Since(off) < 70*time.Second; time.Sleep(200 * time.Millisecond) {
+		if w.IsSyncing() || w.IsSynced() {
+			t.Fatalf("the sync turned off started again after %v", time.Since(off).Round(time.Second))
+		}
+	}
 }
 
 func TestSendPeerSilent(t *testing.T)   { testSendUnanswered(t, false) }

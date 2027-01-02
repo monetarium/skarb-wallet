@@ -244,6 +244,7 @@ func (mgr *AssetsManager) Shutdown() { mgr.shutdownOnce.Do(mgr.shutdown) }
 func (mgr *AssetsManager) shutdown() {
 	log.Info("Shutting down libwallet")
 
+	mgr.endDownloads()    // first: a change below may wait for one
 	mgr.passChange.Lock() // waits for a change in progress
 	mgr.shuttingDown <- true
 
@@ -257,10 +258,15 @@ func (mgr *AssetsManager) shutdown() {
 	mgr.passChange.Unlock()
 	mgr.waitTurnOn()
 
+	// Together, as each one's sync may wait for a peer or a DNS server.
+	var wallets sync.WaitGroup
 	for _, wallet := range mgr.AllWallets() {
-		wallet.Shutdown()
-		wallet.CancelRescan()
+		wallets.Go(func() {
+			wallet.Shutdown()
+			wallet.CancelRescan()
+		})
 	}
+	wallets.Wait()
 	mgr.Assets = new(Assets)
 
 	utils.ShutdownHTTPClients()

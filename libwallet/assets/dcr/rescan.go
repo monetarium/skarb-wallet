@@ -16,12 +16,18 @@ func (asset *Asset) RescanBlocks() error {
 }
 
 func (asset *Asset) RescanBlocksFromHeight(startHeight int32) error {
+	// Read before the backend, so that it is this backend's sync or an ended
+	// one: the rescan ends with it, and would wait on its backend for good.
+	asset.syncData.mu.RLock()
+	syncCtx := asset.syncData.syncCtx
+	asset.syncData.mu.RUnlock()
+
 	netBackend, err := asset.Internal().DCR.NetworkBackend()
 	if err != nil {
 		return errors.E(values.String(values.StrConnectNetworkFailed))
 	}
 
-	if asset.IsRescanning() || !asset.IsSynced() {
+	if asset.IsRescanning() || !asset.IsSynced() || syncCtx == nil {
 		return errors.E(values.String(values.StrRescanInvalid))
 	}
 
@@ -33,7 +39,7 @@ func (asset *Asset) RescanBlocksFromHeight(startHeight int32) error {
 			asset.syncData.mu.Unlock()
 		}()
 
-		ctx, cancel := asset.ShutdownContextWithCancel()
+		ctx, cancel := context.WithCancel(syncCtx)
 
 		asset.syncData.mu.Lock()
 		asset.syncData.rescanning = true
