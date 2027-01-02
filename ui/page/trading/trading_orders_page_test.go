@@ -21,6 +21,7 @@ import (
 )
 
 type fakeMyOrders struct {
+	fakeRepair
 	mu         sync.Mutex
 	stopped    bool // trading is not running
 	open, past []libwallet.TradingOrder

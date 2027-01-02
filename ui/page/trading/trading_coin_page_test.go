@@ -29,6 +29,7 @@ import (
 
 // fakeCoins is libwallet as the page sees it, for one coin.
 type fakeCoins struct {
+	fakeRepair
 	mu        sync.Mutex
 	running   bool
 	wallet    *libwallet.CoinWallet

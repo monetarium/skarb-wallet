@@ -1898,6 +1898,8 @@ func TestResetKeepsCoreOnWait(t *testing.T) {
 	walletSynced = func(*core.WalletState) bool { return synced }
 	t.Cleanup(func() { walletSynced = func(st *core.WalletState) bool { return st.Synced } })
 	t.Cleanup(func() { mon.SetHostWallet(nil, nil, 0) }) // no closed wallet left handed over
+	stuckTick = time.Millisecond
+	t.Cleanup(func() { stuckTick = time.Minute }) // after the manager's shutdown, which ends the looks
 	waiting := func(err error) bool {
 		var b *TradingResetBlockedError
 		return errors.As(err, &b) && b.Syncing
@@ -1941,7 +1943,43 @@ func TestResetKeepsCoreOnWait(t *testing.T) {
 	if err := createNativeWallets(c, appPW, map[uint32]*dex.Asset{btc.BipID: {}}, nil); err != nil {
 		t.Fatal(err)
 	}
+	// The looks of core's start; a repair's marks reach the screens and end with core.
+	repair := &mgr.dex.repair
+	looked := func() bool {
+		repair.mu.Lock()
+		defer repair.mu.Unlock()
+		seen := repair.looks != nil
+		repair.looks = nil
+		return seen
+	}
+	for end, n := time.Now().Add(20*time.Second), 0; n < 40; time.Sleep(10 * time.Millisecond) {
+		if looked() {
+			n++
+		}
+		if time.Now().After(end) {
+			t.Fatalf("%d looks at core's BTC wallet, want 40: one each stuckTick", n)
+		}
+	}
+	repair.setRunning(ltc.BipID, true)
+	if got := mgr.TradingCoins(); !slices.Equal(got, []string{"BTC", "LTC"}) {
+		t.Errorf("coins in the menu during LTC's repair: %v", got)
+	}
+	ltcFirst := &TradingMarket{Base: "LTC", Quote: "BTC", BaseID: ltc.BipID, QuoteID: btc.BipID}
+	if wait, err := mgr.TradingWalletsReady(ltcFirst); err != nil || wait.State != WalletRepairing || wait.Coin != "LTC" {
+		t.Errorf("an order during LTC's repair waits for %+v, %v", wait, err)
+	}
+	repair.setRunning(ltc.BipID, false)
+	btcFirst := &TradingMarket{Base: "BTC", Quote: "LTC", BaseID: btc.BipID, QuoteID: ltc.BipID}
+	if wait, err := mgr.TradingWalletsReady(btcFirst); err != nil || wait.State != WalletSyncing || wait.Coin != "BTC" {
+		t.Errorf("an order with BTC not synced, and no repair, waits for %+v, %v", wait, err)
+	}
+	repair.setRepaired(btc.BipID, []string{"m"})
+	repair.setFailed(btc.BipID)
+	repair.setBroken(btc.BipID, true)
 	mgr.stopCore(false)
+	if repair.repaired != nil || repair.failed != nil || repair.broken != nil || repair.looks != nil {
+		t.Error("a repair's marks outlive core")
+	}
 	// Another wallet's turn-on, refused, left its trading account handed over.
 	other, otherAcct := newWallet("other")
 	otherw := other.Internal().DCR
@@ -1994,6 +2032,11 @@ func TestResetKeepsCoreOnWait(t *testing.T) {
 		t.Fatalf("check after the refusal: %v, core %v; want the sync wait with core running", err, mgr.dex.core != nil)
 	}
 	synced = true
+	repair.setRepaired(btc.BipID, nil)
+	if _, err := mgr.CheckTradingReset(startup); !waiting(err) || mgr.dex.core != kept {
+		t.Fatalf("check with BTC's repaired wallet synced for less than the looks: %v, want the sync wait", err)
+	}
+	repair.clear()
 	if _, err := mgr.CheckTradingReset(startup); err != nil {
 		t.Fatalf("check with core's BTC wallet synced: %v", err)
 	}

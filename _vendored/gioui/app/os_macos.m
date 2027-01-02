@@ -429,7 +429,15 @@ void gio_viewSetHandle(CFTypeRef viewRef, uintptr_t handle) {
 	gio_onFinishLaunching();
 }
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender {
-	return gio_onShouldTerminate() ? NSTerminateNow : NSTerminateCancel;
+	switch (gio_onShouldTerminate()) {
+	case GIO_TERMINATE_NOW:
+		return NSTerminateNow;
+	case GIO_TERMINATE_CANCEL:
+		return NSTerminateCancel;
+	}
+	// The program ends the process itself. A cancel would stop a logout. While
+	// macOS waits it refuses another quit.
+	return NSTerminateLater;
 }
 @end
 

@@ -190,7 +190,10 @@ func (sp *startPage) initPage() {
 	// initial selection, so the active locale stays whatever values.UserLanguages
 	// happens to default to. Push the selected option into the
 	// translator now so the very first paint already uses the displayed locale.
-	values.SetUserLanguage(sp.selectedLanguageKey())
+	// The shutdown page keeps the language the app is in.
+	if !sp.isQuitting {
+		values.SetUserLanguage(sp.selectedLanguageKey())
+	}
 
 	sp.refreshLocalizedStrings()
 }
@@ -587,24 +590,22 @@ func (sp *startPage) loadingSection(gtx C) D {
 				}
 
 				loadStatus := sp.Theme.Label(values.TextSize20, values.String(values.StrLoading))
-				if sp.AssetsManager.LoadedWalletsCount() > 0 {
-					switch {
-					case sp.isQuitting:
-						loadStatus.Text = values.String(values.StrClosingWallet)
+				switch {
+				case sp.isQuitting: // the wallets may be closed already
+					loadStatus.Text = values.String(values.StrClosingWallet)
 
-						for {
-							// Closes all pending modals still open.
-							modal := sp.ParentWindow().TopModal()
-							if modal == nil {
-								// No modal that exists.
-								break
-							}
-							sp.ParentWindow().DismissModal(modal.ID())
+					for {
+						// Closes all pending modals still open.
+						modal := sp.ParentWindow().TopModal()
+						if modal == nil {
+							// No modal that exists.
+							break
 						}
-
-					default:
-						loadStatus.Text = values.String(values.StrOpeningWallet)
+						sp.ParentWindow().DismissModal(modal.ID())
 					}
+
+				case sp.AssetsManager.LoadedWalletsCount() > 0:
+					loadStatus.Text = values.String(values.StrOpeningWallet)
 				}
 
 				return layout.Inset{Top: values.MarginPadding24}.Layout(gtx, loadStatus.Layout)

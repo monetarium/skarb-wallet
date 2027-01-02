@@ -34,6 +34,7 @@ type ordersBackend interface {
 	TradingOrderNotes(id string) (libwallet.OrderNotes, error)
 	WatchTradingOrderNotes(id string, changed func()) (stop func(), err error)
 	TradingCancelOrder(id string) error
+	repairBackend
 }
 
 // OrdersPage is the user's open orders and their history, each opening into
@@ -49,6 +50,7 @@ type OrdersPage struct {
 	// The frame's alone, by order ID.
 	rows    map[string]*cryptomaterial.Clickable
 	cancels map[string]*cryptomaterial.Button
+	repairs map[string]*repairBlock // by coin
 
 	reads      sync.Mutex // one read at a time, so an older one never lands last
 	mu         sync.Mutex
@@ -56,10 +58,11 @@ type OrdersPage struct {
 	running    bool
 	err        error
 	open, past []libwallet.TradingOrder
-	unloaded   []string  // coins whose wallet did not load, with orders neither list runs
-	openRead   bool      // open was read, so none means none
-	pastRead   time.Time // when past was read
-	pastFor    string    // the open orders then, by ID
+	unloaded   []string                          // coins whose wallet did not load, with orders neither list runs
+	repair     map[string]libwallet.WalletRepair // by coin
+	openRead   bool                              // open was read, so none means none
+	pastRead   time.Time                         // when past was read
+	pastFor    string                            // the open orders then, by ID
 	canceling  map[string]bool
 	cancelErr  string
 	// opened is the ID of the order opened into its matches, "" with none;
@@ -74,6 +77,10 @@ type OrdersPage struct {
 func NewOrdersPage(l *load.Load) *OrdersPage { return newOrdersPage(l, l.AssetsManager) }
 
 func newOrdersPage(l *load.Load, be ordersBackend) *OrdersPage {
+	repairs := make(map[string]*repairBlock)
+	for _, coin := range repairCoins {
+		repairs[coin] = newRepairBlock(l, be, coin)
+	}
 	return &OrdersPage{
 		GenericPageModal: app.NewGenericPageModal(OrdersPageID),
 		Load:             l,
@@ -84,6 +91,7 @@ func newOrdersPage(l *load.Load, be ordersBackend) *OrdersPage {
 		tab:              l.Theme.SegmentedControl([]string{values.StrOpenOrdersTab, values.StrHistory}, cryptomaterial.SegmentTypeGroup),
 		rows:             make(map[string]*cryptomaterial.Clickable),
 		cancels:          make(map[string]*cryptomaterial.Button),
+		repairs:          repairs,
 		running:          be.TradingRunning(),
 		canceling:        make(map[string]bool),
 	}
@@ -129,8 +137,14 @@ func (pg *OrdersPage) refresh() {
 	if readPast {
 		past, err = pg.be.TradingPastOrders()
 	}
+	repair := make(map[string]libwallet.WalletRepair)
+	if running {
+		for _, coin := range repairCoins {
+			repair[coin] = pg.be.TradingWalletRepair(coin)
+		}
+	}
 	pg.mu.Lock()
-	pg.unloaded = pg.be.TradingUnloadedCoins()
+	pg.unloaded, pg.repair = pg.be.TradingUnloadedCoins(), repair
 	pg.running, pg.err = running && !errors.Is(err, libwallet.ErrTradingNotRunning), err
 	if err == nil { // a failed read keeps the last ones under its error
 		pg.open, pg.openRead = open, true
@@ -234,8 +248,11 @@ func (pg *OrdersPage) HandleUserInteractions(gtx C) {
 		pg.history, pg.cancelErr = history, ""
 		pg.pastRead = time.Time{}
 	}
-	orders, opened := pg.shownOrders(), pg.opened
+	orders, opened, repair := pg.shownOrders(), pg.opened, pg.repair
 	pg.mu.Unlock()
+	for _, coin := range repairCoins {
+		pg.repairs[coin].handle(gtx, pg.ParentWindow(), repair[coin], pg.refreshSoon)
+	}
 	if changed {
 		pg.openOrder("")
 		pg.refreshSoon()
@@ -506,7 +523,7 @@ func (pg *OrdersPage) Layout(gtx C) D {
 	}
 	pg.mu.Lock()
 	running, opened, notes := pg.running, pg.opened, pg.notes
-	orders, empty, unloaded := pg.shownOrders(), pg.emptyText(), pg.unloaded
+	orders, empty, unloaded, repair := pg.shownOrders(), pg.emptyText(), pg.unloaded, pg.repair
 	failed := pg.cancelErr
 	if pg.err != nil {
 		failed = orderErrLine(pg.err)
@@ -527,7 +544,12 @@ func (pg *OrdersPage) Layout(gtx C) D {
 				rows = append(rows, l.Layout)
 			}
 			for _, coin := range unloaded {
-				rows = append(rows, pg.onHoldLine(coin))
+				rows = append(rows, pg.onHoldLine(coin, repair[coin]))
+			}
+			for _, coin := range repairCoins {
+				if s := repair[coin]; s != libwallet.RepairNone {
+					rows = append(rows, func(gtx C) D { return pg.repairs[coin].layout(gtx, s) })
+				}
 			}
 			if len(orders) > 0 {
 				rows = append(rows, func(gtx C) D { return pg.header(gtx, widths) })
@@ -552,8 +574,9 @@ func (pg *OrdersPage) Layout(gtx C) D {
 						}
 						o := &orders[i-head]
 						parts := []layout.FlexChild{layout.Rigid(func(gtx C) D { return pg.layoutOrder(gtx, widths, o, now, canceling[o.ID]) })}
-						if o.OnHold != "" {
-							parts = append(parts, layout.Rigid(pg.onHoldLine(o.OnHold)))
+						// In any other state the wallet opened since the orders' read.
+						if s := repair[o.OnHold]; o.OnHold != "" && (s == libwallet.RepairNone || s == libwallet.RepairNotOpened) {
+							parts = append(parts, layout.Rigid(pg.onHoldLine(o.OnHold, repair[o.OnHold])))
 						}
 						if o.ID == opened {
 							parts = append(parts, layout.Rigid(func(gtx C) D { return pg.layoutOpened(gtx, o, notes, now) }))
@@ -567,8 +590,12 @@ func (pg *OrdersPage) Layout(gtx C) D {
 }
 
 // onHoldLine says that the coin's wallet did not open and its orders wait.
-func (pg *OrdersPage) onHoldLine(coin string) layout.Widget {
-	l := pg.Theme.Body2(values.StringF(values.StrWalletOrdersOnHold, coin))
+func (pg *OrdersPage) onHoldLine(coin string, repair libwallet.WalletRepair) layout.Widget {
+	text := values.StrWalletOrdersOnHold
+	if repair == libwallet.RepairNotOpened {
+		text = values.StrWalletToRepair
+	}
+	l := pg.Theme.Body2(values.StringF(text, coin))
 	l.Color = pg.Theme.Color.Danger
 	return l.Layout
 }

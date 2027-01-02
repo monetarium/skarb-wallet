@@ -266,22 +266,37 @@ func TestUnloadedWithOrders(t *testing.T) {
 // whose wallet is missing, not running or locked; with none such it is not.
 func TestOnHold(t *testing.T) {
 	open, locked, off := &core.WalletState{Running: true, Open: true}, &core.WalletState{Running: true}, &core.WalletState{Open: true}
+	sent := new(core.Coin)
 	for _, c := range []struct {
 		name     string
 		ready    bool
 		base, qt *core.WalletState
 		want     string
+		sell     bool
+		swap     *core.Coin // the user's, sent
+		revoked  bool
+		status   order.MatchStatus
 	}{
-		{"running", true, open, off, ""},
-		{"not ready, both open", false, open, open, ""},
-		{"quote not running", false, open, off, "BTC"},
-		{"quote back, but locked", false, open, locked, "BTC"},
-		{"quote not loaded", false, open, nil, "BTC"},
-		{"both", false, locked, off, "VAR"},
+		{name: "BTC closed, only the redeem of VAR left", ready: true, base: open, qt: off, swap: sent},
+		{name: "BTC closed, a refund of BTC left", ready: true, base: open, qt: off, swap: sent, revoked: true, want: "BTC"},
+		{name: "BTC closed, revoked after the maker's redeem", ready: true, base: open, qt: off, swap: sent, revoked: true, status: order.MakerRedeemed},
+		{name: "BTC closed, revoked with the maker's swap out", ready: true, base: open, qt: off, swap: sent, revoked: true, status: order.MakerSwapCast, want: "BTC"},
+		{name: "BTC closed, revoked with both swaps out", ready: true, base: open, qt: off, swap: sent, revoked: true, status: order.TakerSwapCast, want: "BTC"},
+		{name: "BTC closed, a redeem of BTC left", ready: true, base: open, qt: off, sell: true, swap: sent, want: "BTC"},
+		{name: "not ready, the redeem of VAR left", base: open, qt: off, swap: sent, want: "BTC"},
+		{"running", true, open, open, "", false, nil, false, 0},
+		{"running, BTC locked by a failed repair", true, open, locked, "BTC", false, nil, false, 0},
+		{"running, BTC closed by a failed repair", true, open, off, "BTC", false, nil, false, 0},
+		{"running, VAR closed", true, off, open, "", false, nil, false, 0},
+		{"not ready, both open", false, open, open, "", false, nil, false, 0},
+		{"quote not running", false, open, off, "BTC", false, nil, false, 0},
+		{"quote back, but locked", false, open, locked, "BTC", false, nil, false, 0},
+		{"quote not loaded", false, open, nil, "BTC", false, nil, false, 0},
+		{"both", false, locked, off, "VAR", false, nil, false, 0},
 	} {
-		o := &core.Order{ID: dex.Bytes{1}, BaseID: mon.BipID, QuoteID: btc.BipID, BaseSymbol: "var", QuoteSymbol: "btc", ReadyToTick: c.ready,
-			Matches: []*core.Match{{Active: true}}}
-		stub := &orderCoreStub{active: []*core.Order{{ID: dex.Bytes{2}, ReadyToTick: true}, o}, all: []*core.Order{o}, states: map[uint32]*core.WalletState{mon.BipID: c.base, btc.BipID: c.qt}}
+		o := &core.Order{ID: dex.Bytes{1}, BaseID: mon.BipID, QuoteID: btc.BipID, BaseSymbol: "var", QuoteSymbol: "btc", ReadyToTick: c.ready, Sell: c.sell,
+			Matches: []*core.Match{{Active: true, Swap: c.swap, Revoked: c.revoked, Status: c.status}}}
+		stub := &orderCoreStub{active: []*core.Order{{ID: dex.Bytes{2}, BaseID: mon.BipID, QuoteID: ltc.BipID, ReadyToTick: true}, o}, all: []*core.Order{o}, states: map[uint32]*core.WalletState{mon.BipID: c.base, btc.BipID: c.qt}}
 		stub.on = true
 		mgr := &AssetsManager{params: &sharedW.InitParams{NetType: utils.Simulation}}
 		for _, want := range []string{"", c.want} { // in the login, then after it
@@ -294,10 +309,50 @@ func TestOnHold(t *testing.T) {
 					t.Errorf("%s: order %s on hold for %q, want %q for %s", c.name, got.ID, got.OnHold, want, o.ID)
 				}
 			}
-			if rows := mgr.readOpenTrades(stub).matches; len(rows) != 1 || rows[0].OnHold != want {
-				t.Errorf("%s: rows %+v, want one on hold for %q", c.name, rows, want)
+			if rows := mgr.readOpenTrades(stub).matches; len(rows) != 1 || rows[0].OnHold != want || rows[0].Repairable != (want == "BTC" && c.qt != nil) {
+				t.Errorf("%s: rows %+v, want one on hold for %q, to repair with a wallet loaded", c.name, rows, want)
 			}
 			mgr.dex.unloaded.Store(&[]string{})
+		}
+	}
+}
+
+// TestOnHoldMatches: with the BTC wallet closed under a running order that pays
+// BTC, the order is on hold unless each running match has only its redeem left;
+// a match is told by its own state.
+func TestOnHoldMatches(t *testing.T) {
+	sent := new(core.Coin)
+	left := func() *core.Match { return &core.Match{Active: true, Swap: sent} }
+	unsent, refunding := &core.Match{Active: true}, &core.Match{Active: true, Swap: sent, Refund: sent}
+	over, cancel := new(core.Match), &core.Match{Active: true, IsCancel: true}
+	for _, c := range []struct {
+		name    string
+		matches []*core.Match
+		order   string
+		rows    []string
+	}{
+		{"none", nil, "BTC", nil},
+		{"only ended ones", []*core.Match{over, cancel}, "BTC", nil},
+		{"one redeem left, others ended", []*core.Match{over, cancel, left()}, "", []string{""}},
+		{"one redeem left, one not sent", []*core.Match{left(), unsent}, "BTC", []string{"", "BTC"}},
+		{"one not sent, one redeem left", []*core.Match{unsent, left()}, "BTC", []string{"BTC", ""}},
+		{"a refund sent", []*core.Match{refunding}, "BTC", []string{"BTC"}},
+	} {
+		o := &core.Order{ID: dex.Bytes{1}, BaseID: mon.BipID, QuoteID: btc.BipID, BaseSymbol: "var", QuoteSymbol: "btc", ReadyToTick: true, Matches: c.matches}
+		stub := &orderCoreStub{active: []*core.Order{o}, all: []*core.Order{o}, states: map[uint32]*core.WalletState{mon.BipID: {Running: true, Open: true}, btc.BipID: {Open: true}}}
+		stub.on = true
+		mgr := &AssetsManager{params: &sharedW.InitParams{NetType: utils.Simulation}}
+		mgr.dex.unloaded.Store(&[]string{})
+		orders, err := openOrders(stub, dex.Simnet, "host", mgr.openedWallets(stub))
+		if err != nil || len(orders) != 1 || orders[0].OnHold != c.order {
+			t.Errorf("%s: orders %+v, %v; want one on hold for %q", c.name, orders, err, c.order)
+		}
+		var rows []string
+		for _, m := range mgr.readOpenTrades(stub).matches {
+			rows = append(rows, m.OnHold)
+		}
+		if !slices.Equal(rows, c.rows) {
+			t.Errorf("%s: rows on hold for %q, want %q", c.name, rows, c.rows)
 		}
 	}
 }

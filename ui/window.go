@@ -306,19 +306,10 @@ func (win *Window) HandleEvents() {
 		return destroyed
 	}
 
-	// macOS terminates the app on Cmd+Q with no event: with anything
-	// the warning names it is cancelled and the warning shows instead.
-	terminateAsked := make(chan struct{}, 1)
-	onAppTerminate(func() bool {
-		if components.NothingOpen(win.load.AssetsManager) {
-			return true
-		}
-		select {
-		case terminateAsked <- struct{}{}:
-		default:
-		}
-		return false
-	})
+	terminateAsked, shutdownAsked := make(chan struct{}, 1), make(chan struct{}, 1)
+	onAppTerminate(terminateAnswer(&shuttingDown, func() bool {
+		return components.NothingOpen(win.load.AssetsManager)
+	}, shutdownAsked, terminateAsked))
 
 	// Create window chan event and listen events from window event. An ack
 	// is false once the window is gone and stays closed.
@@ -342,6 +333,8 @@ func (win *Window) HandleEvents() {
 			quit(false, nil)
 		case <-terminateAsked:
 			quit(false, nil)
+		case <-shutdownAsked:
+			doShutdown()
 		case <-win.IsShutdown:
 			// backend processes shutdown is complete, exit UI process too.
 			_ = win.load.Device.SetScreenAwake(false)
@@ -359,6 +352,30 @@ func (win *Window) HandleEvents() {
 			}
 			acks <- open
 		}
+	}
+}
+
+// terminateAnswer is what macOS gets when it asks to terminate the app (Cmd+Q, a
+// logout), which has no window event. With anything the quit warning names it is
+// false, and warn has the warning shown. Else it is true, and shutdown has Skarb
+// shut down as at a closed window and then end itself, with no second look at what
+// is open: macOS already waits. The window's loop does both, as it draws the pages
+// that a shutdown leaves.
+func terminateAnswer(shuttingDown *atomic.Bool, nothingOpen func() bool, shutdown, warn chan<- struct{}) func() bool {
+	return func() bool {
+		if shuttingDown.Load() { // a stopped core has nothing open
+			return true
+		}
+		end := nothingOpen()
+		ask := warn
+		if end {
+			ask = shutdown
+		}
+		select {
+		case ask <- struct{}{}:
+		default: // one is waiting already
+		}
+		return end
 	}
 }
 

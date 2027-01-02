@@ -1069,7 +1069,10 @@ func TestFormBlock(t *testing.T) {
 		{"a login not accepted", libwallet.BondStatus{Account: true, Live: live}, nil, 0, "", "", false}, // 0 lots allowed
 		{"syncing", libwallet.BondStatus{Account: true, EffectiveTier: 1, Live: live}, nil, libwallet.WalletSyncing, "LTC wallet is syncing", "42%", false},
 		{"sync off", libwallet.BondStatus{Account: true, EffectiveTier: 1, Live: live}, nil, libwallet.WalletSyncOff, "Swaps do not progress while sync is off.", "", false},
-		{"not opened", libwallet.BondStatus{Account: true, EffectiveTier: 1, Live: live}, nil, libwallet.WalletNotOpened, "The LTC wallet for trading did not open. Restart Skarb.", "", false},
+		{"not loaded", libwallet.BondStatus{Account: true, EffectiveTier: 1, Live: live}, nil, libwallet.WalletNotLoaded, "The LTC wallet for trading did not open. Restart Skarb.", "", false},
+		{"not opened, to repair", libwallet.BondStatus{Account: true, EffectiveTier: 1, Live: live}, nil, libwallet.WalletNotOpened, "The LTC wallet for trading did not open. Repair it on the LTC page.", "", false},
+		{"under repair", libwallet.BondStatus{Account: true, EffectiveTier: 1, Live: live}, nil, libwallet.WalletRepairing, "The LTC wallet is being repaired. Keep Skarb open.", "", false},
+		{"repaired, a swap not sent", libwallet.BondStatus{Account: true, EffectiveTier: 1, Live: live}, nil, libwallet.WalletSwapUnsent, "The LTC wallet has synced, but a swap of yours is not sent yet. If it is not sent in a few minutes, restart Skarb to send it.", "", false},
 	} {
 		c.st.ServerKnown = c.err == nil
 		var got formBlock
@@ -1087,6 +1090,10 @@ func TestFormBlock(t *testing.T) {
 
 	if b := blockOf(&libwallet.BondStatus{Account: true, EffectiveTier: 1, Live: live, ServerKnown: true}, nil, libwallet.WalletWait{Coin: "BTC", State: libwallet.WalletSyncing, Percent: -1}); b == nil || b.line != "" || b.bar {
 		t.Errorf("no peers: %+v", b)
+	}
+
+	if b := blockOf(&libwallet.BondStatus{Account: true, EffectiveTier: 1, Live: live, ServerKnown: true}, nil, libwallet.WalletWait{Coin: "VAR", State: libwallet.WalletNotOpened}); b == nil || b.title != "The VAR wallet for trading did not open. Restart Skarb." {
+		t.Errorf("VAR, which no repair makes again: %+v", b)
 	}
 
 	// Nothing is asked and nothing submitted under one; its button opens Bond.

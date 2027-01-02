@@ -172,7 +172,7 @@ func TestTradingCoinsRunning(t *testing.T) {
 // field; a wallet core does not hold is not running and its balance is not
 // read; a balance core has not read leaves the wallet's parts at zero.
 func TestCoinWallet(t *testing.T) {
-	st := &core.WalletState{Synced: true, Address: "addr", SyncStatus: &asset.SyncStatus{Blocks: 90, TargetHeight: 100}}
+	st := &core.WalletState{Running: true, Synced: true, Address: "addr", SyncStatus: &asset.SyncStatus{Blocks: 90, TargetHeight: 100}}
 	bal := &core.WalletBalance{
 		Balance:     &db.Balance{Balance: asset.Balance{Available: 1, Immature: 2, Locked: 4, BondReserves: 8}},
 		OrderLocked: 16, ContractLocked: 32, BondLocked: 64,
@@ -213,7 +213,7 @@ func TestCoinWallet(t *testing.T) {
 				err = fmt.Errorf("panic: %v", r)
 			}
 		}()
-		w, err = coinWallet("BTC", &core.WalletState{}, func() (*core.WalletBalance, error) { return &core.WalletBalance{OrderLocked: 3}, nil })
+		w, err = coinWallet("BTC", &core.WalletState{Running: true}, func() (*core.WalletBalance, error) { return &core.WalletBalance{OrderLocked: 3}, nil })
 	}()
 	if err != nil || *w != (CoinWallet{Symbol: "BTC", OrderLocked: 3}) {
 		t.Errorf("no balance read, no sync status: %+v, %v", w, err)

@@ -114,7 +114,9 @@ func cancelWait(d time.Duration, progress func(TradingProgress), quit <-chan str
 // dexState is the DEX client of the manager's network: none until trading is
 // turned on, or at start with trading on.
 type dexState struct {
-	turnOn sync.Mutex // held through a turn-on
+	// turnOn is held through a turn-on, a login and a repair; one repair can
+	// run beside a turn-on that waits for the wallets' syncs.
+	turnOn sync.Mutex
 	// placing is set while core places an order, which may outlive the page
 	// that asked for it.
 	placing atomic.Bool
@@ -133,6 +135,7 @@ type dexState struct {
 	// unloaded are the coins of unloadedWithOrders, as the running core's start
 	// or turn-on found them.
 	unloaded atomic.Pointer[[]string]
+	repair   repairState
 
 	mu     sync.RWMutex
 	core   *core.Core
@@ -350,6 +353,11 @@ func (mgr *AssetsManager) TurnOnTrading(walletID int, spendingPass, startupPass 
 	// From here on each step needs only the startup passphrase and skips what
 	// is done, so a start with trading on can finish a turn-on cut short.
 	addViewOnly(c, host)
+	// Over kept trading data core holds the wallets, locked but for those its
+	// active orders need: a locked one reads as not opened.
+	if err := mgr.openDEXWallets(c, appPW); err != nil {
+		return err
+	}
 	if err := createNativeWallets(c, appPW, xc.Assets, unloaded); err != nil {
 		return err
 	}
@@ -364,7 +372,7 @@ func (mgr *AssetsManager) TurnOnTrading(walletID int, spendingPass, startupPass 
 // it: discovery leaves the target tier at 0; an account core held keeps its
 // own. Its return is stored, for a start to finish one cut short.
 func (mgr *AssetsManager) discover(c accountFinder, appPW []byte, progress func(TradingProgress)) error {
-	if err := waitSyncs(c.WalletState, progress, mgr.coreDone(), time.Second); err != nil {
+	if err := mgr.dex.repair.waitSyncs(c.WalletState, progress, mgr.coreDone(), time.Second); err != nil {
 		return err
 	}
 	if progress != nil {
@@ -467,13 +475,19 @@ func bondAssetToRenew(bonds []*db.Bond) (assetID uint32, ok bool) {
 // waitSyncs reports the sync of each wallet core holds and runs, every poll,
 // until each has synced, or quit closes: core stopped. A wallet held but not
 // running is one that did not open, not waited for: a BTC or LTC one, as the
-// VAR wallet's failure stops the turn-on.
-func waitSyncs(state func(assetID uint32) *core.WalletState, progress func(TradingProgress), quit <-chan struct{}, poll time.Duration) error {
+// VAR wallet's failure stops the turn-on. One under repair counts as not synced,
+// and the wait does not end before the repair does.
+func (r *repairState) waitSyncs(state func(assetID uint32) *core.WalletState, progress func(TradingProgress), quit <-chan struct{}, poll time.Duration) error {
+	r.startWait()
 	for {
+		turn := r.turn()
 		var syncs []WalletSync
 		synced := true
 		for _, id := range append([]uint32{mon.BipID}, nativeWallets...) {
 			st := state(id)
+			if r.isRunning(id) {
+				st = &core.WalletState{Running: true}
+			}
 			if st == nil || !st.Running {
 				continue
 			}
@@ -483,11 +497,12 @@ func waitSyncs(state func(assetID uint32) *core.WalletState, progress func(Tradi
 		if progress != nil {
 			progress(TradingProgress{Stage: TradingStageSync, Syncs: syncs})
 		}
-		if synced {
+		if synced && r.endWait(turn) {
 			return nil
 		}
 		select {
 		case <-quit:
+			r.quitWait()
 			return errors.New("the DEX client stopped while its wallets synced")
 		case <-time.After(poll):
 		}
@@ -788,7 +803,7 @@ func (mgr *AssetsManager) startTrading(startupPass string, progress func(Trading
 	// A first read, for the start's warning to fall back on: a wallet whose file
 	// another program holds keeps core busy on the retries that follow.
 	mgr.OpenTrades()
-	if err := openDEXWallets(c, appPW); err != nil {
+	if err := mgr.openDEXWallets(c, appPW); err != nil {
 		return err
 	}
 	host := vardexHosts[mgr.NetType()]
@@ -845,20 +860,22 @@ func finishNativeWallets(c *core.Core, appPW []byte, dexDir string, listed map[u
 
 // openDEXWallets unlocks core's wallets after a login. Login unlocks only the
 // wallets its active orders need and, with a target tier set, the bond
-// asset's; a refund needs its own unlocked. A BTC or LTC wallet that fails
-// to connect is left closed, as one core failed to load: trading runs without
-// it, and the reset applies the rules of a wallet that did not open.
-func openDEXWallets(c *core.Core, appPW []byte) error {
+// asset's; a refund needs its own unlocked. Trading runs without a BTC or LTC
+// wallet that fails to connect, to unlock or to give its balance: its repair
+// takes a running core, and so do the other coins' swaps.
+func (mgr *AssetsManager) openDEXWallets(c repairCore, appPW []byte) error {
 	for _, assetID := range append([]uint32{mon.BipID}, nativeWallets...) {
 		if c.WalletState(assetID) == nil {
 			continue
 		}
-		if err := c.OpenWallet(assetID, appPW); err != nil {
-			if assetID != mon.BipID && notOpened(c.WalletState(assetID)) {
-				log.Errorf("The DEX's %s wallet did not connect: %v", dex.BipIDSymbol(assetID), err)
-				continue
+		if assetID != mon.BipID {
+			if err := mgr.dex.repair.open(c, assetID, appPW); err != nil {
+				log.Errorf("The DEX's %s wallet did not open: %v", dex.BipIDSymbol(assetID), err)
 			}
-			if assetID == mon.BipID && errors.Is(err, werrors.Passphrase) {
+			continue
+		}
+		if err := c.OpenWallet(assetID, appPW); err != nil {
+			if errors.Is(err, werrors.Passphrase) {
 				err = fmt.Errorf("%w: %w", ErrTradingPasswordMismatch, err)
 			}
 			return fmt.Errorf("unlocking the DEX's %s wallet: %w", dex.BipIDSymbol(assetID), err)
@@ -1110,6 +1127,7 @@ func (mgr *AssetsManager) startDEX() (*core.Core, error) {
 	default:
 	}
 	mgr.dex.core, mgr.dex.stop, mgr.dex.done = c, stop, done
+	go mgr.dex.repair.watch(c, done, stuckTick)
 	return c, nil
 }
 
@@ -1137,6 +1155,7 @@ func (mgr *AssetsManager) stopCore(final bool) {
 	<-mgr.dex.done
 	mgr.dex.core = nil
 	mgr.dex.unloaded.Store(nil)
+	mgr.dex.repair.clear()
 }
 
 // coreDone is the running DEX client's done channel, closed when it stops:

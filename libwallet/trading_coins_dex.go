@@ -31,7 +31,7 @@ func (mgr *AssetsManager) runningCore() *core.Core {
 func (mgr *AssetsManager) TradingCoins() []string {
 	var walletState func(uint32) *core.WalletState
 	if c := mgr.runningCore(); c != nil {
-		walletState = c.WalletState
+		walletState = mgr.dex.repair.listed(c.WalletState)
 	}
 	return tradingCoins(walletState)
 }
@@ -80,7 +80,7 @@ func (mgr *AssetsManager) TradingCoinWallet(symbol string) (*CoinWallet, error) 
 	if err != nil {
 		return nil, err
 	}
-	return coinWallet(symbol, c.WalletState(id), func() (*core.WalletBalance, error) { return c.AssetBalance(id) })
+	return coinWallet(symbol, mgr.dex.repair.listed(c.WalletState)(id), func() (*core.WalletBalance, error) { return c.AssetBalance(id) })
 }
 
 // coinWallet maps core's wallet state and balance to CoinWallet; a wallet
@@ -88,6 +88,9 @@ func (mgr *AssetsManager) TradingCoinWallet(symbol string) (*CoinWallet, error) 
 func coinWallet(symbol string, st *core.WalletState, balance func() (*core.WalletBalance, error)) (*CoinWallet, error) {
 	if st == nil {
 		return nil, ErrTradingNotRunning
+	}
+	if !st.Running { // the balance's read would open it, and hold the files a repair moves
+		return nil, ErrTradingWalletNotOpened
 	}
 	bal, err := balance()
 	if err != nil {
@@ -146,7 +149,7 @@ func (mgr *AssetsManager) TradingCoinSendFee(symbol, address string, atoms uint6
 // even if the rate has moved since; the fee can still differ, if the wallet's
 // coins have changed. Core checks the startup passphrase, its app password. It
 // returns the transaction's ID. The send is refused with TradingCoinSendFee's
-// errors.
+// errors, and with ErrTradingSwapUnsent.
 func (mgr *AssetsManager) TradingCoinSend(symbol, address string, atoms uint64, subtract bool, rate uint64, startupPass string) (string, error) {
 	c, id, err := mgr.coinCore(symbol)
 	if err != nil {
@@ -154,6 +157,9 @@ func (mgr *AssetsManager) TradingCoinSend(symbol, address string, atoms uint64, 
 	}
 	if startupPass == "" { // core sends unchecked with no password
 		return "", ErrStartupPassphraseRequired
+	}
+	if err := mgr.dex.repair.spendable(c, id); err != nil {
+		return "", err
 	}
 	if valid, err := c.ValidateAddress(address, id); err != nil {
 		return "", err

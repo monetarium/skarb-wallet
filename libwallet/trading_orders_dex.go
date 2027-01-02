@@ -220,7 +220,7 @@ func openOrders(c orderCore, net dex.Network, host string, state func(uint32) *c
 	open := tradingOrders(net, active[host], nil)
 	for _, o := range active[host] {
 		i := slices.IndexFunc(open, func(t TradingOrder) bool { return t.ID == o.ID.String() })
-		open[i].OnHold = onHold(o, state)
+		open[i].OnHold = onHold(o, o.Matches, state)
 	}
 	return open, nil
 }
@@ -398,7 +398,11 @@ func (mgr *AssetsManager) TradingWalletsReady(m *TradingMarket) (WalletWait, err
 		return WalletWait{}, ErrTradingNotRunning
 	}
 	w := mgr.WalletWithID(mgr.TradingWalletID())
-	return walletsReady(m, c.WalletState, w != nil && !w.IsConnectedToNetwork() && !w.IsSyncing()), nil
+	wait := mgr.dex.repair.waitFor(walletsReady(m, c.WalletState, w != nil && !w.IsConnectedToNetwork() && !w.IsSyncing()))
+	if wait.State == WalletReady {
+		wait = mgr.dex.repair.settling(c, m)
+	}
+	return wait, nil
 }
 
 func walletsReady(m *TradingMarket, state func(uint32) *core.WalletState, varSyncOff bool) WalletWait {
@@ -410,7 +414,9 @@ func walletsReady(m *TradingMarket, state func(uint32) *core.WalletState, varSyn
 		switch {
 		case w.id == mon.BipID && varSyncOff:
 			return WalletWait{Coin: w.coin, State: WalletSyncOff}
-		case st == nil || !st.Running:
+		case st == nil:
+			return WalletWait{Coin: w.coin, State: WalletNotLoaded}
+		case !st.Running:
 			return WalletWait{Coin: w.coin, State: WalletNotOpened}
 		case !st.Synced:
 			return WalletWait{Coin: w.coin, State: WalletSyncing, Percent: min(int(st.SyncProgress*100), 99)}

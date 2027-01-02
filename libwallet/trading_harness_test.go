@@ -531,6 +531,11 @@ func TestTurnOnRegisteredAfterBadWallet(t *testing.T) {
 	if got := mgr.TradingWalletID(); got != rw.GetWalletID() {
 		t.Errorf("after the restored wallet's turn-on: trading wallet %d, want %d", got, rw.GetWalletID())
 	}
+	for _, coin := range []string{"BTC", "LTC"} { // core held them already, and its login unlocks none
+		if got := mgr.TradingWalletRepair(coin); got != RepairNone {
+			t.Errorf("after the restored wallet's turn-on: the %s wallet's repair %d, want none", coin, got)
+		}
+	}
 	// Core's data, with the account and its bond, kept through the refusals.
 	if x, err := mgr.dex.core.Exchange(host); err != nil || x.AcctID != acctID {
 		t.Errorf("after the restored wallet's turn-on: account %v (%v), want %s", x, err, acctID)
@@ -1486,12 +1491,14 @@ func newCounterparty(t *testing.T) (c *core.Core, stop func()) {
 }
 
 // swapRig trades VAR/BTC between Skarb (h) and a second DEX client (cp) on
-// the harnesses, one lot at a time, Skarb always the maker.
+// the harnesses, one lot at a time, Skarb always the maker. quote is the coin
+// traded against: BTC, or LTC on nativeRig's.
 type swapRig struct {
 	t      *testing.T
 	h      *tradingHarness
 	cp     *core.Core
 	stopCp func()
+	quote  uint32
 }
 
 // newSwapRig gives Skarb a bond, two VAR coins and BTC, and starts the
@@ -1523,7 +1530,7 @@ func swapRigOn(t *testing.T, h *tradingHarness) *swapRig {
 func (r *swapRig) order(c *core.Core, pw string, sell bool) dex.Bytes {
 	r.t.Helper()
 	o, err := c.Trade([]byte(pw), &core.TradeForm{
-		Host: vardexHosts[utils.Simulation], IsLimit: true, Sell: sell, Base: mon.BipID, Quote: btc.BipID, Qty: 1e8, Rate: 1_000_000,
+		Host: vardexHosts[utils.Simulation], IsLimit: true, Sell: sell, Base: mon.BipID, Quote: r.quote, Qty: 1e8, Rate: 1_000_000,
 	})
 	if err != nil {
 		r.t.Fatal(err)
@@ -1548,7 +1555,7 @@ func (r *swapRig) mined(what string, timeout time.Duration, done func() bool) {
 			return true
 		}
 		mineVAR(r.t, 1)
-		btcCtl(r.t, "mine-alpha", "1")
+		nativeCtl(r.t, dex.BipIDSymbol(r.quote), "mine-alpha", "1")
 		time.Sleep(3 * time.Second)
 		return false
 	})

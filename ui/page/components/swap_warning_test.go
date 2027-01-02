@@ -175,12 +175,14 @@ func TestWhatIsOpen(t *testing.T) {
 
 // TestCoinNotLoadedWarns: with nothing open but a coin core did not load, a quit,
 // sync off and a network switch each show the dialog and go on only at its button.
+// The start's has nothing to go on with.
 func TestCoinNotLoadedWarns(t *testing.T) {
 	const held = "The LTC wallet for trading did not open, so swaps with LTC are on hold."
 	for kind, want := range map[SwapWarning][]string{
 		WarnQuit:          {"Swaps on hold", held, "Back", "Exit"},
 		WarnSyncOff:       {"Swaps on hold", held, "Keep sync on", "Turn sync off"},
 		WarnNetworkSwitch: {"Swaps on hold", "Swaps on Simulation do not progress while Skarb is on Testnet.", held, "Keep network", "Switch anyway"},
+		WarnOnHoldAtStart: {"Swaps on hold", held, "Got it"},
 	} {
 		for _, pressed := range []key.Name{key.NameEscape, key.NameReturn} {
 			nav, went := app.NewSimpleWindowNavigator(func() {}), make(chan bool, 2)
@@ -210,7 +212,7 @@ func TestCoinNotLoadedWarns(t *testing.T) {
 					t.Fatalf("step %d: the dialog stays", kind)
 				}
 			}
-			if got := len(went) == 1; got != (pressed == key.NameReturn) {
+			if got := len(went) == 1; got != (pressed == key.NameReturn && kind != WarnOnHoldAtStart) {
 				t.Errorf("step %d, %s: went on %v", kind, pressed, got)
 			}
 		}
@@ -238,11 +240,14 @@ func TestSwapWarnButtons(t *testing.T) {
 func TestSwapsOnHold(t *testing.T) {
 	at := time.Date(2026, 12, 8, 17, 0, 0, 0, time.Local)
 	held := libwallet.ActiveMatch{Base: "VAR", Quote: "BTC", Qty: 1e8, RedeemBy: at, OwnStepDue: true, OnHold: "BTC"}
+	repair := held
+	repair.Repairable = true
 	running := libwallet.ActiveMatch{Base: "VAR", Quote: "LTC", Qty: 1e8, OwnStepDue: true}
 	const (
 		row  = "Market buy · VAR/BTC, 1 VAR\nRedeem by 2026-12-08 17:00"
 		runs = "Market buy · VAR/LTC, 1 VAR"
 		btc  = "The BTC wallet for trading did not open, so swaps with BTC are on hold. Restart Skarb as soon as you can, well before any “Redeem by” time: a swap not finished in time can lose coins and give your VARDEX account a strike. If the wallet does not open again, check that the disk has free space."
+		page = "The BTC wallet for trading did not open, so swaps with BTC are on hold. Repair it on the BTC page as soon as you can, well before any “Redeem by” time: a swap not finished in time can lose coins and give your VARDEX account a strike."
 		quit = "Your swap or redeem is still due. If you quit now, the match can fail and your VARDEX account can get a strike."
 		sync = "Swaps do not progress while sync is off."
 	)
@@ -256,6 +261,8 @@ func TestSwapsOnHold(t *testing.T) {
 		want     []string
 	}{
 		{"on hold", matches{held}, nil, WarnQuit, []string{row, btc}},
+		{"on hold, to repair", matches{repair}, nil, WarnQuit, []string{row, page}},
+		{"at start, to repair, another not loaded", matches{repair}, []string{"LTC"}, WarnOnHoldAtStart, []string{row, ltc, page}},
 		{"two on hold for one coin", matches{held, held}, nil, WarnQuit, []string{row, row, btc}},
 		{"one on hold, one running", matches{held, running}, nil, WarnQuit, []string{row, runs, btc, quit}},
 		{"at start, a coin not loaded", nil, []string{"BTC"}, WarnOnHoldAtStart, []string{btc}},
@@ -294,6 +301,12 @@ func TestSwapsOnHold(t *testing.T) {
 		{"at start", nil, 0, []string{"BTC"}, WarnOnHoldAtStart, "Swaps on hold", [2]string{"", "Got it"}},
 		{"at start, all on hold", matches{held}, 0, nil, WarnOnHoldAtStart, "Swaps on hold", [2]string{"", "Got it"}},
 		{"at start, one running", matches{held, running}, 0, nil, WarnOnHoldAtStart, "Swaps on hold", [2]string{"", "Got it"}},
+		{"at start, to repair", matches{running, repair}, 0, nil, WarnOnHoldAtStart, "Swaps on hold", [2]string{"Got it", "Repair wallet"}},
+		{"at start, to repair, a coin not loaded", matches{repair}, 0, []string{"BTC"}, WarnOnHoldAtStart, "Swaps on hold", [2]string{"Got it", "Repair wallet"}},
+		{"quit, to repair", matches{repair}, 0, nil, WarnQuit, "Swaps on hold", [2]string{"Back", "Exit"}},
+		{"quit, one running, one to repair", matches{running, repair}, 0, nil, WarnQuit, "A swap is in progress", [2]string{"Keep Skarb running", "Quit anyway"}},
+		{"sync off, to repair", matches{repair}, 0, nil, WarnSyncOff, "Swaps on hold", [2]string{"Keep sync on", "Turn sync off"}},
+		{"network switch, to repair", matches{repair}, 0, nil, WarnNetworkSwitch, "Swaps on hold", [2]string{"Keep network", "Switch anyway"}},
 	} {
 		title, b := swapWarningLabels(c.matches, c.orders, c.unloaded, c.kind)
 		got := [2]string{values.String(b[0]), values.String(b[1])}

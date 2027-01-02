@@ -55,6 +55,9 @@ func (mgr *AssetsManager) TradingBondStatus() (*BondStatus, error) {
 		if notOpened(c.WalletState(id)) { // the fee buffer's read would connect it
 			return nil, 0, ErrTradingNotRunning
 		}
+		if mgr.dex.repair.scans(id) || mgr.dex.repair.spendable(c, id) != nil { // the balance is not the user's to spend, or not complete
+			return nil, 0, ErrTradingBalanceUnread
+		}
 		buffer, err := c.BondsFeeBuffer(id)
 		if err != nil {
 			return nil, 0, err
@@ -375,17 +378,33 @@ func (mgr *AssetsManager) SetBondCoin(symbol string, atoms uint64) error {
 }
 
 // bondChoice is the choice of a coin, refused when its bond is no longer
-// atoms.
+// atoms, or a swap not sent yet needs the coins: core posts a due bond at once.
 func (mgr *AssetsManager) bondChoice(symbol string, atoms uint64) (*BondStatus, *BondChoice, error) {
 	st, err := mgr.TradingBondStatus()
 	if err != nil {
 		return nil, nil, err
 	}
-	c := st.Choice(symbol)
-	if c == nil || c.Amount != atoms {
-		return nil, nil, ErrTradingBondAmount
+	dexc := mgr.runningCore()
+	if dexc == nil {
+		return nil, nil, ErrTradingNotRunning
+	}
+	c, err := mgr.dex.repair.bondChoice(dexc, st, symbol, atoms)
+	if err != nil {
+		return nil, nil, err
 	}
 	return st, c, nil
+}
+
+func (r *repairState) bondChoice(dexc repairCore, st *BondStatus, symbol string, atoms uint64) (*BondChoice, error) {
+	c := st.Choice(symbol)
+	if c == nil || c.Amount != atoms {
+		return nil, ErrTradingBondAmount
+	}
+	id, err := bondCoinID(symbol)
+	if err != nil {
+		return nil, err
+	}
+	return c, r.spendable(dexc, id)
 }
 
 // bondCoinForm is core's form for renewal in c, with its cap, which core

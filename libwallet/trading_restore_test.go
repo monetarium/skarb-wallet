@@ -54,7 +54,7 @@ func TestWaitSyncs(t *testing.T) {
 		return states[id]
 	}
 	var reports []TradingProgress
-	if err := waitSyncs(state, func(p TradingProgress) { reports = append(reports, p) }, quit, time.Millisecond); err != nil {
+	if err := new(repairState).waitSyncs(state, func(p TradingProgress) { reports = append(reports, p) }, quit, time.Millisecond); err != nil {
 		t.Fatal(err)
 	}
 	if len(reports) != 3 {
@@ -83,7 +83,7 @@ func TestWaitSyncs(t *testing.T) {
 			}
 			return synced
 		}
-		if err := waitSyncs(noBTC, nil, make(chan struct{}), time.Millisecond); err != nil {
+		if err := new(repairState).waitSyncs(noBTC, nil, make(chan struct{}), time.Millisecond); err != nil {
 			t.Error(err)
 		}
 	}()
@@ -93,7 +93,7 @@ func TestWaitSyncs(t *testing.T) {
 	close(quit)
 	never := func(id uint32) *core.WalletState { return &core.WalletState{Running: true} }
 	done := make(chan error, 1)
-	go func() { done <- waitSyncs(never, func(TradingProgress) {}, quit, time.Hour) }()
+	go func() { done <- new(repairState).waitSyncs(never, func(TradingProgress) {}, quit, time.Hour) }()
 	select {
 	case err := <-done:
 		if err == nil {

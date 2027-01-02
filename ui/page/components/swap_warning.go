@@ -27,7 +27,8 @@ const (
 	WarnSyncOff
 	WarnNetworkSwitch
 	WarnSyncOffAtStart
-	// WarnOnHoldAtStart: a wallet did not open, so swaps wait for a restart.
+	// WarnOnHoldAtStart: a wallet did not open, so swaps wait for its repair or
+	// a restart.
 	WarnOnHoldAtStart
 )
 
@@ -61,6 +62,9 @@ func swapWarningLabels(matches []libwallet.ActiveMatch, orders int, unloaded []s
 	case len(matches) == 0:
 		title = values.StrSwapWarnOrdersTitle
 	}
+	if kind == WarnOnHoldAtStart && slices.ContainsFunc(matches, func(m libwallet.ActiveMatch) bool { return m.Repairable }) {
+		buttons = [2]string{values.StrGotIt, values.StrRepairWallet}
+	}
 	if kind == WarnQuit && onHold {
 		buttons = [2]string{values.StrBack, values.StrExit}
 	}
@@ -91,7 +95,8 @@ type OpenSwaps interface {
 // proceed runs once the user confirms. With none of them it shows nothing,
 // returns nil and leaves proceed to the caller. newNet is the network a switch
 // goes to. Of the start's two, WarnSyncOffAtStart does not show for such a coin
-// alone, and WarnOnHoldAtStart shows only for one or for a match on hold.
+// alone, and WarnOnHoldAtStart shows only for one or for a match on hold; its
+// proceed opens the repair, so it runs only with a wallet to repair.
 func ShowSwapWarning(l *load.Load, nav app.WindowNavigator, kind SwapWarning, newNet libutils.NetworkType, proceed func()) app.Modal {
 	return SwapWarningOf(l, l.AssetsManager, nav, kind, newNet, proceed)
 }
@@ -111,7 +116,9 @@ func SwapWarningOf(l *load.Load, be OpenSwaps, nav app.WindowNavigator, kind Swa
 		SetNegativeButtonText(values.String(buttons[0])).
 		SetPositiveButtonText(values.String(buttons[1])).
 		SetPositiveButtonCallback(func(_ bool, _ *modal.InfoModal) bool {
-			proceed()
+			if buttons[1] != values.StrGotIt {
+				proceed()
+			}
 			return true
 		})}
 	nav.ShowModal(m)
@@ -149,6 +156,7 @@ func swapWarningText(matches []libwallet.ActiveMatch, orders int, unloaded []str
 	}
 	due := false
 	onHold := slices.Clone(unloaded)
+	repairable := make(map[string]bool)
 	for _, m := range matches {
 		// shortcut: 8 decimals, as VAR, BTC and LTC, Skarb's only DEX coins; a base
 		// coin of another scale needs asset.UnitInfo in activeMatchRows.
@@ -167,10 +175,15 @@ func swapWarningText(matches []libwallet.ActiveMatch, orders int, unloaded []str
 		due = due || m.OwnStepDue && m.OnHold == ""
 		if m.OnHold != "" && !slices.Contains(onHold, m.OnHold) {
 			onHold = append(onHold, m.OnHold)
+			repairable[m.OnHold] = m.Repairable
 		}
 	}
 	for _, coin := range onHold {
-		paras = append(paras, values.StringF(values.StrSwapWarnOnHold, coin))
+		text := values.StrSwapWarnOnHold
+		if repairable[coin] {
+			text = values.StrSwapWarnRepair
+		}
+		paras = append(paras, values.StringF(text, coin))
 	}
 	if due && kind != WarnOnHoldAtStart { // there nobody asked to quit
 		strike := values.StrSwapWarnStrike

@@ -14,7 +14,7 @@ func TestShouldTerminate(t *testing.T) {
 		want int
 	}{
 		{"no hook", nil, 1},
-		{"hook allows", func() bool { return true }, 1},
+		{"the program ends itself", func() bool { return true }, 2},
 		{"hook cancels", func() bool { return false }, 0},
 	} {
 		ShouldTerminate = tc.hook

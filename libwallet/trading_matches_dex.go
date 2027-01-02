@@ -3,6 +3,7 @@
 package libwallet
 
 import (
+	"slices"
 	"strings"
 	"time"
 
@@ -55,6 +56,22 @@ func (d *dexState) openTradesWithin(wait time.Duration, read func() openTrades) 
 	return nil, 1
 }
 
+// holdOff takes the hold of a coin whose wallet is open again off the last read:
+// core can be busy right after a repair, with the redeem that waited for it.
+func (d *dexState) holdOff(coin string) {
+	last := d.open.Load()
+	if last == nil {
+		return
+	}
+	t := openTrades{matches: slices.Clone(last.matches), orders: last.orders}
+	for i := range t.matches {
+		if m := &t.matches[i]; m.OnHold == coin {
+			m.OnHold, m.Repairable = "", false
+		}
+	}
+	d.open.CompareAndSwap(last, &t) // a read since is newer
+}
+
 func (mgr *AssetsManager) readOpenTrades(c orderCore) (t openTrades) {
 	if mgr.dex.placing.Load() { // before the read, or it could end in between and count nowhere
 		t.orders++
@@ -73,12 +90,35 @@ func (mgr *AssetsManager) readOpenTrades(c orderCore) (t openTrades) {
 }
 
 // openedWallets is core's WalletState once the login is over: during it the
-// wallets are still locked, which onHold would take for not opened.
+// wallets are still locked, which onHold would take for not opened. So it would
+// the wallet under repair: that one is told as open.
 func (mgr *AssetsManager) openedWallets(c orderCore) func(uint32) *core.WalletState {
 	if mgr.dex.unloaded.Load() == nil {
 		return nil
 	}
-	return c.WalletState
+	return func(id uint32) *core.WalletState {
+		if mgr.dex.repair.isRunning(id) {
+			return &core.WalletState{Running: true, Open: true}
+		}
+		return c.WalletState(id)
+	}
+}
+
+// onlyRedeemLeft is whether each running match has only its redeem left, or, not
+// revoked yet, waits for the counterparty: the user's swap is sent and not on its
+// way back.
+func onlyRedeemLeft(matches []*core.Match) bool {
+	running := false
+	for _, m := range matches {
+		if !m.Active || m.IsCancel {
+			continue
+		}
+		if m.Swap == nil || m.Refund != nil || m.Revoked && m.Status < order.MakerRedeemed {
+			return false
+		}
+		running = true
+	}
+	return running
 }
 
 func matchableOrders(orders map[string][]*core.Order) (n int) {
@@ -101,6 +141,7 @@ func activeMatchRows(net dex.Network, orders map[string][]*core.Order, now time.
 				}
 				tm := tradingMatch(net, m)
 				redeemBy, refundFrom := tm.Times(now)
+				held := onHold(o, []*core.Match{m}, state)
 				rows = append(rows, ActiveMatch{
 					Base:       strings.ToUpper(o.BaseSymbol),
 					Quote:      strings.ToUpper(o.QuoteSymbol),
@@ -111,7 +152,8 @@ func activeMatchRows(net dex.Network, orders map[string][]*core.Order, now time.
 					RefundFrom: refundFrom,
 					OwnStepDue: ownStepDue(m),
 					RefundSent: m.Refund != nil,
-					OnHold:     onHold(o, state),
+					OnHold:     held,
+					Repairable: repairable(held, state),
 				})
 			}
 		}
@@ -119,20 +161,37 @@ func activeMatchRows(net dex.Network, orders map[string][]*core.Order, now time.
 	return rows
 }
 
-// onHold is the coin whose wallet keeps core from running a loaded order: core
-// skips it while a wallet is not both connected and unlocked at once with the
-// password, so one connected since, by a balance read, still counts. Empty
-// with the order running, on its way to, or with no state to read.
-func onHold(o *core.Order, state func(uint32) *core.WalletState) string {
-	if o.ReadyToTick || state == nil {
+// onHold is the coin whose wallet keeps core from running these matches of a
+// loaded order: core skips it while a wallet is not both connected and unlocked
+// at once with the password, so one connected since, by a balance read, still
+// counts. So does a BTC or LTC wallet that a failed repair left closed or locked
+// under a running order, unless only the redeem is left, which takes the other wallet.
+// Empty with the matches running, on their way to, or with no state to read.
+func onHold(o *core.Order, matches []*core.Match, state func(uint32) *core.WalletState) string {
+	if state == nil {
 		return ""
 	}
+	from := o.QuoteID
+	if o.Sell {
+		from = o.BaseID
+	}
 	for _, id := range []uint32{o.BaseID, o.QuoteID} {
-		if st := state(id); notOpened(st) || !st.Open {
+		st := state(id)
+		if o.ReadyToTick && (!slices.Contains(nativeWallets, id) || !closedWallet(st) || id == from && onlyRedeemLeft(matches)) {
+			continue
+		}
+		if notOpened(st) || !st.Open {
 			return coinSymbol(id)
 		}
 	}
 	return ""
+}
+
+// repairable is whether the wallet on hold is one a repair makes again: BTC or
+// LTC, and loaded by core.
+func repairable(coin string, state func(uint32) *core.WalletState) bool {
+	id, ok := coinID(coin)
+	return ok && slices.Contains(nativeWallets, id) && state(id) != nil
 }
 
 // redeemBy is the redeem deadline Orders shows, from the match time: for a
